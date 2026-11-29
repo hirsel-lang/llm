@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/llm",
-    version: "1.0.0",
+    version: "1.0.1",
     charge: ChargeV1,
     sources: [("llm.hirsel", "llm"), ("assemble.hirsel", "llm"), ("request_json.hirsel",
         "request_json"), ("framing.hirsel", "framing"), ("response_json.hirsel", "response_json"), (
@@ -16,7 +16,7 @@ pkg_v1.Package(
         sources: [("laws/wire_laws.hirsel", "wire_laws"), ("laws/live_laws.hirsel", "live_laws"), (
             "laws/policy_laws.hirsel", "policy_laws"), ("laws/sap_laws.hirsel", "sap_laws"), (
             "laws/sap_corpus.hirsel", "sap_corpus"), ("fixtures/baml/cases.hirsel", "sap_corpus")],
-        limit: 268435456,
+        root_limit: Some(268435456),
         grants: [Tasks],
         runs: [],
     )),

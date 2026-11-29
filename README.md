@@ -39,7 +39,7 @@ provider omits an ID. Replay omits those synthetic IDs on the Gemini wire.
 
 ## Verification
 
-Use the v0.4.1-pre Linux release pinned in the workflow.
+Use the v0.4.2-pre Linux release pinned in the workflow.
 
 ```sh
 hirsel test . --locked --rerun --test-timeout 300
@@ -65,8 +65,5 @@ header operation. Applications pass Clock directly only to policy.
 
 The checked-in wire fixtures are synthetic. The BAML corpus uses the
 upstream expected values and identifies where Hirsel deliberately differs.
-On v0.4.1-pre, an SSE `retry` field whose value overflows u64 can still be
-refused by std. That reproducer stays outside the green package suite until
-a release includes the std fix.
 
 [Packed example](examples/consumer/main.hirsel) · [BAML corpus](fixtures/baml/README.md) · [Workflow](.github/workflows/laws.yml)
