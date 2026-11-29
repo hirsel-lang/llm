@@ -1,0 +1,168 @@
+fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
+    if t.api != OpenAiResponses {
+        return Error(Invalid("wrong API for Responses"))
+    }
+    request_json.validate(t, r, scoped fn(name: String) -> bool {
+        for key in["model", "max_output_tokens", "store", "stream", "instructions", "input",
+            "tools", "tool_choice", "temperature", "reasoning", "include", "prompt_cache_key"] {
+            if key == name {
+                return true
+            }
+        }
+        false
+    })?
+    if let Budget(_) = r.reasoning {
+        return Error(Unsupported(ReasoningBudget))
+    }
+    if let Some(_) = r.cache.handle {
+        return Error(Unsupported(CacheHandle))
+    }
+    if list.len(r.stop) != 0 {
+        return Error(Unsupported(StopSequences))
+    }
+    for turn in r.messages {
+        for part in turn.blocks {
+            match part {
+                SignedText(_, _) => return Error(Unsupported(Replay)),
+                Thinking(item) => {
+                    if item.redacted {
+                        return Error(Unsupported(Replay))
+                    }
+                    if let None() = item.item_id {
+                        return Error(Unsupported(Replay))
+                    }
+                },
+                ToolCall(call) => {
+                    if let Some(_) = call.seal {
+                        return Error(Unsupported(Replay))
+                    }
+                },
+                ToolResult(value) => {
+                    if list.len(value.images) != 0 {
+                        return Error(Unsupported(Images))
+                    }
+                    if value.failed {
+                        return Error(Invalid("Responses has no tool error flag"))
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn message(w: std.json.Writer, mut fields: std.json.Items, role: llm.Role, part: llm.Block) {
+    request_json.text(w, mut fields, "type", "message")
+    request_json.text(w, mut fields, "role", request_json.role(role))
+    request_json.member_array(w, mut fields, "content", scoped fn(out: std.json.Writer,
+        mut parts: std.json.Items) {
+        std.json.element(out, mut parts)
+        std.json.object(out, parts.depth, scoped fn(obj: std.json.Writer,
+            mut content: std.json.Items) {
+            match part {
+                Text(value) => {
+                    request_json.text(obj, mut content, "type", if role == User {
+                        "input_text"
+                    } else {
+                        "output_text"
+                    })
+                    request_json.text(obj, mut content, "text", value)
+                },
+                Image(media) => {
+                    request_json.text(obj, mut content, "type", "input_image")
+                    request_json.text(obj, mut content, "image_url", openai_request.image_url(
+                        media))
+                    request_json.text(obj, mut content, "detail", "auto")
+                },
+                Refusal(value) => {
+                    request_json.text(obj, mut content, "type", "refusal")
+                    request_json.text(obj, mut content, "refusal", value)
+                },
+                _ => fail("Responses message part validated"),
+            }
+        })
+    })
+}
+
+fn reasoning_item(w: std.json.Writer, mut fields: std.json.Items, value: llm.Thought) {
+    let Some(id) = view value.item_id else {
+        fail("reasoning item validated")
+    }
+    request_json.text(w, mut fields, "type", "reasoning")
+    request_json.text(w, mut fields, "id", id)
+    if let Some(signature) = value.seal {
+        request_json.text(w, mut fields, "encrypted_content", signature.token)
+    }
+    request_json.member_array(w, mut fields, "summary", scoped fn(out: std.json.Writer,
+        mut entries: std.json.Items) {
+        for part in value.summary {
+            std.json.element(out, mut entries)
+            std.json.object(out, entries.depth, scoped fn(obj: std.json.Writer,
+                mut content: std.json.Items) {
+                request_json.text(obj, mut content, "type", "summary_text")
+                request_json.text(obj, mut content, "text", part)
+            })
+        }
+    })
+}
+
+fn write_item(w: std.json.Writer, mut fields: std.json.Items, role: llm.Role, part: llm.Block) {
+    match part {
+        ToolCall(call) => {
+            request_json.text(w, mut fields, "type", "function_call")
+            request_json.text(w, mut fields, "call_id", call.id)
+            request_json.text(w, mut fields, "name", call.name)
+            request_json.text(w, mut fields, "arguments", call.args)
+        },
+        ToolResult(value) => {
+            request_json.text(w, mut fields, "type", "function_call_output")
+            request_json.text(w, mut fields, "call_id", value.call_id)
+            request_json.text(w, mut fields, "output", value.text)
+        },
+        Thinking(value) => reasoning_item(w, mut fields, value),
+        _ => message(w, mut fields, role, part),
+    }
+}
+
+pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
+    admit(t, r)?
+    let mut body = string.new()
+    std.json.write(mut body, false, scoped fn(w: std.json.Writer) {
+        std.json.object(w, 0, scoped fn(out: std.json.Writer, mut items: std.json.Items) {
+            request_json.text(out, mut items, "model", t.model)
+            request_json.natural(out, mut items, "max_output_tokens", r.max_output)
+            request_json.flag(out, mut items, "store", false)
+            request_json.flag(out, mut items, "stream", mode == Stream)
+            if r.system != "" {
+                request_json.text(out, mut items, "instructions", r.system)
+            }
+            request_json.member_array(out, mut items, "input", scoped fn(input: std.json.Writer,
+                mut array: std.json.Items) {
+                for turn in r.messages {
+                    for part in turn.blocks {
+                        std.json.element(input, mut array)
+                        std.json.object(input, array.depth, scoped fn(obj: std.json.Writer,
+                            mut fields: std.json.Items) {
+                            write_item(obj, mut fields, turn.role, part)
+                        })
+                    }
+                }
+            })
+            openai_request.tools(out, mut items, r, false)
+            openai_request.temperature(out, mut items, r)
+            openai_request.cache(out, mut items, r)
+            if let Effort(value) = r.reasoning {
+                request_json.member_object(out, mut items, "reasoning", scoped fn(
+                    obj: std.json.Writer, mut fields: std.json.Items) {
+                    request_json.text(obj, mut fields, "effort", request_json.effort(value))
+                })
+                request_json.raw(out, mut items, "include", "[\"reasoning.encrypted_content\"]")
+            }
+            for (name, value) in t.extra {
+                request_json.raw(out, mut items, name, value)
+            }
+        })
+    })
+    request_json.wire(t, "/responses", mode, take body)
+}

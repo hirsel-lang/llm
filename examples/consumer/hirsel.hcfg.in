@@ -1,0 +1,11 @@
+pkg_v1.Package(
+    name: "hirsel.ai/llm_example",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("llm", Published(package: "hirsel.ai/llm", major: 1,
+            root: "@LLM_ROOT@", locator: Archive("llm.hpkg"), authority: [Net, Clock, Secret])),
+    ],
+)

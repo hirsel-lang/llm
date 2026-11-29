@@ -1,0 +1,427 @@
+@test
+fn anthropic_request_matches_reference() -> Result[(), String] {
+    let mut r = llm.request("Be brief.", 64)
+    list.push(mut r.messages, llm.user("Hello"))
+    let Ok(w) = anthropic.build(llm.anthropic_target("claude-opus-4-6"), r, Stream) else {
+        return Error("Anthropic refused a valid request")
+    }
+    assert(w.method == "POST" && w.target == "/v1/messages", "wrong routing")?
+    assert(w.body ==
+        b"{\"model\":\"claude-opus-4-6\",\"max_tokens\":64,\"stream\":true,\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}",
+        "wrong Anthropic body")
+}
+
+@test
+fn assembler_keeps_signed_empty_thinking_and_usage_snapshots() -> Result[(), String] {
+    let mut a = llm.assembler(llm.bounds())
+    let first = llm.Usage(input: Some(9), output: Some(1), cache_read: None, cache_write: None,
+        reasoning: None)
+    let last = llm.Usage(input: None, output: Some(4), cache_read: Some(0), cache_write: None,
+        reasoning: None)
+    if let Error(_) = llm.push(mut a, ThinkingDelta(0, "")) {
+        return Error("empty thinking")
+    }
+    let signature = llm.Seal(api: Anthropic, model: "claude-opus-4-6", token: "signature")
+    if let Error(_) = llm.push(mut a, Seal(0, signature)) {
+        return Error("signature")
+    }
+    if let Error(_) = llm.push(mut a, Usage(first)) {
+        return Error("first usage")
+    }
+    if let Error(_) = llm.push(mut a, Usage(last)) {
+        return Error("last usage")
+    }
+    if let Error(_) = llm.push(mut a, Done(Stop)) {
+        return Error("done")
+    }
+    let Ok(reply) = llm.finish(take a) else {
+        return Error("complete turn refused")
+    }
+    assert(reply.usage.input == Some(9) && reply.usage.output == Some(4) &&
+        reply.usage.cache_read == Some(0), "usage snapshots changed")?
+    let Thinking(thought) = reply.message.blocks[0] else {
+        return Error("missing thinking block")
+    }
+    let Some(actual) = thought.seal else {
+        return Error("missing replay signature")
+    }
+    assert(thought.text == "" && actual.token == "signature", "thinking replay changed")
+}
+
+fn assert(ok: bool, message: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(string.from(message))
+    }
+}
+
+fn anthropic_stream() -> Bytes {
+    string.into_bytes(
+        "\u{feff}event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"cache_read_input_tokens\":8}}}\r\n\r\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"caf\u{e9}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+}
+
+fn assemble_events(events: List[llm.Event]) -> Result[llm.Reply, String] {
+    let mut assembled = llm.assembler(llm.bounds())
+    for event in events {
+        if let Error(_) = llm.push(mut assembled, event) {
+            return Error("assembly refused valid event")
+        }
+    }
+    let Ok(take reply) = llm.finish(take assembled) else {
+        return Error("complete assembly refused")
+    }
+    Ok(take reply)
+}
+
+fn check_reply(reply: llm.Reply) -> Result[(), String] {
+    assert(reply.usage.input == Some(9) && reply.usage.cache_read == Some(8) &&
+        reply.usage.output == Some(4), "usage is not normalized")?
+    assert(list.len(reply.message.blocks) == 1, "unexpected block count")?
+    let Text(content) = reply.message.blocks[0] else {
+        return Error("wrong reply block")
+    }
+    assert(content == "caf\u{e9}", "reply text changed across a byte split")
+}
+
+@test
+fn anthropic_whole_equals_stream_and_any_split() -> Result[(), String] {
+    let t = llm.anthropic_target("claude-opus-4-6")
+    let raw = anthropic_stream()
+    let b = llm.bounds()
+    for split in 0u64 .. list.len(raw) + 1 {
+        let mut parser = anthropic.decoder(t, b)
+        let mut events: List[llm.Event] = list.new()
+        if let Error(_) = anthropic.feed(mut parser, list.slice(raw, 0, split), mut events) {
+            return Error("first feed refused")
+        }
+        if let Error(_) = anthropic.feed(mut parser, list.slice(raw, split, list.len(raw)),
+            mut events) {
+            return Error("second feed refused")
+        }
+        if let Error(_) = anthropic.finish(mut parser, mut events) {
+            return Error("stream finish refused")
+        }
+        check_reply(assemble_events(events)?)?
+    }
+    let mut parser = anthropic.decoder(t, b)
+    let mut events: List[llm.Event] = list.new()
+    for at in 0u64 .. list.len(raw) {
+        if let Error(_) = anthropic.feed(mut parser, list.slice(raw, at, at + 1), mut events) {
+            return Error("one-byte feed refused")
+        }
+    }
+    if let Error(_) = anthropic.finish(mut parser, mut events) {
+        return Error("one-byte stream finish refused")
+    }
+    check_reply(assemble_events(events)?)?
+    list.clear(mut events)
+    let body = string.into_bytes(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"caf\u{e9}\"}],\"usage\":{\"input_tokens\":9,\"cache_read_input_tokens\":8,\"output_tokens\":4},\"stop_reason\":\"end_turn\"}")
+    if let Error(_) = anthropic.whole(t, body, b, mut events) {
+        return Error("whole response refused")
+    }
+    check_reply(assemble_events(events)?)
+}
+
+@test
+fn anthropic_prefix_is_truncated() -> Result[(), String] {
+    let t = llm.anthropic_target("claude-opus-4-6")
+    let raw = anthropic_stream()
+    for cut in 0u64 .. list.len(raw) {
+        let mut parser = anthropic.decoder(t, llm.bounds())
+        let mut events: List[llm.Event] = list.new()
+        if let Error(_) = anthropic.feed(mut parser, list.slice(raw, 0, cut), mut events) {
+            return Error("valid prefix refused before EOF")
+        }
+        if let Error(Truncated) = anthropic.finish(mut parser, mut events) {} else {
+            return Error("unterminated prefix accepted")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn responses_request_matches_reference() -> Result[(), String] {
+    let mut r = llm.request("Be brief.", 64)
+    r.reasoning = Effort(Low)
+    list.push(mut r.messages, llm.user("Hello"))
+    let Ok(w) = openai_responses.build(llm.openai_target("gpt-5"), r, Stream) else {
+        return Error("Responses refused a valid request")
+    }
+    assert(w.target == "/v1/responses", "wrong Responses path")?
+    assert(w.body ==
+        b"{\"model\":\"gpt-5\",\"max_output_tokens\":64,\"store\":false,\"stream\":true,\"instructions\":\"Be brief.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Hello\"}]}],\"reasoning\":{\"effort\":\"low\"},\"include\":[\"reasoning.encrypted_content\"]}",
+        "wrong Responses body")
+}
+
+@test
+fn chat_request_matches_reference() -> Result[(), String] {
+    let mut r = llm.request("Be brief.", 64)
+    list.push(mut r.messages, llm.user("Hello"))
+    let mut t = llm.chat_target("gpt-4o", "/compatible/v1")
+    t.chat.max_tokens_field = "max_tokens"
+    let Ok(w) = openai_chat.build(t, r, Stream) else {
+        return Error("Chat refused a valid request")
+    }
+    assert(w.target == "/compatible/v1/chat/completions", "wrong Chat path")?
+    assert(w.body ==
+        b"{\"model\":\"gpt-4o\",\"max_tokens\":64,\"n\":1,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}]}",
+        "wrong Chat body")
+}
+
+@test
+fn gemini_request_matches_reference() -> Result[(), String] {
+    let mut r = llm.request("Be brief.", 64)
+    list.push(mut r.messages, llm.user("Hello"))
+    let Ok(w) = gemini.build(llm.gemini_target("gemini-2.5-flash"), r, Stream) else {
+        return Error("Gemini refused a valid request")
+    }
+    assert(w.target == "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        "wrong Gemini path")?
+    let Header(header) = view w.auth else {
+        return Error("missing Gemini auth header")
+    }
+    assert(header == "x-goog-api-key", "wrong Gemini auth header")?
+    assert(w.body ==
+        b"{\"systemInstruction\":{\"parts\":[{\"text\":\"Be brief.\"}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Hello\"}]}],\"generationConfig\":{\"maxOutputTokens\":64,\"candidateCount\":1}}",
+        "wrong Gemini body")
+}
+
+fn stream_reply(t: llm.Target, body: Bytes) -> Result[llm.Reply, String] {
+    let mut parser = wire.decoder(t, llm.bounds())
+    let mut events: List[llm.Event] = list.new()
+    if let Error(_) = wire.feed(mut parser, body, mut events) {
+        return Error("stream refused")
+    }
+    if let Error(_) = wire.finish(mut parser, mut events) {
+        return Error("stream did not finish")
+    }
+    assemble_events(events)
+}
+
+@test
+fn chat_parallel_calls_stay_apart_and_reads_late_usage() -> Result[(), String] {
+    let t = llm.chat_target("gpt-4o", "/v1")
+    let reply = stream_reply(t,
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\",\"function\":{\"name\":\"wea\",\"arguments\":\"{\\\"x\\\":\"}},{\"index\":1,\"id\":\"other\",\"function\":{\"name\":\"size\",\"arguments\":\"{\\\"y\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"2}\"}},{\"index\":0,\"id\":\"first\",\"function\":{\"name\":\"ther\",\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":30},\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\ndata: [DONE]\n\n")?
+    assert(list.len(reply.message.blocks) == 2, "parallel calls merged")?
+    let ToolCall(first) = reply.message.blocks[0] else {
+        return Error("missing first call")
+    }
+    let ToolCall(second) = reply.message.blocks[1] else {
+        return Error("missing second call")
+    }
+    assert(first.id == "call_first" && first.name == "weather" && first.args == "{\"x\":1}",
+        "first call fragments corrupted")?
+    assert(second.id == "other" && second.name == "size" && second.args == "{\"y\":2}",
+        "second call fragments corrupted")?
+    assert(reply.usage.input == Some(20) && reply.usage.cache_read == Some(30) &&
+        reply.usage.output == Some(9) && reply.usage.reasoning == Some(2),
+        "late usage did not replace snapshots")
+}
+
+@test
+fn responses_item_done_reconciles_arguments_and_keeps_reasoning() -> Result[(), String] {
+    let t = llm.openai_target("gpt-5")
+    let reply = stream_reply(t,
+        b"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"note\"}],\"encrypted_content\":\"sealed\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"note\"}],\"encrypted_content\":\"sealed\"},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}]}}\n\n")?
+    assert(list.len(reply.message.blocks) == 2, "item snapshots duplicated blocks")?
+    let Thinking(item) = reply.message.blocks[0] else {
+        return Error("missing reasoning")
+    }
+    let Some(signature) = item.seal else {
+        return Error("lost encrypted reasoning")
+    }
+    assert(signature.token == "sealed" && item.summary[0] == "note", "reasoning metadata lost")?
+    let ToolCall(call) = reply.message.blocks[1] else {
+        return Error("missing call")
+    }
+    assert(call.id == "call_1" && call.args == "{\"city\":\"Oslo\"}",
+        "function snapshot duplicated or changed arguments")
+}
+
+@test
+fn gemini_signed_parts_survive_terminal_chunk() -> Result[(), String] {
+    let t = llm.gemini_target("gemini-2.5-flash")
+    let reply = stream_reply(t,
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"text-signed\"},{\"thoughtSignature\":\"call-signed\",\"functionCall\":{\"name\":\"weather\",\"args\":{\"city\":\"Oslo\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":9,\"thoughtsTokenCount\":2}}\n\n")?
+    assert(list.len(reply.message.blocks) == 2, "signature-only text or function part lost")?
+    let SignedText(content, text_seal) = view reply.message.blocks[0] else {
+        return Error("missing signed empty text")
+    }
+    assert(content == "" && text_seal.token == "text-signed", "text seal detached")?
+    let ToolCall(call) = reply.message.blocks[1] else {
+        return Error("missing call")
+    }
+    let Some(call_seal) = call.seal else {
+        return Error("missing call seal")
+    }
+    assert(call_seal.token == "call-signed" && call.synthetic && call.id != "",
+        "call replay identity lost")?
+    assert(reply.usage.input == Some(20) && reply.usage.output == Some(11) &&
+        reply.usage.reasoning == Some(2), "Gemini usage double-counts")
+}
+
+fn all_prefixes_refuse(t: llm.Target, raw: Bytes) -> Result[(), String] {
+    for at in 0u64 .. list.len(raw) {
+        let mut d = wire.decoder(t, llm.bounds())
+        let mut out: List[llm.Event] = list.new()
+        if let Error(_) = wire.feed(mut d, list.slice(raw, 0, at), mut out) {
+            return Error("valid provider prefix failed during feed")
+        }
+        if let Error(Truncated) = wire.finish(mut d, mut out) {} else {
+            return Error("missing terminal was accepted")
+        }
+    }
+    Ok(())
+}
+
+fn check_wire_pair(t: llm.Target, raw: Bytes, full: Bytes) -> Result[(), String] {
+    all_prefixes_refuse(t, raw)?
+    let mut expected: List[llm.Event] = list.new()
+    if let Error(_) = wire.whole(t, full, llm.bounds(), mut expected) {
+        return Error("whole response rejected")
+    }
+    let witness: std.codec.Codec[List[llm.Event]] = std.codec.of()
+    let mut golden: Bytes = list.new()
+    if let Error(_) = std.codec.encode(witness, expected, mut golden) {
+        return Error("whole events did not encode")
+    }
+    let mut drip = wire.decoder(t, llm.bounds())
+    let mut dripped: List[llm.Event] = list.new()
+    for at in 0u64 .. list.len(raw) {
+        if let Error(_) = wire.feed(mut drip, list.slice(raw, at, at + 1), mut dripped) {
+            return Error("one byte partition refused")
+        }
+    }
+    if let Error(_) = wire.finish(mut drip, mut dripped) {
+        return Error("drip terminal refused")
+    }
+    let mut actual: Bytes = list.new()
+    if let Error(_) = std.codec.encode(witness, dripped, mut actual) {
+        return Error("drip events did not encode")
+    }
+    if golden != actual {
+        return Error("whole and one-byte stream have different events")
+    }
+    for at in 0u64 .. list.len(raw) + 1 {
+        let mut d = wire.decoder(t, llm.bounds())
+        let mut out: List[llm.Event] = list.new()
+        if let Error(_) = wire.feed(mut d, list.slice(raw, 0, at), mut out) {
+            return Error("first partition refused")
+        }
+        if let Error(_) = wire.feed(mut d, list.slice(raw, at, list.len(raw)), mut out) {
+            return Error("second partition refused")
+        }
+        if let Error(_) = wire.finish(mut d, mut out) {
+            return Error("split terminal refused")
+        }
+        list.clear(mut actual)
+        if let Error(_) = std.codec.encode(witness, out, mut actual) {
+            return Error("split events did not encode")
+        }
+        if golden != actual {
+            return Error("whole and split stream have different events")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn terminal_contracts_and_whole_stream_parity() -> Result[(), String] {
+    check_wire_pair(llm.anthropic_target("fixture"),
+        b"data: {\"type\":\"message_start\",\"message\":{}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hello\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        b"{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"stop_reason\":\"end_turn\"}")?
+    check_wire_pair(llm.chat_target("fixture", "/v1"),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\n\n",
+        b"{\"choices\":[{\"index\":0,\"message\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}")?
+    check_wire_pair(llm.openai_target("fixture"),
+        b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg1\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\n\n",
+        b"{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg1\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}")?
+    check_wire_pair(llm.gemini_target("fixture"),
+        b"data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
+        b"{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}")?
+    let mut response = wire.decoder(llm.openai_target("fixture"), llm.bounds())
+    let mut events: List[llm.Event] = list.new()
+    if let Error(_) = wire.feed(mut response, b"data: [DONE]\n\n", mut events) {
+        return Error("Responses did not ignore marker")
+    }
+    if let Error(Truncated) = wire.finish(mut response, mut events) {
+        Ok(())
+    } else {
+        Error("Responses marker certified a turn")
+    }
+}
+
+@test
+fn hostile_wire_is_bounded_and_errors_classify() -> Result[(), String] {
+    let result = bound bytes 262144 {
+        let mut caps = llm.bounds()
+        caps.event_bytes = 32
+        let mut d = wire.decoder(llm.anthropic_target("fixture"), caps)
+        let mut out: List[llm.Event] = list.new()
+        wire.feed(mut d,
+            b"data: absolutely no complete provider event can fit inside this frame cap\n\n",
+            mut out)
+    }
+    if let Ok(Error(TooLarge(EventBytes))) = result {} else {
+        return Error("oversized frame missed declared cap")
+    }
+    if let Auth(401) = wire.classify(OpenAiChat, 401, list.new(), b"") {} else {
+        return Error("authentication misclassified")
+    }
+    if let ContextLength = wire.classify(OpenAiResponses, 400, list.new(),
+        b"{\"error\":{\"code\":\"context_length_exceeded\"}}") {} else {
+        return Error("context error misclassified")
+    }
+    if let RateLimited(Some(1501)) = wire.classify(Gemini, 429, list.new(),
+        b"{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"1.500001s\"}]}}") {} else {
+        return Error("Gemini RetryInfo misclassified")
+    }
+    let mut d = wire.decoder(llm.anthropic_target("fixture"), llm.bounds())
+    let mut out: List[llm.Event] = list.new()
+    if let Error(Overloaded(None)) = wire.feed(mut d,
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+        mut out) {
+        Ok(())
+    } else {
+        Error("HTTP 200 error event accepted")
+    }
+}
+
+@test
+fn anthropic_seal_survives_replay() -> Result[(), String] {
+    let t = llm.anthropic_target("fixture")
+    let mut out: List[llm.Event] = list.new()
+    let snapshot =
+        b"{\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"visible-seal\"},{\"type\":\"redacted_thinking\",\"data\":\"redaction-token\"},{\"type\":\"tool_use\",\"id\":\"id1\",\"name\":\"weather\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
+    if let Error(_) = wire.whole(t, snapshot, llm.bounds(), mut out) {
+        return Error("signed whole reply refused")
+    }
+    let reply = assemble_events(out)?
+    let mut request = llm.request("Call weather.", 128)
+    list.push(mut request.messages, llm.user("Weather?"))
+    list.push(mut request.messages, clone(reply.message))
+    let mut blocks: List[llm.Block] = list.new()
+    list.push(mut blocks, ToolResult(llm.Outcome(call_id: "id1", name: "weather", text: "rain",
+        images: list.new(), failed: false)))
+    list.push(mut request.messages, llm.Message(role: User, blocks: take blocks))
+    let Ok(built) = wire.build(t, request, Whole) else {
+        return Error("valid signed replay was refused")
+    }
+    let Ok(body) = string.from_utf8(clone(built.body)) else {
+        return Error("invalid request encoding")
+    }
+    let Some(_) = std.string.find(body, 0, "\"signature\":\"visible-seal\"") else {
+        return Error("signature disappeared")
+    }
+    let Some(_) = std.string.find(body, 0, "\"data\":\"redaction-token\"") else {
+        return Error("redaction disappeared")
+    }
+    if let Error(Unsupported(Replay)) = wire.build(llm.anthropic_target("other"), request, Whole) {
+        Ok(())
+    } else {
+        Error("cross-model signed replay was sent")
+    }
+}

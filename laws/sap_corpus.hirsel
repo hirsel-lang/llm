@@ -1,0 +1,108 @@
+type Shape: key = Numbers | Keyed | StringList | UnionShape | Picker | PendingFields | Grouped
+
+type Row {
+    name: String,
+    shape: Shape,
+    raw: String,
+    expected: String
+}
+
+type WithKey: codec {
+    key: String
+}
+
+type ManyStrings: codec {
+    hi: List[String]
+}
+
+type OneString: codec {
+    foo: String
+}
+
+type Pick: codec = Many(ManyStrings) | One(OneString)
+
+type CatA: codec = A | UnusedA
+
+type CatB: codec = C | D
+
+type CatC: codec = E | F | G | H | I
+
+type APicker: codec {
+    cat: CatA
+}
+
+type BPicker: codec {
+    cat: CatB,
+    item: i64
+}
+
+type Value: codec = AsInt(i64) | AsText(String)
+
+type CPicker: codec {
+    cat: CatC,
+    item: Option[Value],
+    data: Option[i64]
+}
+
+type Mixed: codec = PickA(APicker) | PickB(BPicker) | PickC(CPicker)
+
+type Required: codec {
+    text: String,
+    list_values: List[i64],
+    dict: Map[String, i64],
+    maybe: Option[i64],
+    literal: String,
+    one: String
+}
+
+fn normalized[T](witness: std.codec.Codec[T], row: Row) -> Result[(), String] {
+    let Ok(t) = sap.target(witness) else {
+        return Error("fixture schema refused")
+    }
+    let mut out = string.new()
+    if let Error(_) = sap.align(t, row.raw, sap.limits(), Final, mut out) {
+        return Error(string.from(row.name))
+    }
+    if out != row.expected {
+        return Error(string.from(row.name))
+    }
+    if let Error(_) = sap.parse(t, row.raw, sap.limits()) {
+        return Error(string.from(row.name))
+    }
+    Ok(())
+}
+
+@test
+fn baml_reviewed_corpus() -> Result[(), String] {
+    for row in harvested() {
+        match row.shape {
+            Numbers => normalized((std.codec.of() : std.codec.Codec[List[i64]]), row)?,
+            Keyed => normalized((std.codec.of() : std.codec.Codec[WithKey]), row)?,
+            StringList => normalized((std.codec.of() : std.codec.Codec[ManyStrings]), row)?,
+            UnionShape => normalized((std.codec.of() : std.codec.Codec[Pick]), row)?,
+            Picker => normalized((std.codec.of() : std.codec.Codec[Mixed]), row)?,
+            PendingFields => {
+                let witness: std.codec.Codec[Required] = std.codec.of()
+                let Ok(t) = sap.target(witness) else {
+                    return Error("pending fixture schema refused")
+                }
+                let Error(Pending(path)) = sap.partial(t, row.raw, sap.limits()) else {
+                    return Error(string.from(row.name))
+                }
+                if path != row.expected {
+                    return Error(string.from(row.name))
+                }
+            },
+            Grouped => {
+                let witness: std.codec.Codec[i64] = std.codec.of()
+                let Ok(t) = sap.target(witness) else {
+                    return Error("grouped fixture schema refused")
+                }
+                if let Ok(_) = sap.parse(t, row.raw, sap.limits()) {
+                    return Error(string.from(row.name))
+                }
+            },
+        }
+    }
+    Ok(())
+}

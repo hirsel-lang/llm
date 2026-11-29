@@ -1,0 +1,196 @@
+const MAX: u64 = 18446744073709551615
+
+fn digits(raw: Bytes, start: u64, end: u64, max: u64) -> Option[u64] {
+    if start >= end || end > list.len(raw) {
+        return None
+    }
+    match std.int.parse_decimal_span(raw, start, end, max) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn decimal(raw: Bytes) -> Option[u64] {
+    if list.len(raw) == 0 {
+        return None
+    }
+    for c in raw {
+        if !std.int.is_ascii_digit(c) {
+            return None
+        }
+    }
+    Some(if let Some(n) = digits(raw, 0, list.len(raw), MAX) {
+        n
+    } else {
+        MAX
+    })
+}
+
+fn month(raw: Bytes) -> Option[u8] {
+    let mut n = 1u8
+    for name in[b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct",
+        b"Nov", b"Dec"] {
+        if name == raw {
+            return Some(n)
+        }
+        n += 1
+    }
+    None
+}
+
+fn weekday(raw: Bytes) -> Option[std.time.Weekday] {
+    if raw == b"Mon" || raw == b"Monday" {
+        return Some(Monday)
+    }
+    if raw == b"Tue" || raw == b"Tuesday" {
+        return Some(Tuesday)
+    }
+    if raw == b"Wed" || raw == b"Wednesday" {
+        return Some(Wednesday)
+    }
+    if raw == b"Thu" || raw == b"Thursday" {
+        return Some(Thursday)
+    }
+    if raw == b"Fri" || raw == b"Friday" {
+        return Some(Friday)
+    }
+    if raw == b"Sat" || raw == b"Saturday" {
+        return Some(Saturday)
+    }
+    if raw == b"Sun" || raw == b"Sunday" {
+        return Some(Sunday)
+    }
+    None
+}
+
+fn date_time(year: u64, mon: u8, day: u64, raw: Bytes, wday: std.time.Weekday, check_day: bool) ->
+    Option[i64] {
+    if list.len(raw) != 8 || raw[2] != b':' || raw[5] != b':' {
+        return None
+    }
+    let hour = digits(raw, 0, 2, 23)?
+    let minute = digits(raw, 3, 5, 59)?
+    let second = digits(raw, 6, 8, 60)?
+    let date = std.time.date(int.truncate(year), mon, int.truncate(day))?
+    if check_day && std.time.weekday(date) != wday {
+        return None
+    }
+    let last: u8 = int.truncate(order.min(second, 59))
+    let utc = std.time.at(date, int.truncate(hour), int.truncate(minute), last, 0)?
+    let stamp = std.time.timestamp(utc, 0)?
+    Some(std.time.unix_ms(stamp) + if second == 60 {
+        1000
+    } else {
+        0
+    })
+}
+
+fn short_year(n: u64, sample: Option[u64]) -> Option[u64] {
+    let Some(wall) = sample else {
+        return Some(2000 + n)
+    }
+    let stamp = std.time.from_unix_ms(wall)?
+    let date = std.time.date_of(std.time.civil(stamp, 0)?)
+    let current: u64 = int.widen(std.time.year(date))
+    let century = current - current % 100
+    let candidate = century + n
+    if candidate > current + 50 && candidate >= 100 {
+        Some(candidate - 100)
+    } else if candidate + 50 < current {
+        Some(candidate + 100)
+    } else {
+        Some(candidate)
+    }
+}
+
+fn http_date(raw: Bytes, sample: Option[u64]) -> Option[i64] {
+    let n = list.len(raw)
+    if n == 29 && raw[3] == b',' {
+        if raw[4] != b' ' || raw[7] != b' ' || raw[11] != b' ' || raw[16] != b' ' || list.slice(raw,
+            25, 29) != b" GMT" {
+            return None
+        }
+        let wday = weekday(list.slice(raw, 0, 3))?
+        let day = digits(raw, 5, 7, 31)?
+        let mon = month(list.slice(raw, 8, 11))?
+        let year = digits(raw, 12, 16, 9999)?
+        return date_time(year, mon, day, list.slice(raw, 17, 25), wday, true)
+    }
+    if let Some(comma) = list.find_byte(raw, 0, n, b',') {
+        if comma < 6 || comma > 9 || n - comma != 24 {
+            return None
+        }
+        let wday = weekday(list.slice(raw, 0, comma))?
+        let start = comma + 2
+        if raw[comma + 1] != b' ' || raw[start + 2] != b'-' || raw[start + 6] != b'-' || raw[start +
+            9] != b' ' || list.slice(raw, start + 18, n) != b" GMT" {
+            return None
+        }
+        let day = digits(raw, start, start + 2, 31)?
+        let mon = month(list.slice(raw, start + 3, start + 6))?
+        let year = short_year(digits(raw, start + 7, start + 9, 99)?, sample)?
+        return date_time(year, mon, day, list.slice(raw, start + 10, start + 18), wday, sample !=
+            None)
+    }
+    if n == 24 && raw[3] == b' ' && raw[7] == b' ' && raw[10] == b' ' && raw[19] == b' ' {
+        let wday = weekday(list.slice(raw, 0, 3))?
+        let mon = month(list.slice(raw, 4, 7))?
+        let day_start = if raw[8] == b' ' {
+            9u64
+        } else {
+            8u64
+        }
+        let day = digits(raw, day_start, 10, 31)?
+        let year = digits(raw, 20, 24, 9999)?
+        return date_time(year, mon, day, list.slice(raw, 11, 19), wday, true)
+    }
+    None
+}
+
+fn date_delay(raw: Bytes, sample: Option[u64]) -> Option[u64] {
+    let date = http_date(raw, sample)?
+    let Some(now) = sample else {
+        return Some(MAX)
+    }
+    if date <= 0 {
+        return Some(0)
+    }
+    let positive: u64 = int.narrow(date)
+    Some(if positive > now {
+        positive - now
+    } else {
+        0
+    })
+}
+
+fn latest(old: Option[u64], n: u64) -> Option[u64] {
+    if let Some(o) = old {
+        Some(order.max(o, n))
+    } else {
+        Some(n)
+    }
+}
+
+pub fn from_headers(headers: List[(String, String)], wall_ms: Option[u64]) -> Option[u64] {
+    let mut milliseconds: Option[u64] = None
+    let mut delay: Option[u64] = None
+    for (name, content) in headers {
+        let raw = string.as_bytes(std.string.trim_ascii(content))
+        if std.string.eq_ignore_case(name, "retry-after-ms") {
+            if let Some(n) = decimal(raw) {
+                milliseconds = latest(milliseconds, n)
+            }
+        } else if std.string.eq_ignore_case(name, "retry-after") {
+            if let Some(seconds) = decimal(raw) {
+                delay = latest(delay, int.saturating_mul(seconds, 1000u64))
+            } else if let Some(n) = date_delay(raw, wall_ms) {
+                delay = latest(delay, n)
+            }
+        }
+    }
+    if let Some(value) = milliseconds {
+        Some(value)
+    } else {
+        delay
+    }
+}

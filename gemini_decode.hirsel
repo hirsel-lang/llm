@@ -1,0 +1,406 @@
+type Part: key = Plain | Thought
+
+type State: send {
+    b: llm.Bounds,
+    blocks: u64,
+    text_bytes: u64,
+    last: Option[Part],
+    counts: llm.Usage,
+    stop: Option[llm.StopReason],
+    response_id: String,
+    ids: Map[String, bool],
+    terminal: bool
+}
+
+pub opaque type Decoder: send {
+    target: llm.Target,
+    sse: framing.Decoder,
+    state: State
+}
+
+fn state(b: llm.Bounds) -> State {
+    State(b, blocks: 0, text_bytes: 0, last: None, counts: llm.usage(), stop: None, response_id: "",
+        ids: map.new(), terminal: false)
+}
+
+pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
+    Decoder(target: clone(t), sse: framing.decoder(b), state: state(b))
+}
+
+fn reserve(mut progress: State, n: u64) -> Result[(), llm.Error] {
+    if n > progress.b.text_bytes - progress.text_bytes {
+        return Error(TooLarge(TextBytes))
+    }
+    progress.text_bytes += n
+    Ok(())
+}
+
+fn fresh(mut progress: State) -> Result[u64, llm.Error] {
+    if progress.blocks == progress.b.blocks {
+        return Error(TooLarge(Blocks))
+    }
+    let id = progress.blocks
+    progress.blocks += 1
+    Ok(id)
+}
+
+fn signature_size(t: llm.Target, signature: Option[View[String]]) -> u64 {
+    if let Some(token) = signature {
+        int.saturating_add(string.byte_len(t.model), string.byte_len(token))
+    } else {
+        0
+    }
+}
+
+fn decode_call(t: llm.Target, mut progress: State, doc: std.json.Json, signature: Option[View[
+    String]], at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let Some(args) = response_json.field(doc, "args") else {
+        return Error(Parse(at))
+    }
+    let Obj(_) = args else {
+        return Error(Parse(at))
+    }
+    let serialized = response_json.compact(args)
+    if string.byte_len(serialized) > progress.b.args_bytes {
+        return Error(TooLarge(ArgsBytes))
+    }
+    let name = response_json.text_required(doc, "name", at)?
+    if name == "" {
+        return Error(Parse(at))
+    }
+    let existing = response_json.optional_text(doc, "id", at)?
+    let absent = if let Some(raw) = existing {
+        raw == ""
+    } else {
+        true
+    }
+    let index = fresh(mut progress)?
+    let id = if absent {
+        let mut id = string.from("gemini:")
+        string.push(mut id, progress.response_id)
+        string.push(mut id, ":")
+        string.push_u64(mut id, index)
+        take id
+    } else {
+        let Some(id) = existing else {
+            fail("checked identifier")
+        }
+        string.from(id)
+    }
+    if map.get(progress.ids, id) != None {
+        return Error(Parse(at))
+    }
+    reserve(mut progress, int.saturating_add(signature_size(t, signature), int.saturating_add(
+        string.byte_len(id), string.byte_len(name))))?
+    let _ = map.insert(mut progress.ids, string.from(id), true)
+    list.push(mut out, ToolCallStart(index, take id, string.from(name)))
+    if absent {
+        list.push(mut out, SyntheticCall(index))
+    }
+    list.push(mut out, ToolCallDelta(index, take serialized))
+    if let Some(token) = signature {
+        list.push(mut out, Seal(index, response_json.seal(t, token)))
+    }
+    list.push(mut out, ToolCallEnd(index))
+    progress.last = None
+    Ok(())
+}
+
+fn decode_part(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut out: List[
+    llm.Event]) -> Result[(), llm.Error] {
+    let signature = response_json.optional_text(doc, "thoughtSignature", at)?
+    let content = response_json.optional_text(doc, "text", at)?
+    if let Some(function) = response_json.field(doc, "functionCall") {
+        if let Some(_) = content {
+            return Error(Parse(at))
+        }
+        return decode_call(t, mut progress, function, signature, at, mut out)
+    }
+    if let None() = content {
+        if let None() = signature {
+            return Error(Unsupported(Replay))
+        }
+    }
+    let value = if let Some(text_value) = content {
+        text_value
+    } else {
+        ""
+    }
+    let kind = if response_json.flag(doc, "thought") {
+        Thought
+    } else {
+        Plain
+    }
+    let is_signed = if let Some(_) = signature {
+        true
+    } else {
+        false
+    }
+    reserve(mut progress, int.saturating_add(signature_size(t, signature), string.byte_len(value)))?
+    let index = if !is_signed && progress.last == Some(kind) {
+        progress.blocks - 1
+    } else {
+        fresh(mut progress)?
+    }
+    let event: llm.Event = if kind == Thought {
+        ThinkingDelta(index, string.from(value))
+    } else {
+        TextDelta(index, string.from(value))
+    }
+    list.push(mut out, take event)
+    if let Some(token) = signature {
+        list.push(mut out, Seal(index, response_json.seal(t, token)))
+    }
+    progress.last = if is_signed {
+        None
+    } else {
+        Some(kind)
+    }
+    Ok(())
+}
+
+fn stop_reason(value: String, calls: bool) -> llm.StopReason {
+    if value == "STOP" {
+        return if calls {
+            ToolUse
+        } else {
+            Stop
+        }
+    }
+    if value == "MAX_TOKENS" {
+        return Length
+    }
+    if value == "SAFETY" || value == "RECITATION" || value == "BLOCKLIST" || value ==
+        "PROHIBITED_CONTENT" || value == "SPII" || value == "IMAGE_SAFETY" || value ==
+        "MODEL_ARMOR" {
+        return Filtered
+    }
+    Other(string.from(value))
+}
+
+fn duration_ms(value: String) -> Option[u64] {
+    let Some(digits) = std.string.strip_suffix(value, "s") else {
+        return None
+    }
+    if let Some((whole_seconds, fractional)) = std.string.split_once(digits, ".") {
+        let Ok(seconds) = (int.parse(whole_seconds) : Result[u64, ParseError]) else {
+            return None
+        }
+        let raw = string.as_bytes(fractional)
+        if list.len(raw) == 0 || list.len(raw) > 9 {
+            return None
+        }
+        let mut ms = 0u64
+        let mut round = false
+        for i in 0u64 .. list.len(raw) {
+            let digit = raw[i]
+            if !std.int.is_ascii_digit(digit) {
+                return None
+            }
+            if i < 3 {
+                ms = ms * 10 + int.widen(digit - b'0')
+            } else if digit != b'0' {
+                round = true
+            }
+        }
+        for _ in list.len(raw) .. order.max(list.len(raw), 3) {
+            ms *= 10
+        }
+        if round {
+            ms += 1
+        }
+        return Some(int.saturating_add(int.saturating_mul(seconds, 1000u64), ms))
+    }
+    let Ok(seconds) = (int.parse(digits) : Result[u64, ParseError]) else {
+        return None
+    }
+    Some(int.saturating_mul(seconds, 1000u64))
+}
+
+fn retry_info(problem: std.json.Json) -> Option[u64] {
+    let Some(Arr(details)) = response_json.field(problem, "details") else {
+        return None
+    }
+    let mut chosen: Option[u64] = None
+    for detail in details {
+        if let Some(kind) = response_json.value(detail, "@type") {
+            if kind == "type.googleapis.com/google.rpc.RetryInfo" {
+                if let Some(delay) = response_json.value(detail, "retryDelay") {
+                    if let Some(ms) = duration_ms(delay) {
+                        chosen = Some(order.max(response_json.zero_default(chosen), ms))
+                    }
+                }
+            }
+        }
+    }
+    chosen
+}
+
+fn provider_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
+    let Some(problem) = response_json.field(doc, "error") else {
+        return response_json.error(status, "", retry)
+    }
+    let delay = if let Some(_) = retry {
+        retry
+    } else {
+        retry_info(problem)
+    }
+    if let Some(code) = response_json.value(problem, "status") {
+        if code == "RESOURCE_EXHAUSTED" {
+            return RateLimited(delay)
+        }
+        if code == "UNAVAILABLE" {
+            return Overloaded(delay)
+        }
+        return response_json.error(status, code, delay)
+    }
+    response_json.error(status, "", delay)
+}
+
+fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut out: List[
+    llm.Event]) -> Result[(), llm.Error] {
+    if let Some(_) = response_json.field(doc, "error") {
+        return Error(provider_error(doc, 200, None))
+    }
+    if let Some(id) = response_json.optional_text(doc, "responseId", at)? {
+        if progress.response_id != "" && progress.response_id != id {
+            return Error(Parse(at))
+        }
+        if progress.response_id == "" {
+            reserve(mut progress, string.byte_len(id))?
+            progress.response_id = string.from(id)
+        }
+    }
+    if let Some(meta) = response_json.field(doc, "usageMetadata") {
+        let raw = llm.Usage(input: response_json.number(meta, "promptTokenCount"),
+            output: response_json.number(meta, "candidatesTokenCount"),
+            cache_read: response_json.number(meta, "cachedContentTokenCount"), cache_write: None,
+            reasoning: response_json.number(meta, "thoughtsTokenCount"))
+        progress.counts = llm.merge_usage(progress.counts, raw)
+    }
+    if let Some(feedback) = response_json.field(doc, "promptFeedback") {
+        if let Some(reason) = response_json.optional_text(feedback, "blockReason", at)? {
+            if reason != "BLOCK_REASON_UNSPECIFIED" {
+                if progress.blocks != 0 {
+                    return Error(Parse(at))
+                }
+                progress.stop = Some(Filtered)
+            }
+        }
+    }
+    let Some(value) = response_json.field(doc, "candidates") else {
+        return Ok(())
+    }
+    let Arr(candidates) = value else {
+        return Error(Parse(at))
+    }
+    if seq.len(candidates) > 1 {
+        return Error(Parse(at))
+    }
+    for candidate in candidates {
+        if let Some(_) = progress.stop {
+            return Error(Parse(at))
+        }
+        if let Some(index) = response_json.number(candidate, "index") {
+            if index != 0 {
+                return Error(Parse(at))
+            }
+        }
+        if let Some(content) = response_json.field(candidate, "content") {
+            if let Some(raw) = response_json.field(content, "parts") {
+                let Arr(parts) = raw else {
+                    return Error(Parse(at))
+                }
+                for entry in parts {
+                    decode_part(t, mut progress, entry, at, mut out)?
+                }
+            }
+        }
+        if let Some(reason) = response_json.optional_text(candidate, "finishReason", at)? {
+            if reason != "FINISH_REASON_UNSPECIFIED" {
+                progress.stop = Some(stop_reason(reason, map.len(progress.ids) != 0))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit(mut progress: State, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if progress.terminal {
+        return Ok(())
+    }
+    let Some(stop) = view progress.stop else {
+        return Error(Truncated)
+    }
+    let mut raw = progress.counts
+    if let Some(n) = raw.output {
+        let thought = response_json.zero_default(raw.reasoning)
+        if thought > 18446744073709551615u64 - n {
+            return Error(Parse(0))
+        }
+        raw.output = Some(n + thought)
+    }
+    let final_usage = response_json.without_cache(raw, 0)?
+    list.push(mut out, Usage(final_usage))
+    list.push(mut out, Done(clone(stop)))
+    progress.terminal = true
+    Ok(())
+}
+
+fn accept(t: llm.Target, mut parser: framing.Decoder, mut progress: State, input: Bytes,
+    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, at: u64) -> Result[bool,
+        llm.Error] {
+        region arena {
+            let Ok(doc) = std.json.parse(arena, frame.data) else {
+                return Error(Parse(at))
+            }
+            response_json.check(doc, at)?
+            reduce(t, mut progress, doc, at, mut out)?
+        }
+        Ok(false)
+    })
+}
+
+pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    accept(d.target, mut d.sse, mut d.state, input, mut out)
+}
+
+pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if let None() = d.state.stop {
+        return Error(Truncated)
+    }
+    framing.finish(mut d.sse)?
+    commit(mut d.state, mut out)
+}
+
+pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
+    llm.Error] {
+    if list.len(body) > b.response_bytes {
+        return Error(TooLarge(ResponseBytes))
+    }
+    let Ok(input) = string.from_utf8(clone(body)) else {
+        return Error(Parse(0))
+    }
+    let mut progress = state(b)
+    region arena {
+        let Ok(doc) = std.json.parse(arena, input) else {
+            return Error(Parse(0))
+        }
+        response_json.check(doc, 0)?
+        reduce(t, mut progress, doc, 0, mut out)?
+    }
+    commit(mut progress, mut out)
+}
+
+pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
+    let retry = response_json.hint(headers)
+    if let Ok(take input) = string.from_utf8(clone(body)) {
+        region arena {
+            if let Ok(doc) = std.json.parse(arena, input) {
+                return provider_error(doc, status, retry)
+            }
+        }
+    }
+    response_json.error(status, "", retry)
+}

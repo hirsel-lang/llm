@@ -1,0 +1,21 @@
+// BAML SAP fixture inputs. Extracted by tools/harvest.
+// Upstream commit dd7bc974eee07b442d1b0b3061d7990d0e0adc81. See fixtures/baml/README.md and LICENSE.
+fn harvested() -> Inline[Row, 8] {
+    [
+        Row(name: "test_trailing_comma_array_2", shape: Numbers, raw: "[1, 2, 3,]",
+            expected: "[1,2,3]"),
+        Row(name: "test_invalid_array", shape: Numbers, raw: "[1, 2, 3", expected: "[1,2,3]"),
+        Row(name: "test_trailing_comma_object", shape: Keyed, raw: "{\"key\": \"value\",}",
+            expected: "{\"key\":\"value\"}"),
+        Row(name: "test_string_from_obj_and_string", shape: StringList,
+            raw: "The output is: {\"hi\": [\"a\", \"b\"]}", expected: "{\"hi\":[\"a\",\"b\"]}"),
+        Row(name: "test_union", shape: UnionShape, raw: "{\"hi\": [\"a\", \"b\"]}",
+            expected: "{\"Many\":{\"hi\":[\"a\",\"b\"]}}"),
+        Row(name: "test_union2", shape: Picker,
+            raw: "```json\n  {\n    \"cat\": \"E\",\n    \"item\": \"28558C\",\n    \"data\": null\n  }\n  ```",
+            expected: "{\"PickC\":{\"cat\":\"E\",\"item\":{\"AsText\":\"28558C\"},\"data\":null}}"),
+        Row(name: "test_defaults_fill_pending_fields", shape: PendingFields, raw: "{",
+            expected: "/text"),
+        Row(name: "test_number_2", shape: Grouped, raw: "12,111", expected: ""),
+    ]
+}

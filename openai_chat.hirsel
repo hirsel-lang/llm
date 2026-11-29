@@ -1,0 +1,212 @@
+fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
+    if t.api != OpenAiChat {
+        return Error(Invalid("wrong API for Chat"))
+    }
+    if t.chat.max_tokens_field != "max_tokens" && t.chat.max_tokens_field !=
+        "max_completion_tokens" {
+        return Error(Invalid("invalid Chat token-cap field"))
+    }
+    if let Some(field) = t.chat.reasoning_field {
+        if field != "reasoning" && field != "reasoning_content" {
+            return Error(Invalid("invalid Chat reasoning field"))
+        }
+    }
+    request_json.validate(t, r, scoped fn(name: String) -> bool {
+        for key in["model", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options",
+            "messages", "tools", "tool_choice", "temperature", "reasoning_effort", "stop",
+            "prompt_cache_key"] {
+            if key == name {
+                return true
+            }
+        }
+        false
+    })?
+    if let Budget(_) = r.reasoning {
+        return Error(Unsupported(ReasoningBudget))
+    }
+    if let Some(_) = r.cache.handle {
+        return Error(Unsupported(CacheHandle))
+    }
+    for turn in r.messages {
+        let mut seen_call = false
+        let mut results = 0u64
+        let mut refusal = false
+        for part in turn.blocks {
+            match part {
+                Thinking(_) => return Error(Unsupported(Replay)),
+                SignedText(_, _) => return Error(Unsupported(Replay)),
+                ToolCall(call) => {
+                    if let Some(_) = call.seal {
+                        return Error(Unsupported(Replay))
+                    }
+                    seen_call = true
+                },
+                ToolResult(value) => {
+                    if list.len(value.images) != 0 {
+                        return Error(Unsupported(Images))
+                    }
+                    if value.failed {
+                        return Error(Invalid("Chat has no tool error flag"))
+                    }
+                    results += 1
+                },
+                Refusal(_) => {
+                    if seen_call || refusal {
+                        return Error(Invalid("unrepresentable Chat refusal"))
+                    }
+                    refusal = true
+                },
+                _ => if seen_call {
+                    return Error(Invalid("Chat content must precede tool calls"))
+                },
+            }
+        }
+        if results != 0 && results != list.len(turn.blocks) {
+            return Error(Invalid("Chat tool results must be in a dedicated message"))
+        }
+        if refusal && list.len(turn.blocks) != 1 {
+            return Error(Invalid("Chat refusal must be a separate message"))
+        }
+    }
+    Ok(())
+}
+
+fn messages(w: std.json.Writer, mut fields: std.json.Items, r: llm.Request) {
+    request_json.member_array(w, mut fields, "messages", scoped fn(out: std.json.Writer,
+        mut array: std.json.Items) {
+        if r.system != "" {
+            std.json.element(out, mut array)
+            std.json.object(out, array.depth, scoped fn(obj: std.json.Writer,
+                mut row: std.json.Items) {
+                request_json.text(obj, mut row, "role", "system")
+                request_json.text(obj, mut row, "content", r.system)
+            })
+        }
+        for turn in r.messages {
+            if let ToolResult(_) = turn.blocks[0] {
+                for part in turn.blocks {
+                    let ToolResult(value) = part else {
+                        fail("validated tool result turn")
+                    }
+                    std.json.element(out, mut array)
+                    std.json.object(out, array.depth, scoped fn(obj: std.json.Writer,
+                        mut row: std.json.Items) {
+                        request_json.text(obj, mut row, "role", "tool")
+                        request_json.text(obj, mut row, "tool_call_id", value.call_id)
+                        request_json.text(obj, mut row, "content", value.text)
+                    })
+                }
+            } else {
+                std.json.element(out, mut array)
+                std.json.object(out, array.depth, scoped fn(obj: std.json.Writer,
+                    mut row: std.json.Items) {
+                    request_json.text(obj, mut row, "role", request_json.role(turn.role))
+                    write_turn(obj, mut row, turn)
+                })
+            }
+        }
+    })
+}
+
+fn write_turn(w: std.json.Writer, mut fields: std.json.Items, turn: llm.Message) {
+    let mut content = 0u64
+    let mut calls = 0u64
+    for part in turn.blocks {
+        if let ToolCall(_) = part {
+            calls += 1
+        } else {
+            content += 1
+        }
+    }
+    if let Refusal(value) = turn.blocks[0] {
+        request_json.text(w, mut fields, "refusal", value)
+    } else if content > 0 {
+        if let Text(value) = turn.blocks[0] {
+            if content == 1 {
+                request_json.text(w, mut fields, "content", value)
+            } else {
+                write_content(w, mut fields, turn, content)
+            }
+        } else {
+            write_content(w, mut fields, turn, content)
+        }
+    }
+    if calls != 0 {
+        request_json.member_array(w, mut fields, "tool_calls", scoped fn(out: std.json.Writer,
+            mut entries: std.json.Items) {
+            for i in content .. list.len(turn.blocks) {
+                let ToolCall(call) = turn.blocks[i] else {
+                    fail("validated call")
+                }
+                std.json.element(out, mut entries)
+                std.json.object(out, entries.depth, scoped fn(obj: std.json.Writer,
+                    mut props: std.json.Items) {
+                    request_json.text(obj, mut props, "id", call.id)
+                    request_json.text(obj, mut props, "type", "function")
+                    request_json.member_object(obj, mut props, "function", scoped fn(
+                        fun: std.json.Writer, mut details: std.json.Items) {
+                        request_json.text(fun, mut details, "name", call.name)
+                        request_json.text(fun, mut details, "arguments", call.args)
+                    })
+                })
+            }
+        })
+    }
+}
+
+fn write_content(w: std.json.Writer, mut fields: std.json.Items, turn: llm.Message, n: u64) {
+    request_json.member_array(w, mut fields, "content", scoped fn(out: std.json.Writer,
+        mut entries: std.json.Items) {
+        for i in 0u64 .. n {
+            std.json.element(out, mut entries)
+            std.json.object(out, entries.depth, scoped fn(obj: std.json.Writer,
+                mut props: std.json.Items) {
+                match turn.blocks[i] {
+                    Text(value) => {
+                        request_json.text(obj, mut props, "type", "text")
+                        request_json.text(obj, mut props, "text", value)
+                    },
+                    Image(media) => {
+                        request_json.text(obj, mut props, "type", "image_url")
+                        request_json.member_object(obj, mut props, "image_url", scoped fn(
+                            image: std.json.Writer, mut details: std.json.Items) {
+                            request_json.text(image, mut details, "url", openai_request.image_url(
+                                media))
+                        })
+                    },
+                    _ => fail("Chat content validated"),
+                }
+            })
+        }
+    })
+}
+
+pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
+    admit(t, r)?
+    let mut body = string.new()
+    std.json.write(mut body, false, scoped fn(w: std.json.Writer) {
+        std.json.object(w, 0, scoped fn(out: std.json.Writer, mut items: std.json.Items) {
+            request_json.text(out, mut items, "model", t.model)
+            request_json.natural(out, mut items, t.chat.max_tokens_field, r.max_output)
+            request_json.natural(out, mut items, "n", 1)
+            request_json.flag(out, mut items, "stream", mode == Stream)
+            if mode == Stream && t.chat.stream_usage {
+                request_json.raw(out, mut items, "stream_options", "{\"include_usage\":true}")
+            }
+            messages(out, mut items, r)
+            openai_request.tools(out, mut items, r, true)
+            openai_request.temperature(out, mut items, r)
+            openai_request.cache(out, mut items, r)
+            if let Effort(value) = r.reasoning {
+                request_json.text(out, mut items, "reasoning_effort", request_json.effort(value))
+            }
+            if list.len(r.stop) != 0 {
+                request_json.strings(out, mut items, "stop", r.stop)
+            }
+            for (name, value) in t.extra {
+                request_json.raw(out, mut items, name, value)
+            }
+        })
+    })
+    request_json.wire(t, "/chat/completions", mode, take body)
+}

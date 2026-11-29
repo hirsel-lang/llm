@@ -1,0 +1,567 @@
+type Kind: key = MessageItem | ReasoningOutput | FunctionItem
+
+type PartKind: key = Plain | RefusalPart | Summary
+
+type Part: send {
+    index: u64,
+    kind: PartKind,
+    data: String
+}
+
+type Item: send {
+    id: String,
+    kind: Kind,
+    block: u64,
+    parts: List[Part],
+    call_id: String,
+    name: String,
+    args: String,
+    encrypted: Option[String],
+    accounted: bool,
+    ended: bool
+}
+
+type State: send {
+    b: llm.Bounds,
+    items: List[Item],
+    ids: Map[String, bool],
+    call_ids: Map[String, bool],
+    blocks: u64,
+    text_bytes: u64,
+    counts: llm.Usage,
+    terminal: bool
+}
+
+pub opaque type Decoder: send {
+    target: llm.Target,
+    sse: framing.Decoder,
+    state: State
+}
+
+fn state(b: llm.Bounds) -> State {
+    State(b, items: list.new(), ids: map.new(), call_ids: map.new(), blocks: 0, text_bytes: 0,
+        counts: llm.usage(), terminal: false)
+}
+
+pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
+    Decoder(target: clone(t), sse: framing.decoder(b), state: state(b))
+}
+
+fn reserve(mut progress: State, n: u64) -> Result[(), llm.Error] {
+    if n > progress.b.text_bytes - progress.text_bytes {
+        return Error(TooLarge(TextBytes))
+    }
+    progress.text_bytes += n
+    Ok(())
+}
+
+fn fresh(mut progress: State) -> Result[u64, llm.Error] {
+    if progress.blocks >= progress.b.blocks {
+        return Error(TooLarge(Blocks))
+    }
+    let index = progress.blocks
+    progress.blocks += 1
+    Ok(index)
+}
+
+fn kind_of(doc: std.json.Json, at: u64) -> Result[Kind, llm.Error] {
+    let kind = response_json.text_required(doc, "type", at)?
+    if kind == "message" {
+        return Ok(MessageItem)
+    }
+    if kind == "reasoning" {
+        return Ok(ReasoningOutput)
+    }
+    if kind == "function_call" {
+        return Ok(FunctionItem)
+    }
+    Error(Unsupported(Replay))
+}
+
+fn add(mut progress: State, public_index: u64, doc: std.json.Json, at: u64, mut out: List[
+    llm.Event]) -> Result[(), llm.Error] {
+    if public_index != list.len(progress.items) {
+        return Error(Parse(at))
+    }
+    if public_index >= progress.b.blocks {
+        return Error(TooLarge(Blocks))
+    }
+    let kind = kind_of(doc, at)?
+    let id = response_json.text_required(doc, "id", at)?
+    if id == "" || map.get(progress.ids, id) != None {
+        return Error(Parse(at))
+    }
+    reserve(mut progress, string.byte_len(id))?
+    let mut item = Item(id: string.from(id), kind, block: 0, parts: list.new(), call_id: "",
+        name: "", args: "", encrypted: None, accounted: false, ended: false)
+    if kind == FunctionItem {
+        let call_id = response_json.text_required(doc, "call_id", at)?
+        let name = response_json.text_required(doc, "name", at)?
+        if call_id == "" || name == "" || map.get(progress.call_ids, call_id) != None {
+            return Error(Parse(at))
+        }
+        reserve(mut progress, int.saturating_add(string.byte_len(call_id), string.byte_len(name)))?
+        let _ = map.insert(mut progress.call_ids, string.from(call_id), true)
+        item.block = fresh(mut progress)?
+        item.call_id = string.from(call_id)
+        item.name = string.from(name)
+        list.push(mut out, ToolCallStart(item.block, string.from(call_id), string.from(name)))
+    } else if kind == ReasoningOutput {
+        item.block = fresh(mut progress)?
+        list.push(mut out, ThinkingDelta(item.block, ""))
+    } else if let Some(role) = response_json.optional_text(doc, "role", at)? {
+        if role != "assistant" {
+            return Error(Parse(at))
+        }
+    }
+    let _ = map.insert(mut progress.ids, string.from(id), true)
+    list.push(mut progress.items, take item)
+    Ok(())
+}
+
+fn extend_args(mut progress: State, item: u64, content: String, mut out: List[llm.Event]) -> Result[
+    (), llm.Error] {
+    let current = string.byte_len(progress.items[item].args)
+    if string.byte_len(content) > progress.b.args_bytes - current {
+        return Error(TooLarge(ArgsBytes))
+    }
+    if content != "" {
+        string.push(mut progress.items[item].args, content)
+        list.push(mut out, ToolCallDelta(progress.items[item].block, string.from(content)))
+    }
+    Ok(())
+}
+
+fn args_snapshot(mut progress: State, item: u64, full: String, at: u64, mut out: List[llm.Event]) ->
+    Result[(), llm.Error] {
+    let consumed = {
+        let current = view progress.items[item].args
+        if !std.string.starts_with(full, current) {
+            return Error(Parse(at))
+        }
+        if progress.items[item].ended && full != current {
+            return Error(Parse(at))
+        }
+        string.byte_len(current)
+    }
+    extend_args(mut progress, item, string.slice(full, consumed, string.byte_len(full)), mut out)
+}
+
+fn extend_part(mut progress: State, item: u64, number: u64, kind: PartKind, fragment: String,
+    is_snapshot: bool, at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let count = list.len(progress.items[item].parts)
+    if number > count {
+        return Error(Parse(at))
+    }
+    let ended = progress.items[item].ended
+    if number == count {
+        if ended {
+            return Error(Parse(at))
+        }
+        if count >= progress.b.blocks {
+            return Error(TooLarge(Blocks))
+        }
+        let index = if kind == Summary {
+            progress.items[item].block
+        } else {
+            fresh(mut progress)?
+        }
+        list.push(mut progress.items[item].parts, Part(index, kind, data: ""))
+        if kind == Summary && number != 0 {
+            list.push(mut out, ThinkingDelta(index, "\n"))
+        }
+    }
+    let (start, index) = {
+        let part = view progress.items[item].parts[number]
+        if part.kind != kind {
+            return Error(Parse(at))
+        }
+        let start = if is_snapshot {
+            if !std.string.starts_with(fragment, part.data) || ended && fragment != part.data {
+                return Error(Parse(at))
+            }
+            string.byte_len(part.data)
+        } else {
+            if ended || kind == Summary && number + 1 != count && number != count {
+                return Error(Parse(at))
+            }
+            0
+        }
+        (start, part.index)
+    }
+    let suffix = string.slice(fragment, start, string.byte_len(fragment))
+    let size = string.byte_len(suffix)
+    reserve(mut progress, if kind == Summary {
+        int.saturating_add(size, size)
+    } else {
+        size
+    })?
+    string.push(mut progress.items[item].parts[number].data, suffix)
+    if size != 0 || number == count && kind != Summary {
+        let event: llm.Event = match kind {
+            Plain => TextDelta(index, string.from(suffix)),
+            RefusalPart => RefusalDelta(index, string.from(suffix)),
+            Summary => ThinkingDelta(index, string.from(suffix)),
+        }
+        list.push(mut out, take event)
+    }
+    Ok(())
+}
+
+fn parts_snapshot(mut progress: State, item: u64, grouped: std.json.Json, summary: bool, at: u64,
+    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let Arr(parts) = grouped else {
+        return Error(Parse(at))
+    }
+    let mut index = 0u64
+    for part in parts {
+        let typ = response_json.text_required(part, "type", at)?
+        let kind: PartKind = if summary && typ == "summary_text" {
+            Summary
+        } else if !summary && typ == "output_text" {
+            Plain
+        } else if !summary && typ == "refusal" {
+            RefusalPart
+        } else {
+            return Error(Unsupported(Replay))
+        }
+        let name = if kind == RefusalPart {
+            "refusal"
+        } else {
+            "text"
+        }
+        let full = response_json.text_required(part, name, at)?
+        extend_part(mut progress, item, index, kind, full, true, at, mut out)?
+        index += 1
+    }
+    if index != list.len(progress.items[item].parts) {
+        return Error(Parse(at))
+    }
+    Ok(())
+}
+
+fn account_reasoning(t: llm.Target, mut progress: State, item: u64, doc: std.json.Json, at: u64,
+    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if let Some(token) = response_json.optional_text(doc, "encrypted_content", at)? {
+        let previous = {
+            if let Some(existing) = progress.items[item].encrypted {
+                if existing != token {
+                    return Error(Parse(at))
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if !previous {
+            reserve(mut progress, int.saturating_add(string.byte_len(t.model), string.byte_len(
+                token)))?
+            progress.items[item].encrypted = Some(string.from(token))
+            list.push(mut out, Seal(progress.items[item].block, response_json.seal(t, token)))
+        }
+    }
+    if !progress.items[item].accounted {
+        {
+            let entry = view progress.items[item]
+            let mut summary: List[String] = list.with_capacity(list.len(entry.parts))
+            for part in entry.parts {
+                list.push(mut summary, string.from(part.data))
+            }
+            list.push(mut out, ReasoningItem(entry.block, string.from(entry.id), take summary))
+        }
+        progress.items[item].accounted = true
+    }
+    Ok(())
+}
+
+fn snapshot(t: llm.Target, mut progress: State, item: u64, doc: std.json.Json, finish_item: bool,
+    partial_item: bool, at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let id = response_json.text_required(doc, "id", at)?
+    let kind = kind_of(doc, at)?
+    if progress.items[item].id != id || progress.items[item].kind != kind {
+        return Error(Parse(at))
+    }
+    let provider_partial = if let Some(status) = response_json.optional_text(doc, "status", at)? {
+        status == "incomplete" || status == "in_progress"
+    } else {
+        false
+    }
+    if kind == FunctionItem {
+        let call_id = response_json.text_required(doc, "call_id", at)?
+        let name = response_json.text_required(doc, "name", at)?
+        if progress.items[item].call_id != call_id || progress.items[item].name != name {
+            return Error(Parse(at))
+        }
+        let args = response_json.text_required(doc, "arguments", at)?
+        args_snapshot(mut progress, item, args, at, mut out)?
+        if finish_item && !partial_item && !provider_partial && !progress.items[item].ended {
+            if args == "" {
+                return Error(Parse(at))
+            }
+            list.push(mut out, ToolCallEnd(progress.items[item].block))
+            progress.items[item].ended = true
+        }
+    } else {
+        let summary = kind == ReasoningOutput
+        let key = if summary {
+            "summary"
+        } else {
+            "content"
+        }
+        if let Some(grouped) = response_json.field(doc, key) {
+            parts_snapshot(mut progress, item, grouped, summary, at, mut out)?
+        } else if finish_item && list.len(progress.items[item].parts) != 0 {
+            return Error(Parse(at))
+        }
+        if finish_item {
+            if summary {
+                account_reasoning(t, mut progress, item, doc, at, mut out)?
+            }
+            progress.items[item].ended = true
+        }
+    }
+    Ok(())
+}
+
+fn incomplete_reason(doc: std.json.Json, at: u64) -> Result[llm.StopReason, llm.Error] {
+    let Some(details) = response_json.field(doc, "incomplete_details") else {
+        return Error(Parse(at))
+    }
+    let reason = response_json.text_required(details, "reason", at)?
+    if reason == "max_output_tokens" {
+        return Ok(Length)
+    }
+    if reason == "content_filter" {
+        return Ok(Filtered)
+    }
+    Ok(Other(string.from(reason)))
+}
+
+fn final_response(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut out: List[
+    llm.Event]) -> Result[(), llm.Error] {
+    let status = response_json.text_required(doc, "status", at)?
+    if status == "failed" {
+        return Error(response_json.openai_error(doc, 200, None))
+    }
+    if status != "completed" && status != "incomplete" {
+        return Error(Truncated)
+    }
+    let incomplete = status == "incomplete"
+    let Some(Arr(items)) = response_json.field(doc, "output") else {
+        return Error(Parse(at))
+    }
+    if seq.len(items) < list.len(progress.items) {
+        return Error(Parse(at))
+    }
+    let mut index = 0u64
+    for item in items {
+        if index == list.len(progress.items) {
+            add(mut progress, index, item, at, mut out)?
+        }
+        snapshot(t, mut progress, index, item, true, incomplete, at, mut out)?
+        if !incomplete && !progress.items[index].ended {
+            return Error(Parse(at))
+        }
+        index += 1
+    }
+    if let Some(counts) = response_json.field(doc, "usage") {
+        progress.counts = llm.merge_usage(progress.counts, response_json.openai_usage(counts,
+            false))
+    }
+    let mut refusal = false
+    for item in progress.items {
+        for part in item.parts {
+            if part.kind == RefusalPart {
+                refusal = true
+            }
+        }
+    }
+    let reason: llm.StopReason = if incomplete {
+        incomplete_reason(doc, at)?
+    } else if map.len(progress.call_ids) != 0 {
+        ToolUse
+    } else if refusal {
+        Refused
+    } else {
+        Stop
+    }
+    if incomplete {
+        if let Other(_) = reason {
+            for item in progress.items {
+                if !item.ended {
+                    return Error(Parse(at))
+                }
+            }
+        }
+    }
+    list.push(mut out, Usage(response_json.without_cache(progress.counts, at)?))
+    list.push(mut out, Done(take reason))
+    progress.terminal = true
+    Ok(())
+}
+
+fn existing_item(progress: State, doc: std.json.Json, at: u64) -> Result[u64, llm.Error] {
+    let Some(index) = response_json.number(doc, "output_index") else {
+        return Error(Parse(at))
+    }
+    if index >= list.len(progress.items) {
+        return Error(Parse(at))
+    }
+    if let Some(id) = response_json.optional_text(doc, "item_id", at)? {
+        if id != progress.items[index].id {
+            return Error(Parse(at))
+        }
+    }
+    Ok(index)
+}
+
+fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, name: String, at: u64,
+    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let typ = response_json.text_required(doc, "type", at)?
+    if name != "message" && name != typ {
+        return Error(Parse(at))
+    }
+    if typ == "error" {
+        return Error(response_json.openai_error(doc, 200, None))
+    }
+    if typ == "response.failed" || typ == "response.completed" || typ == "response.incomplete" {
+        let Some(reply) = response_json.field(doc, "response") else {
+            return Error(Parse(at))
+        }
+        if typ == "response.failed" {
+            return Error(response_json.openai_error(reply, 200, None))
+        }
+        let expected = if typ == "response.completed" {
+            "completed"
+        } else {
+            "incomplete"
+        }
+        let status = response_json.text_required(reply, "status", at)?
+        if status != expected {
+            return Error(Parse(at))
+        }
+        return final_response(t, mut progress, reply, at, mut out)
+    }
+    if typ == "response.output_item.added" || typ == "response.output_item.done" {
+        let Some(index) = response_json.number(doc, "output_index") else {
+            return Error(Parse(at))
+        }
+        let Some(item) = response_json.field(doc, "item") else {
+            return Error(Parse(at))
+        }
+        let ended = typ == "response.output_item.done"
+        if !ended {
+            add(mut progress, index, item, at, mut out)?
+        }
+        if index >= list.len(progress.items) {
+            return Error(Parse(at))
+        }
+        return snapshot(t, mut progress, index, item, ended, false, at, mut out)
+    }
+    if typ == "response.function_call_arguments.delta" || typ ==
+        "response.function_call_arguments.done" {
+        let index = existing_item(progress, doc, at)?
+        if progress.items[index].kind != FunctionItem || progress.items[index].ended {
+            return Error(Parse(at))
+        }
+        if typ == "response.function_call_arguments.delta" {
+            let content = response_json.text_required(doc, "delta", at)?
+            return extend_args(mut progress, index, content, mut out)
+        }
+        let args = response_json.text_required(doc, "arguments", at)?
+        return args_snapshot(mut progress, index, args, at, mut out)
+    }
+    let kind: PartKind = if std.string.starts_with(typ, "response.output_text.") {
+        Plain
+    } else if std.string.starts_with(typ, "response.refusal.") {
+        RefusalPart
+    } else if std.string.starts_with(typ, "response.reasoning_summary_text.") {
+        Summary
+    } else {
+        return Ok(())
+    }
+    let delta = std.string.ends_with(typ, ".delta")
+    if !delta && !std.string.ends_with(typ, ".done") {
+        return Ok(())
+    }
+    let index = existing_item(progress, doc, at)?
+    let expected = if kind == Summary {
+        ReasoningOutput
+    } else {
+        MessageItem
+    }
+    if progress.items[index].kind != expected {
+        return Error(Parse(at))
+    }
+    let number_key = if kind == Summary {
+        "summary_index"
+    } else {
+        "content_index"
+    }
+    let Some(number) = response_json.number(doc, number_key) else {
+        return Error(Parse(at))
+    }
+    let key = if delta {
+        "delta"
+    } else if kind == RefusalPart {
+        "refusal"
+    } else {
+        "text"
+    }
+    let content = response_json.text_required(doc, key, at)?
+    extend_part(mut progress, index, number, kind, content, !delta, at, mut out)
+}
+
+fn accept(t: llm.Target, mut parser: framing.Decoder, mut progress: State, input: Bytes,
+    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, at: u64) -> Result[bool,
+        llm.Error] {
+        if frame.data == "[DONE]" {
+            return Ok(false)
+        }
+        region arena {
+            let Ok(doc) = std.json.parse(arena, frame.data) else {
+                return Error(Parse(at))
+            }
+            response_json.check(doc, at)?
+            reduce(t, mut progress, doc, frame.name, at, mut out)?
+        }
+        Ok(progress.terminal)
+    })
+}
+
+pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    accept(d.target, mut d.sse, mut d.state, input, mut out)
+}
+
+pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if !d.state.terminal {
+        return Error(Truncated)
+    }
+    framing.finish(mut d.sse)
+}
+
+pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
+    llm.Error] {
+    if list.len(body) > b.response_bytes {
+        return Error(TooLarge(ResponseBytes))
+    }
+    let Ok(input) = string.from_utf8(clone(body)) else {
+        return Error(Parse(0))
+    }
+    let mut progress = state(b)
+    region arena {
+        let Ok(doc) = std.json.parse(arena, input) else {
+            return Error(Parse(0))
+        }
+        response_json.check(doc, 0)?
+        if let Some(_) = response_json.field(doc, "error") {
+            return Error(response_json.openai_error(doc, 200, None))
+        }
+        final_response(t, mut progress, doc, 0, mut out)
+    }
+}
+
+pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
+    response_json.openai_classify(status, headers, body)
+}

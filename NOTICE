@@ -1,0 +1,4 @@
+This repository includes adapted test fixtures from BAML by BoundaryML,
+distributed under Apache License 2.0. The original license is preserved in
+fixtures/baml/LICENSE. See fixtures/baml/README.md for the upstream revision,
+source paths, and adaptations.

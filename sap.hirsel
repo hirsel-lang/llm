@@ -1,0 +1,96 @@
+pub type Limits: key {
+    input_bytes: u64,
+    nodes: u64,
+    depth: u64,
+    candidates: u64,
+    work: u64
+}
+
+pub type LimitKind: key = InputBytes | Nodes | Depth | Candidates | Work
+
+pub type Mode: key = Final | Partial
+
+pub type Notes: key {
+    bits: u64
+}
+
+pub type Kind: key = TrailingComma | MissingComma | BareKey | SingleQuote | RawControl
+    | RepairedQuote | Comment | ClosedAtEof | Extracted | Coerced | NameMatched | Omitted
+
+pub type Aligned: key {
+    cost: u64,
+    notes: Notes,
+    complete: bool
+}
+
+pub type Parsed[T] {
+    value: T,
+    cost: u64,
+    notes: Notes,
+    complete: bool
+}
+
+pub type Want: key = Scalar | StringValue | Number | Boolean | NullValue | Object | ListValue | Enum
+    | Required
+
+pub type Refusal = Schema | Empty | Syntax(u64) | Mismatch(String, Want) | Ambiguous(String)
+    | Pending(String) | Limit(LimitKind) | Decode(std.json.TypedError) | Codec(
+    std.codec.DecodeError)
+
+pub opaque type Target[T]: shareable + send {
+    binary: std.codec.Codec[T],
+    plan: std.json.JsonPlan
+}
+
+pub fn limits() -> Limits {
+    Limits(input_bytes: 1048576, nodes: 65536, depth: 64, candidates: 8, work: 4194304)
+}
+
+pub fn target[T](c: std.codec.Codec[T]) -> Result[Target[T], Refusal] {
+    let description = std.codec.describe(c) ?=> |_| Schema
+    let plan = std.json.prepare_schema(take description, Interop) ?=> Decode
+    for shape in plan.shapes {
+        match shape {
+            Outcome(_, _) => return Error(Schema),
+            Atom(20) => return Error(Schema),
+            Pairs(key, _) => if !std.json.string_map(plan, key) {
+                return Error(Schema)
+            },
+            Sum(variants) => for variant in variants {
+                if list.len(variant.fields) > 1 {
+                    return Error(Schema)
+                }
+            },
+            _ => (),
+        }
+    }
+    Ok(Target(binary: clone(c), plan: take plan))
+}
+
+pub fn schema[T](t: Target[T], annotations: List[(String, String)]) -> Result[String, Refusal] {
+    let mut out: Bytes = list.new()
+    let _ = std.json_schema.write(t.plan, annotations, mut out) ?=> |_| Schema
+    let written = string.from_utf8(take out) ?=> |_| Schema
+    Ok(take written)
+}
+
+pub fn align[T](t: Target[T], input: String, l: Limits, mode: Mode, mut out: String) -> Result[
+    Aligned, Refusal] {
+    aligned(t.plan, input, l, mode, mut out)
+}
+
+fn parse_mode[T](t: Target[T], input: String, l: Limits, mode: Mode) -> Result[Parsed[T], Refusal] {
+    let mut out = string.new()
+    let result = align(t, input, l, mode, mut out)?
+    let wire = std.json.wire_bytes(t.plan, out) ?=> Decode
+    let value = std.codec.decode(t.binary, wire) ?=> Codec
+    Ok(Parsed(value: take value, cost: result.cost, notes: result.notes, complete: result.complete))
+}
+
+pub fn parse[T](t: Target[T], input: String, l: Limits) -> Result[Parsed[T], Refusal] {
+    parse_mode(t, input, l, Final)
+}
+
+pub fn partial[P](t: Target[P], input: String, l: Limits) -> Result[Parsed[P], Refusal] {
+    parse_mode(t, input, l, Partial)
+}

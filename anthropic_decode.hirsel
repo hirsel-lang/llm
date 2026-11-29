@@ -1,0 +1,411 @@
+type Kind: key = PlainText | ThoughtText | Redacted | Tool
+
+type Content: send {
+    kind: Kind,
+    closed: bool,
+    arguments: u64,
+    initial: Option[String],
+    signature: String,
+    signed: bool
+}
+
+type Progress: send {
+    b: llm.Bounds,
+    blocks: List[Content],
+    ids: Map[String, bool],
+    text_bytes: u64,
+    counts: llm.Usage,
+    stop: Option[llm.StopReason],
+    started: bool,
+    terminal: bool
+}
+
+fn progress(b: llm.Bounds) -> Progress {
+    Progress(b, blocks: list.new(), ids: map.new(), text_bytes: 0, counts: llm.usage(), stop: None,
+        started: false, terminal: false)
+}
+
+pub opaque type Decoder: send {
+    target: llm.Target,
+    sse: framing.Decoder,
+    state: Progress
+}
+
+pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
+    Decoder(target: clone(t), sse: framing.decoder(b), state: progress(b))
+}
+
+fn reason(value: String) -> llm.StopReason {
+    if value == "end_turn" || value == "stop_sequence" {
+        return Stop
+    }
+    if value == "max_tokens" || value == "model_context_window_exceeded" {
+        return Length
+    }
+    if value == "tool_use" {
+        return ToolUse
+    }
+    if value == "refusal" {
+        return Refused
+    }
+    Other(string.from(value))
+}
+
+fn usage_snapshot(doc: std.json.Json) -> llm.Usage {
+    llm.Usage(input: response_json.number(doc, "input_tokens"), output: response_json.number(doc,
+        "output_tokens"), cache_read: response_json.number(doc, "cache_read_input_tokens"),
+        cache_write: response_json.number(doc, "cache_creation_input_tokens"), reasoning: None)
+}
+
+fn update_usage(mut state: Progress, doc: std.json.Json) {
+    if let Some(counts) = response_json.field(doc, "usage") {
+        state.counts = llm.merge_usage(state.counts, usage_snapshot(counts))
+    }
+}
+
+fn charge_text(mut state: Progress, n: u64) -> Result[(), llm.Error] {
+    if n > state.b.text_bytes - state.text_bytes {
+        return Error(TooLarge(TextBytes))
+    }
+    state.text_bytes += n
+    Ok(())
+}
+
+fn emit_text(mut state: Progress, index: u64, content_kind: Kind, text_value: String,
+    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+    charge_text(mut state, string.byte_len(text_value))?
+    let event: llm.Event = if content_kind == PlainText {
+        TextDelta(index, string.from(text_value))
+    } else {
+        ThinkingDelta(index, string.from(text_value))
+    }
+    list.push(mut events, take event)
+    Ok(())
+}
+
+fn begin(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at: u64,
+    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+    if index != list.len(state.blocks) {
+        return Error(Parse(at))
+    }
+    if index >= state.b.blocks {
+        return Error(TooLarge(Blocks))
+    }
+    let kind_name = response_json.text_required(doc, "type", at)?
+    let mut slot = Content(kind: PlainText, closed: false, arguments: 0, initial: None,
+        signature: "", signed: false)
+    if kind_name == "text" {
+        let part = response_json.text_required(doc, "text", at)?
+        emit_text(mut state, index, PlainText, part, mut events)?
+    } else if kind_name == "thinking" {
+        slot.kind = ThoughtText
+        let part = response_json.text_required(doc, "thinking", at)?
+        emit_text(mut state, index, ThoughtText, part, mut events)?
+        if let Some(token) = response_json.value(doc, "signature") {
+            set_signature(t, mut state, mut slot, token)?
+        }
+    } else if kind_name == "redacted_thinking" {
+        slot.kind = Redacted
+        let token = response_json.text_required(doc, "data", at)?
+        charge_text(mut state, int.saturating_add(string.byte_len(t.model), string.byte_len(
+            token)))?
+        list.push(mut events, RedactedThinking(index, response_json.seal(t, token)))
+    } else if kind_name == "tool_use" {
+        slot.kind = Tool
+        let id = response_json.text_required(doc, "id", at)?
+        let name = response_json.text_required(doc, "name", at)?
+        if id == "" || name == "" || map.get(state.ids, id) != None {
+            return Error(Parse(at))
+        }
+        let Some(doc_input) = response_json.field(doc, "input") else {
+            return Error(Parse(at))
+        }
+        let Obj(members) = doc_input else {
+            return Error(Parse(at))
+        }
+        if seq.len(members) != 0 {
+            let packed = response_json.compact(doc_input)
+            if string.byte_len(packed) > state.b.args_bytes {
+                return Error(TooLarge(ArgsBytes))
+            }
+            slot.initial = Some(take packed)
+        }
+        charge_text(mut state, int.saturating_add(string.byte_len(id), string.byte_len(name)))?
+        let _ = map.insert(mut state.ids, string.from(id), true)
+        list.push(mut events, ToolCallStart(index, string.from(id), string.from(name)))
+    } else {
+        return Error(Unsupported(Replay))
+    }
+    list.push(mut state.blocks, take slot)
+    Ok(())
+}
+
+fn set_signature(t: llm.Target, mut state: Progress, mut slot: Content, token: String) -> Result[(),
+    llm.Error] {
+    let overhead = if slot.signed {
+        0u64
+    } else {
+        string.byte_len(t.model)
+    }
+    charge_text(mut state, int.saturating_add(overhead, string.byte_len(token)))?
+    slot.signed = true
+    string.push(mut slot.signature, token)
+    Ok(())
+}
+
+fn delta(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at: u64,
+    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+    if index >= list.len(state.blocks) || state.blocks[index].closed {
+        return Error(Parse(at))
+    }
+    let kind_name = response_json.text_required(doc, "type", at)?
+    let kind = state.blocks[index].kind
+    if kind_name == "text_delta" {
+        if kind != PlainText {
+            return Error(Parse(at))
+        }
+        let part = response_json.text_required(doc, "text", at)?
+        return emit_text(mut state, index, PlainText, part, mut events)
+    }
+    if kind_name == "thinking_delta" {
+        if kind != ThoughtText {
+            return Error(Parse(at))
+        }
+        let part = response_json.text_required(doc, "thinking", at)?
+        return emit_text(mut state, index, ThoughtText, part, mut events)
+    }
+    if kind_name == "signature_delta" {
+        if kind != ThoughtText {
+            return Error(Parse(at))
+        }
+        let token = response_json.text_required(doc, "signature", at)?
+        let overhead = if state.blocks[index].signed {
+            0u64
+        } else {
+            string.byte_len(t.model)
+        }
+        charge_text(mut state, int.saturating_add(overhead, string.byte_len(token)))?
+        state.blocks[index].signed = true
+        string.push(mut state.blocks[index].signature, token)
+        return Ok(())
+    }
+    if kind_name == "input_json_delta" {
+        if kind != Tool {
+            return Error(Parse(at))
+        }
+        if let Some(_) = state.blocks[index].initial {
+            return Error(Parse(at))
+        }
+        let part = response_json.text_required(doc, "partial_json", at)?
+        let n = string.byte_len(part)
+        if n > state.b.args_bytes - state.blocks[index].arguments {
+            return Error(TooLarge(ArgsBytes))
+        }
+        state.blocks[index].arguments += n
+        list.push(mut events, ToolCallDelta(index, string.from(part)))
+        return Ok(())
+    }
+    Ok(())
+}
+
+fn close(t: llm.Target, mut state: Progress, index: u64, at: u64, mut events: List[llm.Event]) ->
+    Result[(), llm.Error] {
+    if index >= list.len(state.blocks) || state.blocks[index].closed {
+        return Error(Parse(at))
+    }
+    if state.blocks[index].kind == ThoughtText && state.blocks[index].signed {
+        let token = replace(mut state.blocks[index].signature, "")
+        list.push(mut events, Seal(index, llm.Seal(api: t.api, model: string.from(t.model),
+            token: take token)))
+    }
+    if state.blocks[index].kind == Tool {
+        if let Some(take initial) = replace(mut state.blocks[index].initial, None) {
+            list.push(mut events, ToolCallDelta(index, take initial))
+        } else if state.blocks[index].arguments == 0 {
+            if state.b.args_bytes < 2 {
+                return Error(TooLarge(ArgsBytes))
+            }
+            list.push(mut events, ToolCallDelta(index, "{}"))
+        }
+        list.push(mut events, ToolCallEnd(index))
+    }
+    state.blocks[index].closed = true
+    Ok(())
+}
+
+fn commit(mut state: Progress, at: u64, mut events: List[llm.Event]) -> Result[(), llm.Error] {
+    let Some(take stop) = replace(mut state.stop, None) else {
+        return Error(Parse(at))
+    }
+    for slot in state.blocks {
+        if !slot.closed {
+            return Error(Parse(at))
+        }
+    }
+    list.push(mut events, Usage(state.counts))
+    list.push(mut events, Done(take stop))
+    state.terminal = true
+    Ok(())
+}
+
+fn provider_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
+    let Some(problem) = response_json.field(doc, "error") else {
+        return response_json.error(status, "", retry)
+    }
+    if let Some(description) = response_json.value(problem, "message") {
+        if std.string.starts_with(description, "prompt is too long") {
+            return ContextLength
+        }
+    }
+    if let Some(code) = response_json.value(problem, "type") {
+        return response_json.error(status, code, retry)
+    }
+    response_json.error(status, "", retry)
+}
+
+fn reduce(t: llm.Target, mut state: Progress, doc: std.json.Json, event_name: String, at: u64,
+    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+    let kind = response_json.text_required(doc, "type", at)?
+    if event_name != "message" && kind != event_name {
+        return Error(Parse(at))
+    }
+    if kind == "ping" {
+        return Ok(())
+    }
+    if kind == "error" {
+        return Error(provider_error(doc, 200, None))
+    }
+    if kind == "message_start" {
+        if state.started {
+            return Error(Parse(at))
+        }
+        let Some(message) = response_json.field(doc, "message") else {
+            return Error(Parse(at))
+        }
+        update_usage(mut state, message)
+        state.started = true
+        return Ok(())
+    }
+    if !state.started {
+        return Error(Parse(at))
+    }
+    if kind == "content_block_start" {
+        let Some(index) = response_json.number(doc, "index") else {
+            return Error(Parse(at))
+        }
+        let Some(block_data) = response_json.field(doc, "content_block") else {
+            return Error(Parse(at))
+        }
+        return begin(t, mut state, index, block_data, at, mut events)
+    }
+    if kind == "content_block_delta" {
+        let Some(index) = response_json.number(doc, "index") else {
+            return Error(Parse(at))
+        }
+        let Some(change) = response_json.field(doc, "delta") else {
+            return Error(Parse(at))
+        }
+        return delta(t, mut state, index, change, at, mut events)
+    }
+    if kind == "content_block_stop" {
+        let Some(index) = response_json.number(doc, "index") else {
+            return Error(Parse(at))
+        }
+        return close(t, mut state, index, at, mut events)
+    }
+    if kind == "message_delta" {
+        if let Some(change) = response_json.field(doc, "delta") {
+            if let Some(value) = response_json.value(change, "stop_reason") {
+                if let Some(_) = state.stop {
+                    return Error(Parse(at))
+                }
+                state.stop = Some(reason(value))
+            }
+        }
+        update_usage(mut state, doc)
+        return Ok(())
+    }
+    if kind == "message_stop" {
+        return commit(mut state, at, mut events)
+    }
+    Ok(())
+}
+
+fn consume(t: llm.Target, mut state: Progress, frame: framing.Frame, at: u64, mut events: List[
+    llm.Event]) -> Result[(), llm.Error] {
+    region arena {
+        let Ok(doc) = std.json.parse(arena, frame.data) else {
+            return Error(Parse(at))
+        }
+        response_json.check(doc, at)?
+        reduce(t, mut state, doc, frame.name, at, mut events)
+    }
+}
+
+pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    accept(d.target, mut d.sse, mut d.state, input, mut out)
+}
+
+fn accept(target: llm.Target, mut parser: framing.Decoder, mut state: Progress, input: Bytes,
+    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, offset: u64) -> Result[bool,
+        llm.Error] {
+        consume(target, mut state, frame, offset, mut events)?
+        Ok(state.terminal)
+    })
+}
+
+pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if !d.state.terminal {
+        return Error(Truncated)
+    }
+    framing.finish(mut d.sse)
+}
+
+pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
+    llm.Error] {
+    if list.len(body) > b.response_bytes {
+        return Error(TooLarge(ResponseBytes))
+    }
+    if !string.is_utf8(body) {
+        return Error(Parse(0))
+    }
+    let Ok(input) = string.from_utf8(clone(body)) else {
+        return Error(Parse(0))
+    }
+    let mut state = progress(b)
+    region arena {
+        let Ok(doc) = std.json.parse(arena, input) else {
+            return Error(Parse(0))
+        }
+        response_json.check(doc, 0)?
+        if let Some(_) = response_json.field(doc, "error") {
+            return Error(provider_error(doc, 200, None))
+        }
+        let Some(Arr(blocks)) = response_json.field(doc, "content") else {
+            return Error(Parse(0))
+        }
+        let stop = response_json.text_required(doc, "stop_reason", 0)?
+        let mut index = 0u64
+        for part in blocks {
+            begin(t, mut state, index, part, 0, mut out)?
+            close(t, mut state, index, 0, mut out)?
+            index += 1
+        }
+        update_usage(mut state, doc)
+        state.stop = Some(reason(stop))
+        commit(mut state, 0, mut out)
+    }
+}
+
+pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
+    let retry = response_json.hint(headers)
+    if let Ok(take input) = string.from_utf8(clone(body)) {
+        region arena {
+            if let Ok(doc) = std.json.parse(arena, input) {
+                return provider_error(doc, status, retry)
+            }
+        }
+    }
+    response_json.error(status, "", retry)
+}

@@ -1,0 +1,135 @@
+pub type Frame: send {
+    name: String,
+    data: String
+}
+
+pub opaque type Decoder: send {
+    inner: std.sse.Decoder,
+    bounds: llm.Bounds,
+    seen: u64,
+    rest: u8,
+    lowest: u8,
+    highest: u8,
+    failed: bool,
+    terminal: bool
+}
+
+pub fn decoder(b: llm.Bounds) -> Decoder {
+    Decoder(inner: std.sse.decoder(b.event_bytes), bounds: b, seen: 0, rest: 0, lowest: 0x80,
+        highest: 0xbf, failed: false, terminal: false)
+}
+
+fn validate(mut d: Decoder, input: Bytes, offset: u64) -> Result[(), llm.Error] {
+    for i in 0u64 .. list.len(input) {
+        let value = input[i]
+        if d.rest != 0 {
+            if value < d.lowest || value > d.highest {
+                return Error(Parse(offset + i))
+            }
+            d.rest -= 1
+            d.lowest = 0x80
+            d.highest = 0xbf
+        } else if value >= 0x80 {
+            if value >= 0xc2 && value <= 0xdf {
+                d.rest = 1
+            } else if value >= 0xe0 && value <= 0xef {
+                d.rest = 2
+                if value == 0xe0 {
+                    d.lowest = 0xa0
+                }
+                if value == 0xed {
+                    d.highest = 0x9f
+                }
+            } else if value >= 0xf0 && value <= 0xf4 {
+                d.rest = 3
+                if value == 0xf0 {
+                    d.lowest = 0x90
+                }
+                if value == 0xf4 {
+                    d.highest = 0x8f
+                }
+            } else {
+                return Error(Parse(offset + i))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn step(mut d: Decoder, input: Bytes) -> Result[(u64, Option[Frame]), llm.Error] {
+    if list.len(input) > d.bounds.chunk_bytes {
+        return Error(TooLarge(ChunkBytes))
+    }
+    let remaining = d.bounds.response_bytes - d.seen
+    let end = order.min(remaining, list.len(input))
+    let mut frame: Option[(Bytes, Bytes)] = None
+    let outcome = std.sse.feed(mut d.inner, list.slice(input, 0, end), scoped fn(name: Bytes,
+        value: Bytes, _id: Bytes) -> std.sse.FeedControl[()] {
+        frame = Some((clone(name), clone(value)))
+        Stop
+    })
+    let consumed = match outcome {
+        Ok(Consumed(n)) => n,
+        Ok(Stopped(n)) => n,
+        Error(Decode(_, n)) => {
+            validate(mut d, list.slice(input, 0, n), d.seen)?
+            return Error(TooLarge(EventBytes))
+        },
+        Error(Callback(_, n)) => return Error(Parse(d.seen + n)),
+    }
+    let offset = d.seen
+    validate(mut d, list.slice(input, 0, consumed), offset)?
+    d.seen += consumed
+    if let Some((take name, take value)) = take frame {
+        let Ok(take label) = string.from_utf8(take name) else {
+            return Error(Parse(offset))
+        }
+        let Ok(take data) = string.from_utf8(take value) else {
+            return Error(Parse(offset))
+        }
+        return Ok((consumed, Some(Frame(name: take label, data: take data))))
+    }
+    if end < list.len(input) {
+        return Error(TooLarge(ResponseBytes))
+    }
+    Ok((consumed, None))
+}
+
+pub fn finish(mut d: Decoder) -> Result[(), llm.Error] {
+    std.sse.finish(mut d.inner)
+    if d.rest == 0 && !d.failed {
+        Ok(())
+    } else {
+        Error(Parse(d.seen))
+    }
+}
+
+/// Process only complete frames. The reducer returns true when its terminal event commits.
+pub fn drive(mut d: Decoder, input: Bytes, reduce: scoped fn(Frame, u64) -> Result[bool,
+    llm.Error]) -> Result[(), llm.Error] {
+    if d.failed {
+        return Error(Parse(d.seen))
+    }
+    if d.terminal {
+        return Ok(())
+    }
+    let outcome = drive_active(mut d, input, reduce)
+    if let Error(_) = outcome {
+        d.failed = true
+    }
+    take outcome
+}
+
+fn drive_active(mut d: Decoder, input: Bytes, reduce: scoped fn(Frame, u64) -> Result[bool,
+    llm.Error]) -> Result[(), llm.Error] {
+    let mut at = 0u64
+    while at < list.len(input) && !d.terminal {
+        let offset = d.seen
+        let (consumed, take captured) = step(mut d, list.slice(input, at, list.len(input)))?
+        at += consumed
+        if let Some(take frame) = take captured {
+            d.terminal = reduce(frame, offset)?
+        }
+    }
+    Ok(())
+}

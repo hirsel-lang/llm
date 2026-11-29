@@ -1,0 +1,206 @@
+pub type Retry: send {
+    schedule: std.schedule.Policy,
+    retry_after_cap_ms: u64
+}
+
+pub type Route: send {
+    endpoint: std.http_client.Endpoint,
+    key: Option[Secret],
+    target: llm.Target
+}
+
+pub type Plan: send {
+    routes: List[Route],
+    start: u64,
+    retry: Retry,
+    wall_ms: Option[u64]
+}
+
+pub type Attempt: send {
+    route: u64,
+    error: llm.Error
+}
+
+pub type Failed: send {
+    attempts: List[Attempt],
+    cause: Option[llm.Error]
+}
+
+pub fn retryable(issue: llm.Error) -> bool {
+    match issue {
+        RateLimited(_) => true,
+        Overloaded(_) => true,
+        Provider(status, _) => status >= 500,
+        Transport(Http(Connect(_))) => true,
+        Transport(Resolve(_)) => true,
+        Transport(NoAddress) => true,
+        Transport(Busy) => true,
+        Transport(Gone) => true,
+        _ => false,
+    }
+}
+
+pub fn falls_through(issue: llm.Error) -> bool {
+    if retryable(issue) {
+        return true
+    }
+    match issue {
+        ContextLength => true,
+        Invalid(_) => true,
+        Unsupported(_) => true,
+        _ => false,
+    }
+}
+
+fn hint(issue: llm.Error) -> u64 {
+    match issue {
+        RateLimited(Some(n)) => n,
+        Overloaded(Some(n)) => n,
+        _ => 0,
+    }
+}
+
+pub fn delay_ms(p: Retry, issue: llm.Error, attempts_started: u64, now_ms: u64, left_ms: u64,
+    mut rng: std.rand.Pcg) -> Option[u64] {
+    if !retryable(issue) || attempts_started == 0 {
+        return None
+    }
+    if let Some(maximum) = p.schedule.max_attempts {
+        if attempts_started >= maximum {
+            return None
+        }
+    }
+    let provider = hint(issue)
+    if provider > p.retry_after_cap_ms || provider >= left_ms {
+        return None
+    }
+    let left = if let Some(until) = p.schedule.deadline {
+        if until <= now_ms {
+            return None
+        }
+        order.min(left_ms, until - now_ms)
+    } else {
+        left_ms
+    }
+    let backoff = std.schedule.next_delay(std.schedule.with_deadline(p.schedule, None),
+        attempts_started - 1, now_ms, mut rng)?
+    let wait = order.max(backoff, provider)
+    if wait < left {
+        Some(wait)
+    } else {
+        None
+    }
+}
+
+pub fn rotate(mut cursor: u64, routes: u64) -> Option[u64] {
+    if routes == 0 {
+        return None
+    }
+    let selected = cursor % routes
+    cursor = if selected == routes - 1 {
+        0
+    } else {
+        selected + 1
+    }
+    Some(selected)
+}
+
+fn exhausted(take attempts: List[Attempt], take cause: Option[llm.Error]) -> Failed {
+    Failed(attempts: take attempts, cause: take cause)
+}
+
+fn retry_is_bounded(p: Retry) -> bool {
+    if let Some(n) = p.schedule.max_attempts {
+        return n > 0
+    }
+    if let Some(_) = p.schedule.deadline {
+        return true
+    }
+    false
+}
+
+pub fn stream(clock: Clock, plan: Plan, mut rng: std.rand.Pcg, request: llm.Request,
+    bounds: llm.Bounds, deadline_ns: u64, on: scoped fn(llm.Event) -> live.Control waits) -> Result[
+    (live.End, List[Attempt]), Failed] waits {
+    let mut attempts: List[Attempt] = list.new()
+    let routes = list.len(plan.routes)
+    if routes == 0 || plan.start >= routes || !retry_is_bounded(plan.retry) {
+        return Error(exhausted(take attempts, Some(Invalid("invalid or unbounded routing plan"))))
+    }
+    let mut route = plan.start
+    let mut visited = 0u64
+    let mut started = 0u64
+    while visited < routes {
+        if host.mono_ns(clock) >= deadline_ns {
+            return Error(exhausted(take attempts, Some(Deadline)))
+        }
+        let current = view plan.routes[route]
+        let mut delivered = false
+        started += 1
+        let outcome = live.stream_at(current.endpoint, current.key, current.target, request, bounds,
+            deadline_ns, plan.wall_ms, scoped fn(event: llm.Event) -> live.Control waits {
+            delivered = true
+            on(event)
+        })
+        let issue = match take outcome {
+            Ok(end) => return Ok((end, take attempts)),
+            Error(take error) => take error,
+        }
+        let now = host.mono_ns(clock)
+        if delivered || !falls_through(issue) {
+            list.push(mut attempts, Attempt(route, error: take issue))
+            return Error(exhausted(take attempts, None))
+        }
+        if now >= deadline_ns {
+            list.push(mut attempts, Attempt(route, error: take issue))
+            return Error(exhausted(take attempts, Some(Deadline)))
+        }
+        let left = (deadline_ns - now) / 1000000
+        let retry = delay_ms(plan.retry, issue, started, now / 1000000, left, mut rng)
+        let provider = hint(issue)
+        list.push(mut attempts, Attempt(route, error: take issue))
+        if let Some(ms) = retry {
+            if ms > 0 {
+                host.sleep_until(clock, std.clock.deadline_after_ms(now, ms))
+            }
+            continue
+        }
+        visited += 1
+        if visited < routes {
+            if provider > plan.retry.retry_after_cap_ms || provider != 0 && provider >= left {
+                return Error(exhausted(take attempts, None))
+            }
+            if provider > 0 {
+                host.sleep_until(clock, std.clock.deadline_after_ms(now, provider))
+            }
+        }
+        route = if route == routes - 1 {
+            0
+        } else {
+            route + 1
+        }
+        started = 0
+    }
+    Error(exhausted(take attempts, None))
+}
+
+pub fn complete(clock: Clock, plan: Plan, mut rng: std.rand.Pcg, request: llm.Request,
+    bounds: llm.Bounds, deadline_ns: u64) -> Result[(llm.Reply, List[Attempt]), Failed] waits {
+    let mut assembled = llm.assembler(bounds)
+    let mut failure: Option[llm.Error] = None
+    let (_, take attempts) = stream(clock, plan, mut rng, request, bounds, deadline_ns, scoped fn(
+        event: llm.Event) -> live.Control {
+        if let Error(take issue) = llm.push(mut assembled, event) {
+            failure = Some(take issue)
+            return Stop
+        }
+        Continue
+    })?
+    if let Some(take issue) = take failure {
+        return Error(exhausted(take attempts, Some(take issue)))
+    }
+    match llm.finish(take assembled) {
+        Ok(take reply) => Ok((take reply, take attempts)),
+        Error(take issue) => Error(exhausted(take attempts, Some(take issue))),
+    }
+}

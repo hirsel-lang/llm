@@ -1,0 +1,41 @@
+fn header(name: String, value: String) -> List[(String, String)] {
+    let mut fields: List[(String, String)] = list.new()
+    list.push(mut fields, (string.from(name), string.from(value)))
+    take fields
+}
+
+@test
+fn delay_decision() -> Result[(), String] {
+    let schedule = std.schedule.with_max_attempts(std.schedule.exponential(250, 4000), Some(3))
+    let p = policy.Retry(schedule, retry_after_cap_ms: 8000)
+    let mut rng = std.rand.new(4, 9)
+    let delta = wire.classify_at(OpenAiChat, 429, header("Retry-After", "7"), b"", None)
+    if policy.delay_ms(p, delta, 1, 0, 10000, mut rng) != Some(7000) {
+        return Error("delta did not override backoff")
+    }
+    if policy.delay_ms(p, delta, 1, 0, 7000, mut rng) != None {
+        return Error("delay reached deadline")
+    }
+    if policy.delay_ms(p, delta, 3, 0, 10000, mut rng) != None {
+        return Error("delay exceeded attempt count")
+    }
+    let date = wire.classify_at(Anthropic, 429, header("Retry-After",
+        "Sun, 06 Nov 1994 08:49:37 GMT"), b"", Some(784111770000))
+    if policy.delay_ms(p, date, 1, 0, 10000, mut rng) != Some(7000) {
+        return Error("HTTP date did not override backoff")
+    }
+    let unknown = wire.classify_at(Anthropic, 429, header("Retry-After",
+        "Sun, 06 Nov 1994 08:49:37 GMT"), b"", None)
+    if policy.delay_ms(p, unknown, 1, 0, 10000, mut rng) != None {
+        return Error("undated retry guessed a delay")
+    }
+    let over = wire.classify_at(OpenAiChat, 429, header("retry-after-ms", "8001"), b"", None)
+    if policy.delay_ms(p, over, 1, 0, 10000, mut rng) != None {
+        return Error("provider minimum was clipped to the cap")
+    }
+    let unknown_delivery: llm.Error = Transport(Http(Receive(Reset)))
+    if policy.delay_ms(p, unknown_delivery, 1, 0, 10000, mut rng) != None {
+        return Error("retry reissued an unknown-delivery POST")
+    }
+    Ok(())
+}

@@ -1,0 +1,217 @@
+fn emit(mut fit: Fitter, id: u64, mut out: String) -> Result[(), Refusal] {
+    use_work(mut fit, 1)?
+    // Read the kind and lengths without holding a borrow across recursive work.
+    let shape = match fit.pieces[id] {
+        Literal(_) => 0u8,
+        QuotedText(_) => 1u8,
+        Sequence(_) => 2u8,
+        Fields(_) => 3u8,
+    }
+    if shape <= 1 {
+        let n = match fit.pieces[id] {
+            Literal(value) => string.byte_len(value),
+            QuotedText(value) => int.saturating_add(2, int.saturating_mul(6u64, string.byte_len(
+                value))),
+            _ => 0,
+        }
+        use_work(mut fit, n)?
+        match fit.pieces[id] {
+            Literal(value) => string.push(mut out, value),
+            QuotedText(value) => std.json.push_quoted(mut out, value),
+            _ => (),
+        }
+        return Ok(())
+    }
+    if shape == 2 {
+        string.push(mut out, "[")
+        let count = entry_count(fit, id)
+        for i in 0u64 .. count {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            let child = sequence_child(fit, id, i)
+            emit(mut fit, child, mut out)?
+        }
+        string.push(mut out, "]")
+    } else {
+        string.push(mut out, "{")
+        let count = entry_count(fit, id)
+        for i in 0u64 .. count {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            let child = write_key(mut fit, id, i, mut out)?
+            emit(mut fit, child, mut out)?
+        }
+        string.push(mut out, "}")
+    }
+    Ok(())
+}
+
+fn entry_count(fit: Fitter, id: u64) -> u64 {
+    match fit.pieces[id] {
+        Sequence(entries) => list.len(entries),
+        Fields(entries) => list.len(entries),
+        _ => fail("container plan"),
+    }
+}
+
+fn sequence_child(fit: Fitter, id: u64, index: u64) -> u64 {
+    let Sequence(entries) = fit.pieces[id] else {
+        fail("sequence plan")
+    }
+    entries[index]
+}
+
+fn write_key(mut fit: Fitter, id: u64, index: u64, mut out: String) -> Result[u64, Refusal] {
+    let (child, length) = {
+        let Fields(entries) = view fit.pieces[id] else {
+            fail("object plan")
+        }
+        let (key, child) = entries[index]
+        (child, string.byte_len(key))
+    }
+    use_work(mut fit, int.saturating_add(3, int.saturating_mul(6u64, length)))?
+    let Fields(entries) = view fit.pieces[id] else {
+        fail("object plan")
+    }
+    std.json.push_quoted(mut out, entries[index].0)
+    string.push(mut out, ":")
+    Ok(child)
+}
+
+pub fn has(notes: Notes, kind: Kind) -> bool {
+    let flag = match kind {
+        TrailingComma => TRAILING,
+        MissingComma => MISSING,
+        BareKey => BARE_KEY,
+        SingleQuote => SINGLE,
+        RawControl => CONTROL,
+        RepairedQuote => QUOTE,
+        Comment => COMMENT,
+        ClosedAtEof => EOF,
+        Extracted => EXTRACT,
+        Coerced => COERCE,
+        NameMatched => NAME,
+        Omitted => OMIT,
+    }
+    notes.bits & flag != 0
+}
+
+fn is_raw_root(plan: std.json.JsonPlan, id: u64) -> bool {
+    match plan.shapes[plan.facts[id].form] {
+        Atom(13) => true,
+        Atom(2) => true,
+        Sum(_) => true,
+        Optional(child) => is_raw_root(plan, child),
+        _ => false,
+    }
+}
+
+fn add_spans(plan: std.json.JsonPlan, mut arena: Arena, l: Limits) -> Result[(), Refusal] {
+    let Array(item) = plan.shapes[plan.facts[plan.root].form] else {
+        return Ok(())
+    }
+    if let Atom(3) = plan.shapes[item] {
+        return Ok(())
+    }
+    let mut first: Option[u64] = None
+    let mut last: Option[u64] = None
+    let mut count = 0u64
+    let mut complete = true
+    for option in arena.choices {
+        if option.cost != 1 {
+            continue
+        }
+        let root = option.root
+        if let None() = first {
+            first = Some(root)
+        }
+        if let Some(previous) = last {
+            arena.nodes[previous].next = Some(root)
+        }
+        last = Some(root)
+        complete = complete && arena.nodes[root].closed
+        count += 1
+    }
+    if count > 1 {
+        if l.depth == 0 {
+            return Error(Limit(Depth))
+        }
+        let Some(lo) = first else {
+            fail("span list")
+        }
+        let Some(hi) = last else {
+            fail("span list")
+        }
+        let synthetic = Node(token: ArrayNode, lo: arena.nodes[lo].lo, hi: arena.nodes[hi].hi,
+            key: None, first, next: None, closed: complete, cost: 0, notes: 0, value: "")
+        let root = append(mut arena, l, take synthetic)?
+        choose(mut arena, l, root, 1)?
+    }
+    Ok(())
+}
+
+fn aligned(plan: std.json.JsonPlan, input: String, l: Limits, mode: Mode, mut out: String) ->
+    Result[Aligned, Refusal] {
+    let mut arena = scan(input, l, is_raw_root(plan, plan.root))?
+    add_spans(plan, mut arena, l)?
+    let mut fit = Fitter(pieces: list.new(), memo: map.new(), left: arena.left, depth: 0, limits: l,
+        mode)
+    let mut best: Option[Fit] = None
+    let mut output = string.new()
+    let mut refusal: Refusal = Empty
+    for option in arena.choices {
+        match visit(plan, input, arena, option.root, plan.root, mut fit) {
+            Ok(value) => {
+                let mut trial = value
+                trial.cost += option.cost
+                if option.cost != 0 {
+                    trial.notes |= EXTRACT
+                }
+                let replace_best = if let Some(current) = best {
+                    trial.cost < current.cost
+                } else {
+                    true
+                }
+                if replace_best {
+                    string.clear(mut output)
+                    if !trial.tied {
+                        emit(mut fit, trial.piece, mut output)?
+                    }
+                    best = Some(trial)
+                } else if let Some(current) = best {
+                    if trial.cost == current.cost && !current.tied {
+                        if trial.tied {
+                            trial.tied = true
+                        } else {
+                            let mut other = string.new()
+                            emit(mut fit, trial.piece, mut other)?
+                            use_work(mut fit, int.saturating_add(string.byte_len(output),
+                                string.byte_len(other)))?
+                            trial.tied = output != other
+                        }
+                        if trial.tied {
+                            best = Some(trial)
+                        }
+                    }
+                }
+            },
+            Error(Limit(scope)) => return Error(Limit(scope)),
+            Error(Pending(take path)) => {
+                refusal = Pending(take path)
+            },
+            Error(take issue) => if let Empty = refusal {
+                refusal = take issue
+            },
+        }
+    }
+    let Some(winner) = best else {
+        return Error(take refusal)
+    }
+    if winner.tied {
+        return Error(Ambiguous(""))
+    }
+    string.push(mut out, output)
+    Ok(Aligned(cost: winner.cost, notes: Notes(bits: winner.notes), complete: winner.closed))
+}

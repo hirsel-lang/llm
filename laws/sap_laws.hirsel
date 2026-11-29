@@ -1,0 +1,153 @@
+pub type Weather: codec {
+    city: String,
+    count: u64,
+    unit: String = "C"
+}
+
+pub type Sample: codec {
+    city: String
+}
+
+pub type Tie: codec = A(Sample) | B(Sample)
+
+pub type Reversed: codec = B(Sample) | A(Sample)
+
+@test
+fn strict_json_is_fixed_point() -> Result[(), String] {
+    let codec: std.codec.Codec[Weather] = std.codec.of()
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    let Ok(format) = (std.json.interop() : Result[std.json.Format[Weather],
+        std.json.TypedError]) else {
+        return Error("std format refused")
+    }
+    for count in 0u64 .. 32 {
+        let item = Weather(city: "Oslo", count, unit: "C")
+        let Ok(raw) = std.json.to_string(format, item) else {
+            return Error("std writer refused")
+        }
+        let Ok(decoded) = sap.parse(t, raw, sap.limits()) else {
+            return Error("canonical value refused")
+        }
+        if decoded.cost != 0 || decoded.notes.bits != 0 || !decoded.complete ||
+            decoded.value.city != "Oslo" || decoded.value.count != count || decoded.value.unit !=
+            "C" {
+            return Error("canonical value changed")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn mutation_recovers_and_prefix_is_monotone() -> Result[(), String] {
+    let codec: std.codec.Codec[Weather] = std.codec.of()
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    let raw = "The answer is:\n```json\n{ CITY: 'Oslo' /* source */ count: '12', }\n```"
+    let Ok(decoded) = sap.parse(t, raw, sap.limits()) else {
+        return Error("repair refused")
+    }
+    if decoded.value.city != "Oslo" || decoded.value.count != 12 || decoded.value.unit != "C" ||
+        decoded.cost == 0 || decoded.notes.bits == 0 {
+        return Error("repair changed meaning or score")
+    }
+    let prefix = "{\"city\":\"Oslo\",\"count\":12"
+    let Error(Pending(path)) = sap.partial(t, prefix, sap.limits()) else {
+        return Error("unclosed number surfaced")
+    }
+    if path != "/count" {
+        return Error("missing field pointer changed")
+    }
+    let Ok(done) = sap.partial(t, "{\"city\":\"Oslo\",\"count\":123}", sap.limits()) else {
+        return Error("closed number refused")
+    }
+    if done.value.count != 123 {
+        return Error("partial changed the completed number")
+    }
+    Ok(())
+}
+
+@test
+fn ties_are_refused() -> Result[(), String] {
+    let a: std.codec.Codec[Tie] = std.codec.of()
+    let b: std.codec.Codec[Reversed] = std.codec.of()
+    let Ok(first) = sap.target(a) else {
+        return Error("forward schema refused")
+    }
+    let Ok(second) = sap.target(b) else {
+        return Error("reversed schema refused")
+    }
+    let raw = "{city:'Oslo'}"
+    if let Error(Ambiguous(_)) = sap.parse(first, raw, sap.limits()) {} else {
+        return Error("forward declaration resolved a tie")
+    }
+    if let Error(Ambiguous(_)) = sap.parse(second, raw, sap.limits()) {} else {
+        return Error("reversed declaration resolved a tie")
+    }
+    Ok(())
+}
+
+pub type Recursive: codec = Wrap(List[Recursive]) | Leaf(i64)
+
+@test
+fn adversarial_is_bounded() -> Result[(), String] {
+    let witness: std.codec.Codec[List[i64]] = std.codec.of()
+    let Ok(t) = sap.target(witness) else {
+        return Error("list schema refused")
+    }
+    let opens = std.string.repeat("[", 1048576)
+    let nested = std.string.repeat("{\"x\":", 10000)
+    let depth = bound bytes 4194304 {
+        sap.parse(t, opens, sap.limits())
+    }
+    if let Ok(Error(Limit(Depth))) = depth {} else {
+        return Error("one MiB of opens overran depth")
+    }
+    let objects = bound bytes 4194304 {
+        sap.parse(t, nested, sap.limits())
+    }
+    if let Ok(Error(Limit(Depth))) = objects {} else {
+        return Error("10,000 objects overran depth")
+    }
+    let text: std.codec.Codec[String] = std.codec.of()
+    let Ok(s) = sap.target(text) else {
+        return Error("string schema refused")
+    }
+    let mut token = string.from("\"")
+    string.push(mut token, std.string.repeat("x", 1048575))
+    let mut budget = sap.limits()
+    budget.work = 1048640
+    let huge = bound bytes 4194304 {
+        sap.parse(s, token, budget)
+    }
+    if let Ok(Error(Limit(Work))) = huge {} else {
+        return Error("one MiB unterminated string overran work")
+    }
+    let quote_runs = std.string.repeat("\"a' b \"x ", 5000)
+    budget.work = string.byte_len(quote_runs) + 40
+    let alternating = bound bytes 4194304 {
+        sap.parse(s, quote_runs, budget)
+    }
+    if let Ok(Error(Limit(Work))) = alternating {} else {
+        return Error("alternating quotes overran work")
+    }
+    let recursive: std.codec.Codec[Recursive] = std.codec.of()
+    let Ok(r) = sap.target(recursive) else {
+        return Error("recursive sum schema refused")
+    }
+    let attempt = bound bytes 4194304 {
+        bound steps 2000000 {
+            sap.parse(r, "7", sap.limits())
+        }
+    }
+    let Ok(Ok(Ok(parsed))) = attempt else {
+        return Error("recursive untagged alternatives did not terminate")
+    }
+    if let Leaf(7) = parsed.value {
+        Ok(())
+    } else {
+        Error("recursive arm changed result")
+    }
+}

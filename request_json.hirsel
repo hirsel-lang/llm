@@ -1,0 +1,265 @@
+pub fn text(w: std.json.Writer, mut items: std.json.Items, key: String, value: String) {
+    std.json.write_member(w, mut items, key)
+    std.json.write_string_value(w, value)
+}
+
+pub fn natural(w: std.json.Writer, mut items: std.json.Items, key: String, value: u64) {
+    std.json.write_member(w, mut items, key)
+    let _ = std.json.write_u64(w, value)
+}
+
+pub fn flag(w: std.json.Writer, mut items: std.json.Items, key: String, value: bool) {
+    std.json.write_member(w, mut items, key)
+    std.json.write_bool(w, value)
+}
+
+pub fn raw(w: std.json.Writer, mut items: std.json.Items, key: String, value: String) {
+    std.json.write_member(w, mut items, key)
+    // Every raw value is admitted by validate or produced by the JSON writer.
+    let _ = result.unwrap(std.json.write_raw(w, value))
+}
+
+pub fn member_object(w: std.json.Writer, mut items: std.json.Items, key: String, body: scoped fn(
+    std.json.Writer, mut std.json.Items)) {
+    std.json.write_member(w, mut items, key)
+    std.json.object(w, items.depth, body)
+}
+
+pub fn member_array(w: std.json.Writer, mut items: std.json.Items, key: String, body: scoped fn(
+    std.json.Writer, mut std.json.Items)) {
+    std.json.write_member(w, mut items, key)
+    std.json.array(w, items.depth, body)
+}
+
+pub fn strings(w: std.json.Writer, mut items: std.json.Items, key: String, values: List[String]) {
+    member_array(w, mut items, key, scoped fn(out: std.json.Writer, mut array: std.json.Items) {
+        for value in values {
+            std.json.element(out, mut array)
+            std.json.write_string_value(out, value)
+        }
+    })
+}
+
+pub fn role(value: llm.Role) -> String {
+    if value == User {
+        "user"
+    } else {
+        "assistant"
+    }
+}
+
+pub fn effort(value: llm.Effort) -> String {
+    match value {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+    }
+}
+
+pub fn marked(cache: llm.Cache, mark: llm.Mark) -> bool {
+    for item in cache.marks {
+        if item == mark {
+            return true
+        }
+    }
+    false
+}
+
+pub fn same_origin(t: llm.Target, value: llm.Seal) -> Result[(), llm.Error] {
+    if t.api != value.api || t.model != value.model {
+        Error(Unsupported(Replay))
+    } else {
+        Ok(())
+    }
+}
+
+fn unambiguous(doc: std.json.Json) -> bool {
+    match doc {
+        Obj(members) => {
+            let index = std.json.index(members)
+            if std.json.has_duplicates(index) {
+                return false
+            }
+            for entry in members {
+                if !unambiguous(entry.value) {
+                    return false
+                }
+            }
+            true
+        },
+        Arr(values) => {
+            for entry in values {
+                if !unambiguous(entry) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+pub fn checked_json(value: String, object: bool) -> bool {
+    region arena {
+        let Ok(doc) = std.json.parse(arena, value) else {
+            return false
+        }
+        if object {
+            if let Obj(_) = doc {} else {
+                return false
+            }
+        }
+        unambiguous(doc)
+    }
+}
+
+fn schema_object(value: String) -> bool {
+    region arena {
+        let Ok(doc) = std.json.parse(arena, value) else {
+            return false
+        }
+        let Some(kind) = response_json.value(doc, "type") else {
+            return false
+        }
+        kind == "object" && unambiguous(doc)
+    }
+}
+
+fn valid_media(media: llm.Media) -> bool {
+    let supported = media.mime == "image/png" || media.mime == "image/jpeg" || media.mime ==
+        "image/webp" || media.mime == "image/gif"
+    supported && list.len(media.data) > 0
+}
+
+pub fn validate(t: llm.Target, r: llm.Request, reserved: scoped fn(String) -> bool) -> Result[(),
+    llm.Error] {
+    if t.model == "" || r.max_output == 0 {
+        return Error(Invalid("empty model or output limit"))
+    }
+    if t.base_path != "" && (!string.starts_with(t.base_path, "/") || string.ends_with(t.base_path,
+        "/")) {
+        return Error(Invalid("invalid base path"))
+    }
+    if string.find(t.base_path, 0, "?") != None || string.find(t.base_path, 0, "#") != None ||
+        string.starts_with(t.base_path, "//") {
+        return Error(Invalid("invalid base path"))
+    }
+    if let Some(temp) = r.temperature {
+        if !std.float.is_finite(temp) || float.lt(temp, 0.0) {
+            return Error(Invalid("invalid temperature"))
+        }
+    }
+    let mut names: Map[String, bool] = map.new()
+    for tool in r.tools {
+        if tool.name == "" || map.get(names, tool.name) != None || !schema_object(tool.schema) {
+            return Error(Invalid("invalid or duplicate tool"))
+        }
+        let _ = map.insert(mut names, string.from(tool.name), true)
+    }
+    if let Named(name) = r.choice {
+        if map.get(names, name) == None {
+            return Error(Invalid("unknown tool choice"))
+        }
+    }
+    if let Required = r.choice {
+        if list.len(r.tools) == 0 {
+            return Error(Invalid("required tool choice has no tools"))
+        }
+    }
+    let mut extras: Map[String, bool] = map.new()
+    for (name, value) in t.extra {
+        if name == "" || reserved(name) || map.get(extras, name) != None || !checked_json(value,
+            false) {
+            return Error(Invalid("invalid or duplicate extra member"))
+        }
+        let _ = map.insert(mut extras, string.from(name), true)
+    }
+    let mut calls: Map[String, String] = map.new()
+    let mut seen: Map[String, bool] = map.new()
+    for message in r.messages {
+        if list.len(message.blocks) == 0 {
+            return Error(Invalid("empty message"))
+        }
+        for block in message.blocks {
+            match block {
+                Image(media) => {
+                    if message.role != User || !valid_media(media) {
+                        return Error(Invalid("invalid image"))
+                    }
+                },
+                Thinking(value) => {
+                    if message.role != Assistant {
+                        return Error(Invalid("thinking on a user turn"))
+                    }
+                    if let Some(signature) = value.seal {
+                        same_origin(t, signature)?
+                    }
+                },
+                SignedText(_, signature) => {
+                    if message.role != Assistant {
+                        return Error(Invalid("signature on a user turn"))
+                    }
+                    same_origin(t, signature)?
+                },
+                Refusal(_) => {
+                    if message.role != Assistant {
+                        return Error(Invalid("refusal on a user turn"))
+                    }
+                },
+                ToolCall(call) => {
+                    if message.role != Assistant || call.id == "" || call.name == "" || map.get(
+                        seen, call.id) != None {
+                        return Error(Invalid("invalid or duplicate call"))
+                    }
+                    if let Some(signature) = call.seal {
+                        same_origin(t, signature)?
+                    }
+                    let _ = map.insert(mut calls, string.from(call.id), string.from(call.name))
+                    let _ = map.insert(mut seen, string.from(call.id), true)
+                },
+                ToolResult(value) => {
+                    if message.role != User {
+                        return Error(Invalid("tool result on assistant turn"))
+                    }
+                    {
+                        let Some(name) = map.get(calls, value.call_id) else {
+                            return Error(Invalid("unknown tool result id"))
+                        }
+                        if name != value.name {
+                            return Error(Invalid("tool result name does not match its call"))
+                        }
+                    }
+                    let _ = map.remove(mut calls, value.call_id)
+                    for media in value.images {
+                        if !valid_media(media) {
+                            return Error(Invalid("invalid tool result image"))
+                        }
+                    }
+                },
+                Text(_) => (),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn wire(t: llm.Target, suffix: String, mode: llm.Mode, take body: String) -> Result[llm.Wire,
+    llm.Error] {
+    let mut path = string.from(t.base_path)
+    string.push(mut path, suffix)
+    if let Error(_) = std.uri.http_origin_form(path) {
+        return Error(Invalid("invalid request target"))
+    }
+    let mut headers: List[(String, String)] = list.new()
+    list.push(mut headers, ("content-type", "application/json"))
+    list.push(mut headers, ("accept", if mode == Stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    }))
+    if t.api == Anthropic {
+        list.push(mut headers, ("anthropic-version", "2023-06-01"))
+    }
+    Ok(llm.Wire(method: "POST", target: take path, headers: take headers, auth: clone(t.auth),
+        body: string.into_bytes(take body)))
+}

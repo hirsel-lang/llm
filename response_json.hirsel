@@ -1,0 +1,188 @@
+pub fn field(doc: std.json.Json, name: String) -> Option[View[std.json.Json]] in doc {
+    let Obj(members) = doc else {
+        return None
+    }
+    std.json.find(members, name)
+}
+
+pub fn value(doc: std.json.Json, key: String) -> Option[View[String]] in doc {
+    let Some(Str(content)) = field(doc, key) else {
+        return None
+    }
+    Some(text.as_string(content))
+}
+
+pub fn number(doc: std.json.Json, key: String) -> Option[u64] {
+    let Some(entry) = field(doc, key) else {
+        return None
+    }
+    std.json.as_u64(entry)
+}
+
+pub fn flag(doc: std.json.Json, key: String) -> bool {
+    if let Some(True) = field(doc, key) {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn text_required(doc: std.json.Json, key: String, offset: u64) -> Result[View[String],
+    llm.Error] in doc {
+    let Some(content) = value(doc, key) else {
+        return Error(Parse(offset))
+    }
+    Ok(content)
+}
+
+pub fn check(doc: std.json.Json, offset: u64) -> Result[(), llm.Error] {
+    match doc {
+        Obj(members) => {
+            let indexed = std.json.index(members)
+            if std.json.has_duplicates(indexed) {
+                return Error(Parse(offset))
+            }
+            for entry in members {
+                check(entry.value, offset)?
+            }
+        },
+        Arr(items) => for entry in items {
+            check(entry, offset)?
+        },
+        _ => (),
+    }
+    Ok(())
+}
+
+pub fn compact(doc: std.json.Json) -> String {
+    let mut out = string.new()
+    std.json.push_json(mut out, doc)
+    take out
+}
+
+pub fn seal(t: llm.Target, token: String) -> llm.Seal {
+    llm.Seal(api: t.api, model: string.from(t.model), token: string.from(token))
+}
+
+pub fn error(status: u16, code: String, retry: Option[u64]) -> llm.Error {
+    if status == 401 || status == 403 || code == "authentication_error" || code ==
+        "permission_error" {
+        return Auth(status)
+    }
+    if code == "context_length_exceeded" || code == "context_window_exceeded" || code ==
+        "prompt_too_long" {
+        return ContextLength
+    }
+    if status == 429 || code == "rate_limit_error" {
+        return RateLimited(retry)
+    }
+    if status == 529 || status == 503 || code == "overloaded_error" {
+        return Overloaded(retry)
+    }
+    if status >= 400 && status < 500 || code == "invalid_request_error" {
+        return Invalid("provider rejected request")
+    }
+    Provider(status, "provider failure")
+}
+
+pub fn hint(headers: List[(String, String)]) -> Option[u64] {
+    retry_hint.from_headers(headers, None)
+}
+
+fn zero(count: Option[u64]) -> u64 {
+    if let Some(n) = count {
+        n
+    } else {
+        0
+    }
+}
+
+pub fn optional_text(doc: std.json.Json, key: String, at: u64) -> Result[Option[View[String]],
+    llm.Error] in doc {
+    match field(doc, key) {
+        None => Ok(None),
+        Some(Null) => Ok(None),
+        Some(Str(content)) => Ok(Some(text.as_string(content))),
+        _ => Error(Parse(at)),
+    }
+}
+
+pub fn zero_default(count: Option[u64]) -> u64 {
+    zero(count)
+}
+
+pub fn openai_usage(doc: std.json.Json, chat: bool) -> llm.Usage {
+    let input_key = if chat {
+        "prompt_tokens"
+    } else {
+        "input_tokens"
+    }
+    let output_key = if chat {
+        "completion_tokens"
+    } else {
+        "output_tokens"
+    }
+    let input_detail_key = if chat {
+        "prompt_tokens_details"
+    } else {
+        "input_tokens_details"
+    }
+    let output_detail_key = if chat {
+        "completion_tokens_details"
+    } else {
+        "output_tokens_details"
+    }
+    let cached = match field(doc, input_detail_key) {
+        Some(details) => number(details, "cached_tokens"),
+        None => None,
+    }
+    let reasoning = match field(doc, output_detail_key) {
+        Some(details) => number(details, "reasoning_tokens"),
+        None => None,
+    }
+    llm.Usage(input: number(doc, input_key), output: number(doc, output_key), cache_read: cached,
+        cache_write: None, reasoning)
+}
+
+pub fn without_cache(raw: llm.Usage, at: u64) -> Result[llm.Usage, llm.Error] {
+    let mut adjusted = raw
+    if let Some(total) = raw.input {
+        let cached = zero(raw.cache_read)
+        if cached > total {
+            return Error(Parse(at))
+        }
+        adjusted.input = Some(total - cached)
+    }
+    if let (Some(total), Some(thought)) = (raw.output, raw.reasoning) {
+        if thought > total {
+            return Error(Parse(at))
+        }
+    }
+    Ok(adjusted)
+}
+
+pub fn openai_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
+    let envelope = match field(doc, "error") {
+        Some(detail) => detail,
+        None => view doc,
+    }
+    if let Some(code) = value(envelope, "code") {
+        return error(status, code, retry)
+    }
+    if let Some(code) = value(envelope, "type") {
+        return error(status, code, retry)
+    }
+    error(status, "", retry)
+}
+
+pub fn openai_classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
+    let retry = hint(headers)
+    if let Ok(take input) = string.from_utf8(clone(body)) {
+        region arena {
+            if let Ok(doc) = std.json.parse(arena, input) {
+                return openai_error(doc, status, retry)
+            }
+        }
+    }
+    error(status, "", retry)
+}

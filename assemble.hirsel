@@ -1,0 +1,284 @@
+type Slot: send {
+    block: Block,
+    ended: bool
+}
+
+pub opaque type Assembler: send {
+    bounds: Bounds,
+    slots: List[Slot],
+    text: u64,
+    usage: Usage,
+    stop: Option[StopReason]
+}
+
+pub fn assembler(b: Bounds) -> Assembler {
+    Assembler(bounds: b, slots: list.new(), text: 0, usage: usage(), stop: None)
+}
+
+fn charge_text(mut a: Assembler, n: u64) -> Result[(), Error] {
+    if n > a.bounds.text_bytes - a.text {
+        return Error(TooLarge(TextBytes))
+    }
+    a.text += n
+    Ok(())
+}
+
+fn append_slot(mut a: Assembler, index: u64, take block: Block, ended: bool) -> Result[(), Error] {
+    if index != list.len(a.slots) {
+        return Error(Parse(index))
+    }
+    if index >= a.bounds.blocks {
+        return Error(TooLarge(Blocks))
+    }
+    list.push(mut a.slots, Slot(block: take block, ended))
+    Ok(())
+}
+
+fn thought() -> Thought {
+    Thought(text: "", seal: None, item_id: None, summary: list.new(), redacted: false)
+}
+
+type TextKind: key = Plain | Deliberation | RefusalText
+
+fn append_text(mut a: Assembler, index: u64, fragment: String, kind: TextKind) -> Result[(),
+    Error] {
+    if index == list.len(a.slots) {
+        let block: Block = match kind {
+            Plain => Text(""),
+            Deliberation => Thinking(thought()),
+            RefusalText => Refusal(""),
+        }
+        append_slot(mut a, index, take block, true)?
+    }
+    if index >= list.len(a.slots) {
+        return Error(Parse(index))
+    }
+    charge_text(mut a, string.byte_len(fragment))?
+    match a.slots[index].block {
+        Text(mut text) => {
+            if kind != Plain {
+                return Error(Parse(index))
+            }
+            string.push(mut text, fragment)
+        },
+        SignedText(mut text, _) => {
+            if kind != Plain {
+                return Error(Parse(index))
+            }
+            string.push(mut text, fragment)
+        },
+        Thinking(mut value) => {
+            if kind != Deliberation || value.redacted {
+                return Error(Parse(index))
+            }
+            string.push(mut value.text, fragment)
+        },
+        Refusal(mut text) => {
+            if kind != RefusalText {
+                return Error(Parse(index))
+            }
+            string.push(mut text, fragment)
+        },
+        _ => return Error(Parse(index)),
+    }
+    Ok(())
+}
+
+fn copy_seal(value: Seal) -> Seal {
+    Seal(api: value.api, model: string.from(value.model), token: string.from(value.token))
+}
+
+fn seal_size(value: Seal) -> u64 {
+    int.saturating_add(string.byte_len(value.model), string.byte_len(value.token))
+}
+
+fn attach_seal(mut a: Assembler, index: u64, signature: Seal) -> Result[(), Error] {
+    if index >= list.len(a.slots) {
+        return Error(Parse(index))
+    }
+    charge_text(mut a, seal_size(signature))?
+    let value = replace(mut a.slots[index].block, Text(""))
+    let mut valid = true
+    let updated = match take value {
+        Thinking(take old) => {
+            let mut item = take old
+            if let None() = item.seal {
+                item.seal = Some(copy_seal(signature))
+            } else {
+                valid = false
+            }
+            Thinking(take item)
+        },
+        ToolCall(take old) => {
+            let mut call = take old
+            if let None() = call.seal {
+                call.seal = Some(copy_seal(signature))
+            } else {
+                valid = false
+            }
+            ToolCall(take call)
+        },
+        Text(take content) => SignedText(take content, copy_seal(signature)),
+        take other => {
+            valid = false
+            take other
+        },
+    }
+    a.slots[index].block = take updated
+    if !valid {
+        return Error(Parse(index))
+    }
+    Ok(())
+}
+
+fn remember_item(mut a: Assembler, index: u64, id: String, parts: List[String]) -> Result[(),
+    Error] {
+    if index >= list.len(a.slots) {
+        return Error(Parse(index))
+    }
+    let mut size = string.byte_len(id)
+    for part in parts {
+        size = int.saturating_add(size, string.byte_len(part))
+    }
+    charge_text(mut a, size)?
+    if let Thinking(mut item) = a.slots[index].block {
+        if let None() = item.item_id {
+            item.item_id = Some(string.from(id))
+            item.summary = clone(parts)
+            return Ok(())
+        }
+    }
+    Error(Parse(index))
+}
+
+fn delta(mut slot: Slot, index: u64, part: String, cap: u64) -> Result[(), Error] {
+    if !slot.ended {
+        if let ToolCall(mut call) = slot.block {
+            if string.byte_len(part) > cap - string.byte_len(call.args) {
+                return Error(TooLarge(ArgsBytes))
+            }
+            string.push(mut call.args, part)
+            return Ok(())
+        }
+    }
+    Error(Parse(index))
+}
+
+fn last(current: Option[u64], new_value: Option[u64]) -> Option[u64] {
+    if let Some(n) = new_value {
+        Some(n)
+    } else {
+        current
+    }
+}
+
+pub fn merge_usage(current: Usage, update: Usage) -> Usage {
+    Usage(input: last(current.input, update.input), output: last(current.output, update.output),
+        cache_read: last(current.cache_read, update.cache_read), cache_write: last(
+        current.cache_write, update.cache_write), reasoning: last(current.reasoning,
+        update.reasoning))
+}
+
+fn discard_incomplete(reason: StopReason) -> bool {
+    match reason {
+        Length => true,
+        Filtered => true,
+        _ => false,
+    }
+}
+
+pub fn push(mut a: Assembler, e: Event) -> Result[(), Error] {
+    if let Some(_) = a.stop {
+        return Error(Parse(list.len(a.slots)))
+    }
+    match e {
+        TextDelta(index, text) => append_text(mut a, index, text, Plain),
+        ThinkingDelta(index, text) => append_text(mut a, index, text, Deliberation),
+        RefusalDelta(index, text) => append_text(mut a, index, text, RefusalText),
+        RedactedThinking(index, signature) => {
+            charge_text(mut a, seal_size(signature))?
+            let mut item = thought()
+            item.redacted = true
+            item.seal = Some(copy_seal(signature))
+            append_slot(mut a, index, Thinking(take item), true)
+        },
+        Seal(index, signature) => attach_seal(mut a, index, signature),
+        ReasoningItem(index, id, parts) => remember_item(mut a, index, id, parts),
+        ToolCallStart(index, id, name) => {
+            if id == "" || name == "" {
+                return Error(Parse(index))
+            }
+            for slot in a.slots {
+                if let ToolCall(call) = slot.block {
+                    if call.id == id {
+                        return Error(Parse(index))
+                    }
+                }
+            }
+            charge_text(mut a, int.saturating_add(string.byte_len(id), string.byte_len(name)))?
+            append_slot(mut a, index, ToolCall(Call(id: string.from(id), name: string.from(name),
+                args: "", seal: None, synthetic: false)), false)
+        },
+        ToolCallDelta(index, part) => {
+            if index >= list.len(a.slots) {
+                return Error(Parse(index))
+            }
+            delta(mut a.slots[index], index, part, a.bounds.args_bytes)
+        },
+        ToolCallEnd(index) => {
+            if index >= list.len(a.slots) || a.slots[index].ended {
+                return Error(Parse(index))
+            }
+            a.slots[index].ended = true
+            Ok(())
+        },
+        SyntheticCall(index) => {
+            if index < list.len(a.slots) && !a.slots[index].ended {
+                if let ToolCall(mut call) = a.slots[index].block {
+                    call.synthetic = true
+                    return Ok(())
+                }
+            }
+            Error(Parse(index))
+        },
+        Usage(update) => {
+            a.usage = merge_usage(a.usage, update)
+            Ok(())
+        },
+        Done(reason) => {
+            if !discard_incomplete(reason) {
+                for i in 0u64 .. list.len(a.slots) {
+                    if !a.slots[i].ended {
+                        return Error(Parse(i))
+                    }
+                }
+            }
+            a.stop = Some(clone(reason))
+            Ok(())
+        },
+    }
+}
+
+fn message(take slots: List[Slot], include_partial: bool) -> Message {
+    let mut blocks: List[Block] = list.with_capacity(list.len(slots))
+    for take slot in take slots {
+        let Slot(block: take block, ended) = take slot
+        if ended || include_partial {
+            list.push(mut blocks, take block)
+        }
+    }
+    Message(role: Assistant, blocks: take blocks)
+}
+
+pub fn finish(take a: Assembler) -> Result[Reply, Error] {
+    let Assembler(slots: take slots, usage: counts, stop: take stop, ..) = take a
+    let Some(take reason) = take stop else {
+        return Error(Truncated)
+    }
+    Ok(Reply(message: message(take slots, false), usage: counts, stop: take reason))
+}
+
+pub fn partial(take a: Assembler) -> Message {
+    let Assembler(slots: take slots, ..) = take a
+    message(take slots, true)
+}

@@ -1,0 +1,98 @@
+pub type Positive: codec via u8(to: wire_count, from: positive) {
+    value: u8
+}
+
+pub type Choice: codec = North | South
+
+pub type Weather: codec {
+    city: String,
+    count: Positive,
+    direction: Choice,
+    units: String = "C"
+}
+
+pub type Preview: codec {
+    city: String,
+    count: Option[u64]
+}
+
+fn wire_count(n: Positive) -> View[u8] in n {
+    view n.value
+}
+
+fn positive(take n: u8) -> Result[Positive, ()] {
+    if n == 0 {
+        Error(())
+    } else {
+        Ok(Positive(value: n))
+    }
+}
+
+pub fn main() -> Result[(), Exit] {
+    let witness: std.codec.Codec[Weather] = std.codec.of()
+    let Ok(target) = llm.sap.target(witness) else {
+        return Error(Exit(status: 1))
+    }
+    let Ok(schema) = llm.sap.schema(target, list.new()) else {
+        return Error(Exit(status: 2))
+    }
+    let mut request = llm.request("Call weather.", 64)
+    list.push(mut request.messages, llm.user("Weather in Oslo?"))
+    list.push(mut request.tools, llm.ToolDef(name: "weather", description: "Weather for a city",
+        schema: take schema))
+    let route = llm.anthropic_target("claude-opus-4-6")
+    let Ok(w) = llm.wire.build(route, request, Stream) else {
+        return Error(Exit(status: 3))
+    }
+    if w.target != "/v1/messages" {
+        return Error(Exit(status: 4))
+    }
+    let body =
+        b"{\"content\":[{\"type\":\"tool_use\",\"id\":\"tool1\",\"name\":\"weather\",\"input\":{\"city\":\"Oslo\",\"count\":1,\"direction\":\"North\"}}],\"stop_reason\":\"tool_use\"}"
+    let mut events: List[llm.Event] = list.new()
+    if let Error(_) = llm.wire.whole(route, body, llm.bounds(), mut events) {
+        return Error(Exit(status: 5))
+    }
+    let mut reply = llm.assembler(llm.bounds())
+    for event in events {
+        if let Error(_) = llm.push(mut reply, event) {
+            return Error(Exit(status: 6))
+        }
+    }
+    let Ok(done) = llm.finish(take reply) else {
+        return Error(Exit(status: 7))
+    }
+    let message_codec: std.codec.Codec[llm.Message] = std.codec.of()
+    let mut transcript: Bytes = list.new()
+    if let Error(_) = std.codec.encode(message_codec, done.message, mut transcript) {
+        return Error(Exit(status: 16))
+    }
+    let ToolCall(call) = done.message.blocks[0] else {
+        return Error(Exit(status: 8))
+    }
+    let Ok(decoded) = llm.sap.parse(target, call.args, llm.sap.limits()) else {
+        return Error(Exit(status: 9))
+    }
+    if decoded.value.city != "Oslo" || decoded.value.count.value != 1 || decoded.value.units !=
+        "C" {
+        return Error(Exit(status: 10))
+    }
+    if let North = decoded.value.direction {} else {
+        return Error(Exit(status: 11))
+    }
+    if let Error(Codec(_)) = llm.sap.parse(target, "{city:'Oslo', count:0, direction:'North'}",
+        llm.sap.limits()) {} else {
+        return Error(Exit(status: 12))
+    }
+    let preview: std.codec.Codec[Preview] = std.codec.of()
+    let Ok(pt) = llm.sap.target(preview) else {
+        return Error(Exit(status: 13))
+    }
+    let Ok(value) = llm.sap.partial(pt, "{\"city\":\"Oslo\",\"count\":12", llm.sap.limits()) else {
+        return Error(Exit(status: 14))
+    }
+    if value.value.city != "Oslo" || value.value.count != None || value.complete {
+        return Error(Exit(status: 15))
+    }
+    Ok(())
+}

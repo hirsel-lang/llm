@@ -1,0 +1,797 @@
+type Piece = Literal(String) | QuotedText(String) | Sequence(List[u64]) | Fields(List[(String,
+    u64)])
+
+type Fit: key {
+    piece: u64,
+    cost: u64,
+    notes: u64,
+    closed: bool,
+    tied: bool
+}
+
+type Memo = Visiting | Fitted(Fit)
+
+type Fitter {
+    pieces: List[Piece],
+    memo: Map[(u64, u64), Memo],
+    left: u64,
+    depth: u64,
+    limits: Limits,
+    mode: Mode
+}
+
+fn use_work(mut fit: Fitter, ticks: u64) -> Result[(), Refusal] {
+    if ticks > fit.left {
+        return Error(Limit(Work))
+    }
+    fit.left -= ticks
+    Ok(())
+}
+
+fn piece(mut fit: Fitter, take item: Piece) -> Result[u64, Refusal] {
+    use_work(mut fit, 1)?
+    let id = list.len(fit.pieces)
+    list.push(mut fit.pieces, take item)
+    Ok(id)
+}
+
+fn leaf(mut fit: Fitter, n: Node, take item: Piece, extra: u64, notes: u64) -> Result[Fit,
+    Refusal] {
+    Ok(Fit(piece: piece(mut fit, take item)?, cost: n.cost + extra, notes: n.notes | notes,
+        closed: n.closed || fit.mode == Final && n.token != Quoted, tied: false))
+}
+
+fn joined(total: Fit, child: Fit) -> Fit {
+    Fit(piece: total.piece, cost: total.cost + child.cost, notes: total.notes | child.notes,
+        closed: total.closed && child.closed, tied: total.tied || child.tied)
+}
+
+fn seed(fit: Fitter, n: Node) -> Fit {
+    if n.closed || fit.mode == Partial || n.token == Bare || n.token == NumberNode || n.token ==
+        BooleanNode || n.token == NullNode {
+        Fit(piece: 0, cost: n.cost, notes: n.notes, closed: n.closed, tied: false)
+    } else {
+        Fit(piece: 0, cost: n.cost + 1, notes: n.notes | EOF, closed: false, tied: false)
+    }
+}
+
+fn expected(want: Want) -> Refusal {
+    Mismatch("", want)
+}
+
+fn path_segment(key: String, suffix: String) -> String {
+    let mut path = string.new()
+    std.json_schema.pointer_token(mut path, key)
+    string.push(mut path, suffix)
+    take path
+}
+
+fn at_path(take refusal: Refusal, key: String) -> Refusal {
+    match take refusal {
+        Pending(path) => Pending(path_segment(key, path)),
+        Mismatch(path, want) => Mismatch(path_segment(key, path), want),
+        Ambiguous(path) => Ambiguous(path_segment(key, path)),
+        take other => take other,
+    }
+}
+
+fn ascii_alnum(c: u8) -> bool {
+    std.int.is_ascii_alpha(c) || std.int.is_ascii_digit(c)
+}
+
+fn name_rank(mut fit: Fitter, left: String, right: String, punctuation: u64) -> Result[Option[u64],
+    Refusal] {
+    use_work(mut fit, int.saturating_add(string.byte_len(left), string.byte_len(right)))?
+    if left == right {
+        return Ok(Some(0))
+    }
+    if std.string.eq_ignore_case(left, right) {
+        return Ok(Some(1))
+    }
+    let a = string.as_bytes(left)
+    let b = string.as_bytes(right)
+    let mut i = 0u64
+    let mut j = 0u64
+    loop {
+        while i < list.len(a) && a[i] < 128 && !ascii_alnum(a[i]) {
+            i += 1
+        }
+        while j < list.len(b) && b[j] < 128 && !ascii_alnum(b[j]) {
+            j += 1
+        }
+        if i == list.len(a) || j == list.len(b) {
+            return Ok(if i == list.len(a) && j == list.len(b) {
+                Some(punctuation)
+            } else {
+                None
+            })
+        }
+        if std.int.to_ascii_lower(a[i]) != std.int.to_ascii_lower(b[j]) {
+            return Ok(None)
+        }
+        i += 1
+        j += 1
+    }
+}
+
+fn numeric_lexeme(text: String) -> String {
+    // Keep exact integer digits. Decimal/scientific coercions operate on their
+    // base-10 coefficient and exponent, never on a floating-point approximation.
+    let raw = string.as_bytes(text)
+    let end = list.len(raw)
+    if end == 0 {
+        return ""
+    }
+    let negative = raw[0] == b'-'
+    let mut cursor = if negative {
+        1u64
+    } else {
+        0u64
+    }
+    let mut digits = string.new()
+    let mut fraction = 0i64
+    let mut dot = false
+    while cursor < end && raw[cursor] != b'e' && raw[cursor] != b'E' {
+        if raw[cursor] == b'.' && !dot {
+            dot = true
+        } else if std.int.is_ascii_digit(raw[cursor]) {
+            string.push(mut digits, string.slice(text, cursor, cursor + 1))
+            if dot {
+                fraction += 1
+            }
+        } else {
+            return ""
+        }
+        cursor += 1
+    }
+    let length = string.byte_len(digits)
+    if length == 0 {
+        return ""
+    }
+    let digit_bytes = string.as_bytes(digits)
+    let mut start = 0u64
+    while start < length && digit_bytes[start] == b'0' {
+        start += 1
+    }
+    if start == length {
+        return "0"
+    }
+    let mut trim = length
+    while trim > start && digit_bytes[trim - 1] == b'0' {
+        trim -= 1
+    }
+    let exponent = if cursor == end {
+        0i64
+    } else {
+        let from = if at(raw, cursor + 1) == b'+' {
+            cursor + 2
+        } else {
+            cursor + 1
+        }
+        if from >= end {
+            return ""
+        }
+        let Ok(value) = (int.parse(string.slice(text, from, end)) : Result[i64, ParseError]) else {
+            return ""
+        }
+        value
+    }
+    let zeros: i64 = int.narrow(length - trim)
+    if exponent < fraction - zeros || exponent > fraction - zeros + 20 || trim - start > 20 {
+        return ""
+    }
+    let extra: u64 = int.narrow(exponent - fraction + zeros)
+    if trim - start + extra > 20 {
+        return ""
+    }
+    let mut out = string.new()
+    if negative {
+        string.push(mut out, "-")
+    }
+    string.push(mut out, string.slice(digits, start, trim))
+    for _ in 0u64 .. extra {
+        string.push(mut out, "0")
+    }
+    take out
+}
+
+fn signed_fit(text: String, min: i64, max: i64) -> bool {
+    let Ok(n) = (int.parse(text) : Result[i64, ParseError]) else {
+        return false
+    }
+    n >= min && n <= max
+}
+
+fn unsigned_fit(text: String, max: u64) -> bool {
+    let Ok(n) = (int.parse(text) : Result[u64, ParseError]) else {
+        return false
+    }
+    n <= max
+}
+
+fn width_fits(op: u8, text: String) -> bool {
+    match op {
+        3 => unsigned_fit(text, 255),
+        4 => unsigned_fit(text, 65535),
+        5 => unsigned_fit(text, 4294967295),
+        6 => unsigned_fit(text, 18446744073709551615),
+        7 => signed_fit(text, -128, 127),
+        8 => signed_fit(text, -32768, 32767),
+        9 => signed_fit(text, -2147483648, 2147483647),
+        10 => signed_fit(text, -9223372036854775808, 9223372036854775807),
+        _ => false,
+    }
+}
+
+fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, Refusal] {
+    let text = view n.value
+    use_work(mut fit, string.byte_len(text))?
+    if op == 13 || op == 2 {
+        let composite = n.token == ObjectNode || n.token == ArrayNode
+        let string_value = if composite {
+            use_work(mut fit, n.hi - n.lo)?
+            string.slice(source, n.lo, n.hi)
+        } else {
+            text
+        }
+        if op == 2 {
+            let Some((_, end)) = string.next_scalar(string_value, 0) else {
+                return Error(expected(StringValue))
+            }
+            if end != string.byte_len(string_value) {
+                return Error(expected(StringValue))
+            }
+        }
+        let identity = n.token == Quoted
+        let mut outcome = leaf(mut fit, n, QuotedText(string.from(string_value)), if identity {
+            0
+        } else {
+            2
+        }, if identity {
+            0
+        } else {
+            COERCE
+        })?
+        if !n.closed && identity && fit.mode == Final {
+            outcome.cost += 1
+            outcome.notes |= EOF
+        }
+        return Ok(outcome)
+    }
+    if fit.mode == Partial && !n.closed {
+        return Error(Pending(""))
+    }
+    if op == 0 {
+        if n.token == NullNode {
+            return leaf(mut fit, n, Literal("null"), 0, 0)
+        }
+        if std.string.eq_ignore_case(text, "null") || std.string.eq_ignore_case(text, "none") {
+            return leaf(mut fit, n, Literal("null"), 1, COERCE)
+        }
+        return Error(expected(NullValue))
+    }
+    if op == 1 {
+        let value = if std.string.eq_ignore_case(text, "true") {
+            "true"
+        } else if std.string.eq_ignore_case(text, "false") {
+            "false"
+        } else {
+            return Error(expected(Boolean))
+        }
+        let identity = n.token == BooleanNode
+        return leaf(mut fit, n, Literal(string.from(value)), if identity {
+            0
+        } else {
+            1
+        }, if identity {
+            0
+        } else {
+            COERCE
+        })
+    }
+    if op == 11 || op == 12 {
+        if !number(text) {
+            return Error(expected(Number))
+        }
+        let Ok(value) = std.json.decode(text, std.json.read_f64) else {
+            return Error(expected(Number))
+        }
+        if !float.is_finite(value) {
+            return Error(expected(Number))
+        }
+        let identity = n.token == NumberNode
+        return leaf(mut fit, n, Literal(string.from(text)), if identity {
+            0
+        } else {
+            1
+        }, if identity {
+            0
+        } else {
+            COERCE
+        })
+    }
+    if !number(text) {
+        return Error(expected(Number))
+    }
+    let integral = numeric_lexeme(text)
+    if !width_fits(op, integral) {
+        return Error(expected(Number))
+    }
+    let identity = n.token == NumberNode && text == integral
+    leaf(mut fit, n, Literal(take integral), if identity {
+        0
+    } else {
+        1
+    }, if identity {
+        0
+    } else {
+        COERCE
+    })
+}
+
+fn index_name(index: u64) -> String {
+    let mut out = string.new()
+    string.push_u64(mut out, index)
+    take out
+}
+
+fn array_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, item_shape: u64,
+    mut fit: Fitter) -> Result[Fit, Refusal] {
+    let n = view arena.nodes[id]
+    let mut parts: List[u64] = list.new()
+    let mut total = seed(fit, n)
+    if n.token != ArrayNode {
+        let child = visit(plan, source, arena, id, item_shape, mut fit) ?=> |take e| at_path(take e,
+            "0")
+        total = child
+        total.cost += 1
+        total.notes |= COERCE
+        list.push(mut parts, child.piece)
+    } else {
+        let mut entry = n.first
+        let mut index = 0u64
+        while let Some(child_id) = entry {
+            let child_node = view arena.nodes[child_id]
+            entry = child_node.next
+            let trial = visit(plan, source, arena, child_id, item_shape, mut fit)
+            match take trial {
+                Ok(child) => {
+                    total = joined(total, child)
+                    list.push(mut parts, child.piece)
+                },
+                Error(Limit(kind)) => return Error(Limit(kind)),
+                Error(take issue) => {
+                    if fit.mode != Partial || child_node.closed || entry != None {
+                        return Error(at_path(take issue, index_name(index)))
+                    }
+                },
+            }
+            index += 1
+        }
+    }
+    total.piece = piece(mut fit, Sequence(take parts))?
+    Ok(total)
+}
+
+fn object_map(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, value_shape: u64,
+    mut fit: Fitter) -> Result[Fit, Refusal] {
+    let n = view arena.nodes[id]
+    if n.token != ObjectNode {
+        return Error(expected(Object))
+    }
+    let mut fields: List[(String, u64)] = list.new()
+    let mut keys: Map[String, bool] = map.new()
+    let mut total = seed(fit, n)
+    let mut entry = n.first
+    while let Some(child_id) = entry {
+        let child_node = view arena.nodes[child_id]
+        entry = child_node.next
+        let Some(key) = view child_node.key else {
+            return Error(Syntax(child_node.lo))
+        }
+        use_work(mut fit, string.byte_len(key) + 1)?
+        if map.get(keys, key) != None {
+            return Error(Mismatch(path_segment(key, ""), Object))
+        }
+        let _ = map.insert(mut keys, string.from(key), true)
+        match visit(plan, source, arena, child_id, value_shape, mut fit) {
+            Ok(child) => {
+                total = joined(total, child)
+                list.push(mut fields, (string.from(key), child.piece))
+            },
+            Error(Limit(kind)) => return Error(Limit(kind)),
+            Error(take issue) => {
+                if fit.mode != Partial || child_node.closed || entry != None {
+                    return Error(at_path(take issue, key))
+                }
+            },
+        }
+    }
+    total.piece = piece(mut fit, Fields(take fields))?
+    Ok(total)
+}
+
+fn optional(plan: std.json.JsonPlan, shape: u64) -> bool {
+    if let Optional(_) = plan.shapes[plan.facts[shape].form] {
+        true
+    } else {
+        false
+    }
+}
+
+fn defaulted(plan: std.json.JsonPlan, shape: u64, key: String) -> bool {
+    if let Some(_) = std.codec.schema_default(plan.description, shape, key) {
+        true
+    } else {
+        false
+    }
+}
+
+fn missing(fit: Fitter, key: String) -> Refusal {
+    let path = path_segment(key, "")
+    if fit.mode == Partial {
+        Pending(take path)
+    } else {
+        Mismatch(take path, Required)
+    }
+}
+
+fn omit(mut total: Fit) {
+    total.cost += 1
+    total.notes |= OMIT
+}
+
+fn select_field(arena: Arena, start: Option[u64], key: String, skip: Option[u64],
+    mut fit: Fitter) -> Result[(Option[u64], u64), Refusal] {
+    let mut selected: Option[u64] = None
+    let mut best = 2u64
+    let mut entry = start
+    while let Some(id) = entry {
+        let value = view arena.nodes[id]
+        entry = value.next
+        use_work(mut fit, 1)?
+        if skip == Some(id) {
+            continue
+        }
+        let Some(field) = view value.key else {
+            return Error(Syntax(value.lo))
+        }
+        if let Some(rank) = name_rank(mut fit, key, field, 1)? {
+            if selected == None || rank < best {
+                selected = Some(id)
+                best = rank
+            }
+        }
+    }
+    Ok((selected, best))
+}
+
+fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, definition: u64,
+    declared: List[std.json.Field], skip: Option[u64], mut fit: Fitter) -> Result[Fit, Refusal] {
+    let n = view arena.nodes[id]
+    let mut fields: List[(String, u64)] = list.new()
+    let mut consumed: Map[u64, bool] = map.new()
+    let mut total = seed(fit, n)
+    let mut single: Option[u64] = None
+    if n.token != ObjectNode {
+        for index in 0u64 .. list.len(declared) {
+            let field = view declared[index]
+            if !optional(plan, field.shape) && !defaulted(plan, definition, field.name) {
+                if single != None {
+                    return Error(expected(Object))
+                }
+                single = Some(index)
+            }
+        }
+        if single == None {
+            return Error(expected(Object))
+        }
+        total = Fit(piece: 0, cost: 2, notes: COERCE, closed: true, tied: false)
+    }
+    for index in 0u64 .. list.len(declared) {
+        use_work(mut fit, 1)?
+        let field = view declared[index]
+        let (chosen, rank) = if n.token == ObjectNode {
+            select_field(arena, n.first, field.name, skip, mut fit)?
+        } else if single == Some(index) {
+            (Some(id), 0)
+        } else {
+            (None, 0)
+        }
+        let has_default = defaulted(plan, definition, field.name)
+        let is_optional = optional(plan, field.shape)
+        if let Some(child_id) = chosen {
+            if map.get(consumed, child_id) != None {
+                return Error(Ambiguous(path_segment(field.name, "")))
+            }
+            let _ = map.insert(mut consumed, child_id, true)
+            let trial = visit(plan, source, arena, child_id, field.shape, mut fit)
+            match take trial {
+                Ok(child) => {
+                    total = joined(total, child)
+                    if rank != 0 {
+                        total.cost += rank
+                        total.notes |= NAME
+                    }
+                    list.push(mut fields, (string.from(field.name), child.piece))
+                },
+                Error(Pending(path)) => {
+                    if !is_optional && !has_default {
+                        return Error(Pending(path_segment(field.name, path)))
+                    }
+                    omit(mut total)
+                },
+                Error(take issue) => return Error(at_path(take issue, field.name)),
+            }
+        } else {
+            if !is_optional && !has_default {
+                return Error(missing(fit, field.name))
+            }
+            omit(mut total)
+        }
+    }
+    if n.token == ObjectNode {
+        let mut entry = n.first
+        while let Some(child_id) = entry {
+            use_work(mut fit, 1)?
+            if skip != Some(child_id) && map.get(consumed, child_id) == None {
+                omit(mut total)
+            }
+            entry = arena.nodes[child_id].next
+        }
+    }
+    total.piece = piece(mut fit, Fields(take fields))?
+    Ok(total)
+}
+
+fn tagged(mut fit: Fitter, name: String, child: Fit, overhead: u64, notes: u64) -> Result[Fit,
+    Refusal] {
+    let mut fields: List[(String, u64)] = list.with_capacity(1)
+    list.push(mut fields, (string.from(name), child.piece))
+    Ok(Fit(piece: piece(mut fit, Fields(take fields))?, cost: child.cost + overhead,
+        notes: child.notes | notes, closed: child.closed, tied: child.tied))
+}
+
+fn prose_name(mut fit: Fitter, source: String, name: String) -> Result[bool, Refusal] {
+    let raw = string.as_bytes(source)
+    let size = string.byte_len(name)
+    if size == 0 || size > list.len(raw) {
+        return Ok(false)
+    }
+    for i in 0u64 .. list.len(raw) - size + 1 {
+        use_work(mut fit, size)?
+        if (i == 0 || !ascii_alnum(raw[i - 1])) && (i + size == list.len(raw) || !ascii_alnum(
+            raw[i + size])) && string.is_boundary(source, i) && string.is_boundary(source, i +
+            size) && std.string.eq_ignore_case(string.slice(source, i, i + size), name) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn consider(mut best: Option[Fit], result: Fit) {
+    if let Some(old) = best {
+        if result.cost > old.cost {
+            return
+        }
+        if result.cost == old.cost {
+            let mut tied = old
+            tied.tied = true
+            best = Some(tied)
+            return
+        }
+    }
+    best = Some(result)
+}
+
+fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, variants: List[
+    std.json.Variant], mut fit: Fitter) -> Result[Fit, Refusal] {
+    let n = view arena.nodes[id]
+    let mut selected: Option[Fit] = None
+    let mut pending: Option[String] = None
+    if n.token == ObjectNode {
+        if let Some(first) = n.first {
+            let child = view arena.nodes[first]
+            if let Some(key) = child.key {
+                let mut best_rank = 3u64
+                let mut variant_index: Option[u64] = None
+                let mut same_rank = false
+                for i in 0u64 .. list.len(variants) {
+                    let variant = view variants[i]
+                    if !variant.live || list.len(variant.fields) != 1 {
+                        continue
+                    }
+                    if let Some(rank) = name_rank(mut fit, key, variant.name, 2)? {
+                        if rank == best_rank {
+                            same_rank = true
+                        }
+                        if rank < best_rank {
+                            best_rank = rank
+                            variant_index = Some(i)
+                            same_rank = false
+                        }
+                    }
+                }
+                if same_rank {
+                    return Error(Ambiguous(""))
+                }
+                if let Some(index) = variant_index {
+                    if child.next != None {
+                        return Error(expected(Enum))
+                    }
+                    let variant = view variants[index]
+                    let value = visit(plan, source, arena, first, variant.fields[0],
+                        mut fit) ?=> |take e| at_path(take e, variant.name)
+                    let wrapped = tagged(mut fit, variant.name, value, best_rank, if best_rank ==
+                        0 {
+                        0
+                    } else {
+                        NAME
+                    })?
+                    return Ok(joined(wrapped, seed(fit, n)))
+                }
+            }
+        }
+    }
+    let mut internal: Option[u64] = None
+    let mut next = n.first
+    while let Some(child) = next {
+        use_work(mut fit, 1)?
+        let item = view arena.nodes[child]
+        next = item.next
+        if let Some(name) = item.key {
+            if name == "type" || name == "kind" || name == "tag" {
+                if fit.mode == Partial && !item.closed {
+                    return Error(Pending(path_segment(name, "")))
+                }
+                if internal != None {
+                    return Error(Ambiguous(""))
+                }
+                internal = Some(child)
+            }
+        }
+    }
+    for variant in variants {
+        use_work(mut fit, 1)?
+        if !variant.live {
+            continue
+        }
+        if list.len(variant.fields) == 0 {
+            if n.token != Quoted && n.token != Bare {
+                continue
+            }
+            if fit.mode == Partial && (!n.closed || n.token == Bare && n.hi == string.byte_len(
+                source)) {
+                return Error(Pending(""))
+            }
+            let rank = name_rank(mut fit, n.value, variant.name, 2)?
+            if let Some(cost) = rank {
+                let score = if n.token == Bare {
+                    order.max(cost, 1)
+                } else {
+                    cost
+                }
+                consider(mut selected, leaf(mut fit, n, QuotedText(string.from(variant.name)),
+                    score, if score == 0 {
+                    0
+                } else {
+                    NAME
+                })?)
+            } else if prose_name(mut fit, n.value, variant.name)? {
+                consider(mut selected, leaf(mut fit, n, QuotedText(string.from(variant.name)), 3,
+                    NAME)?)
+            }
+            continue
+        }
+        let definition = variant.fields[0]
+        if let Some(tag) = internal {
+            let item = view arena.nodes[tag]
+            if let Some(rank) = name_rank(mut fit, item.value, variant.name, 2)? {
+                let record = plan.facts[definition].form
+                if let Record(fields) = plan.shapes[record] {
+                    let trial = record_fit(plan, source, arena, id, record, fields, Some(tag),
+                        mut fit)
+                    match take trial {
+                        Ok(value) => consider(mut selected, tagged(mut fit, variant.name, value, 1 +
+                            rank, COERCE | NAME)?),
+                        Error(Limit(kind)) => return Error(Limit(kind)),
+                        Error(Pending(take path)) => {
+                            pending = Some(take path)
+                        },
+                        Error(_) => (),
+                    }
+                }
+            }
+        }
+        match visit(plan, source, arena, id, definition, mut fit) {
+            Ok(value) => consider(mut selected, tagged(mut fit, variant.name, value, 2, COERCE)?),
+            Error(Limit(kind)) => return Error(Limit(kind)),
+            Error(Pending(take path)) => {
+                pending = Some(take path)
+            },
+            Error(_) => (),
+        }
+    }
+    if let Some(chosen) = selected {
+        return Ok(chosen)
+    }
+    if let Some(take path) = take pending {
+        return Error(Pending(take path))
+    }
+    Error(expected(Enum))
+}
+
+fn match_shape(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, shape: u64,
+    mut fit: Fitter) -> Result[Fit, Refusal] {
+    let entry = view arena.nodes[id]
+    match plan.shapes[shape] {
+        Atom(op) => match_atom(source, entry, op, mut fit),
+        Array(item) => if let Atom(3) = plan.shapes[item] {
+            if entry.token != Quoted && entry.token != Bare {
+                return Error(expected(StringValue))
+            }
+            if let None() = std.base64.decode(string.as_bytes(entry.value)) {
+                return Error(expected(StringValue))
+            }
+            match_atom(source, entry, 13, mut fit)
+        } else {
+            array_fit(plan, source, arena, id, item, mut fit)
+        },
+        Pairs(_, value) => object_map(plan, source, arena, id, value, mut fit),
+        Optional(child) => {
+            if entry.token == NullNode {
+                match_atom(source, entry, 0, mut fit)
+            } else {
+                visit(plan, source, arena, id, child, mut fit)
+            }
+        },
+        Record(fields) => record_fit(plan, source, arena, id, shape, fields, None, mut fit),
+        Sum(variants) => sum_fit(plan, source, arena, id, variants, mut fit),
+        _ => Error(Schema),
+    }
+}
+
+fn visit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, requested: u64,
+    mut fit: Fitter) -> Result[Fit, Refusal] {
+    use_work(mut fit, 1)?
+    let shape = plan.facts[requested].form
+    let key = (shape, id)
+    let known: Option[Result[Fit, Refusal]] = match map.get(fit.memo, key) {
+        Some(Fitted(result)) => Some(Ok(result)),
+        Some(Visiting) => Some(Error(expected(Scalar))),
+        None => None,
+    }
+    if let Some(take result) = take known {
+        return take result
+    }
+    if fit.depth >= fit.limits.depth {
+        return Error(Limit(Depth))
+    }
+    fit.depth += 1
+    let _ = map.insert(mut fit.memo, key, Visiting)
+    let trial = match_shape(plan, source, arena, id, shape, mut fit)
+    fit.depth -= 1
+    if let Ok(result) = trial {
+        let _ = map.insert(mut fit.memo, key, Fitted(result))
+    } else {
+        // Failed lookups can carry a field path. Re-evaluate them at the use site.
+        let _ = map.remove(mut fit.memo, key)
+    }
+    match take trial {
+        Error(Mismatch(take path, want)) => {
+            let entry = view arena.nodes[id]
+            if entry.token == ArrayNode {
+                if let Some(only) = entry.first {
+                    if arena.nodes[only].next == None {
+                        let mut result = visit(plan, source, arena, only, shape, mut fit)?
+                        result.cost += 1
+                        result.notes |= COERCE
+                        return Ok(joined(result, seed(fit, entry)))
+                    }
+                }
+            }
+            Error(Mismatch(take path, want))
+        },
+        take other => take other,
+    }
+}

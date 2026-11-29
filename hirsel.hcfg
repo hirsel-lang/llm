@@ -1,0 +1,23 @@
+pkg_v1.Package(
+    name: "hirsel.ai/llm",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("llm.hirsel", "llm"), ("assemble.hirsel", "llm"), ("request_json.hirsel",
+        "request_json"), ("framing.hirsel", "framing"), ("response_json.hirsel", "response_json"), (
+        "retry_hint.hirsel", "retry_hint"), ("anthropic.hirsel", "anthropic"), (
+        "anthropic_decode.hirsel", "anthropic"), ("openai_request.hirsel", "openai_request"), (
+        "openai_responses.hirsel", "openai_responses"), ("openai_responses_decode.hirsel",
+        "openai_responses"), ("openai_chat.hirsel", "openai_chat"), ("openai_chat_decode.hirsel",
+        "openai_chat"), ("gemini.hirsel", "gemini"), ("gemini_decode.hirsel", "gemini"), (
+        "wire.hirsel", "wire"), ("live.hirsel", "live"), ("policy.hirsel", "policy"), ("sap.hirsel",
+        "sap"), ("sap_scan.hirsel", "sap"), ("sap_fit.hirsel", "sap"), ("sap_emit.hirsel", "sap")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(
+        sources: [("laws/wire_laws.hirsel", "wire_laws"), ("laws/live_laws.hirsel", "live_laws"), (
+            "laws/policy_laws.hirsel", "policy_laws"), ("laws/sap_laws.hirsel", "sap_laws"), (
+            "laws/sap_corpus.hirsel", "sap_corpus"), ("fixtures/baml/cases.hirsel", "sap_corpus")],
+        limit: 268435456,
+        grants: [Tasks],
+        runs: [],
+    )),
+)

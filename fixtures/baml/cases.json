@@ -1,0 +1,113 @@
+[
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_basics.rs",
+    "case": "test_trailing_comma_array_2",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "[1, 2, 3,]",
+    "shape": "Numbers",
+    "baml": [
+      1,
+      2,
+      3
+    ],
+    "hirsel": "[1,2,3]",
+    "status": "same"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_basics.rs",
+    "case": "test_invalid_array",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "[1, 2, 3",
+    "shape": "Numbers",
+    "baml": [
+      1,
+      2,
+      3
+    ],
+    "hirsel": "[1,2,3]",
+    "status": "same"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_basics.rs",
+    "case": "test_trailing_comma_object",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "{\"key\": \"value\",}",
+    "shape": "Keyed",
+    "baml": {
+      "key": "value"
+    },
+    "hirsel": "{\"key\":\"value\"}",
+    "status": "same"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_class.rs",
+    "case": "test_string_from_obj_and_string",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "The output is: {\"hi\": [\"a\", \"b\"]}",
+    "shape": "StringList",
+    "baml": {
+      "hi": [
+        "a",
+        "b"
+      ]
+    },
+    "hirsel": "{\"hi\":[\"a\",\"b\"]}",
+    "status": "same"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_unions.rs",
+    "case": "test_union",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "{\"hi\": [\"a\", \"b\"]}",
+    "shape": "UnionShape",
+    "baml": {
+      "hi": [
+        "a",
+        "b"
+      ]
+    },
+    "hirsel": "{\"Many\":{\"hi\":[\"a\",\"b\"]}}",
+    "status": "same"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_unions.rs",
+    "case": "test_union2",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "```json\n  {\n    \"cat\": \"E\",\n    \"item\": \"28558C\",\n    \"data\": null\n  }\n  ```",
+    "shape": "Picker",
+    "baml": {
+      "cat": "E",
+      "item": "28558C",
+      "data": null
+    },
+    "hirsel": "{\"PickC\":{\"cat\":\"E\",\"item\":{\"AsText\":\"28558C\"},\"data\":null}}",
+    "status": "same"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_streaming.rs",
+    "case": "test_defaults_fill_pending_fields",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "{",
+    "shape": "PendingFields",
+    "baml": {
+      "text": "",
+      "list": [],
+      "dict": {},
+      "maybe": null,
+      "literal": "fixed",
+      "one": "Only"
+    },
+    "hirsel": "/text",
+    "status": "differs(required fields stay pending)"
+  },
+  {
+    "source": "baml_language/crates/bex_sap/src/tests/test_basics.rs",
+    "case": "test_number_2",
+    "commit": "dd7bc974eee07b442d1b0b3061d7990d0e0adc81",
+    "input": "12,111",
+    "shape": "Grouped",
+    "baml": 12111,
+    "hirsel": "",
+    "status": "cut(comma-grouped numbers)"
+  }
+]

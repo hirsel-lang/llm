@@ -1,0 +1,195 @@
+pub type Role: key + codec = User | Assistant
+
+pub type Message: codec + send {
+    role: Role,
+    blocks: List[Block]
+}
+
+pub type Block: codec + send = Text(String) | Thinking(Thought) | ToolCall(Call) | ToolResult(
+    Outcome) | Image(Media) | Refusal(String) | SignedText(String, Seal)
+
+pub type Seal: codec + send {
+    api: Api,
+    model: String,
+    token: String
+}
+
+pub type Thought: codec + send {
+    text: String,
+    seal: Option[Seal],
+    item_id: Option[String],
+    summary: List[String],
+    redacted: bool = false
+}
+
+pub type Call: codec + send {
+    id: String,
+    name: String,
+    args: String,
+    seal: Option[Seal],
+    synthetic: bool = false
+}
+
+pub type Outcome: codec + send {
+    call_id: String,
+    name: String,
+    text: String,
+    images: List[Media],
+    failed: bool = false
+}
+
+pub type Media: codec + send {
+    mime: String,
+    data: Bytes
+}
+
+pub type ToolDef: codec + send {
+    name: String,
+    description: String,
+    schema: String
+}
+
+pub type ToolChoice: codec + send = Auto | Required | Forbidden | Named(String)
+
+pub type Effort: key + codec = Low | Medium | High
+
+pub type Reasoning: codec + send = Off | Budget(u64) | Effort(Effort)
+
+pub type CacheTtl: key + codec = Short | Long
+
+pub type Mark: key + codec = AfterTools | AfterSystem | AfterMessage(u64)
+
+pub type Cache: codec + send {
+    marks: List[Mark],
+    ttl: CacheTtl,
+    key: Option[String],
+    handle: Option[String]
+}
+
+pub type Request: codec + send {
+    system: String,
+    messages: List[Message],
+    tools: List[ToolDef],
+    choice: ToolChoice,
+    max_output: u64,
+    temperature: Option[f64],
+    reasoning: Reasoning,
+    stop: List[String],
+    cache: Cache
+}
+
+pub type Usage: key + codec {
+    input: Option[u64],
+    output: Option[u64],
+    cache_read: Option[u64],
+    cache_write: Option[u64],
+    reasoning: Option[u64]
+}
+
+pub type StopReason: codec + send = Stop | Length | ToolUse | Refused | Filtered | Other(String)
+
+pub type Event: codec + send = TextDelta(u64, String) | ThinkingDelta(u64, String) | RefusalDelta(
+    u64, String) | RedactedThinking(u64, Seal) | Seal(u64, Seal) | ReasoningItem(u64, String, List[
+    String]) | ToolCallStart(u64, String, String) | ToolCallDelta(u64, String) | ToolCallEnd(u64)
+    | SyntheticCall(u64) | Usage(Usage) | Done(StopReason)
+
+pub type Reply: send {
+    message: Message,
+    usage: Usage,
+    stop: StopReason
+}
+
+pub type Limit: key = ChunkBytes | EventBytes | ResponseBytes | TextBytes | ArgsBytes | Blocks
+    | ErrorBytes
+
+pub type Feature: key = ReasoningBudget | ReasoningEffort | CacheMarks | Images | ToolChoiceNamed
+    | StopSequences | CacheKey | CacheHandle | Replay
+
+pub type Error: send = RateLimited(Option[u64]) | Overloaded(Option[u64]) | Auth(u16)
+    | ContextLength | Invalid(String) | Provider(u16, String) | Truncated | Parse(u64) | TooLarge(
+    Limit) | Unsupported(Feature) | Transport(std.http_client.FetchError) | Deadline | Cancelled
+
+pub type Auth: codec + send = NoAuth | Bearer | Header(String)
+
+pub type Api: key + codec = Anthropic | OpenAiResponses | OpenAiChat | Gemini
+
+pub type DoneRule: key + codec = Marker | FinishReason
+
+pub type ChatDialect: codec + send {
+    done: DoneRule,
+    max_tokens_field: String = "max_completion_tokens",
+    reasoning_field: Option[String],
+    stream_usage: bool = true
+}
+
+pub type Target: codec + send {
+    api: Api,
+    model: String,
+    base_path: String,
+    auth: Auth,
+    chat: ChatDialect,
+    extra: List[(String, String)]
+}
+
+pub type Bounds: key {
+    chunk_bytes: u64,
+    event_bytes: u64,
+    response_bytes: u64,
+    text_bytes: u64,
+    args_bytes: u64,
+    blocks: u64,
+    error_bytes: u64
+}
+
+pub type Mode: key = Whole | Stream
+
+pub type Wire: send {
+    method: String,
+    target: String,
+    headers: List[(String, String)],
+    auth: Auth,
+    body: Bytes
+}
+
+pub fn bounds() -> Bounds {
+    Bounds(chunk_bytes: 16384, event_bytes: 1048576, response_bytes: 33554432, text_bytes: 8388608,
+        args_bytes: 1048576, blocks: 256, error_bytes: 65536)
+}
+
+pub fn usage() -> Usage {
+    Usage(input: None, output: None, cache_read: None, cache_write: None, reasoning: None)
+}
+
+pub fn request(system: String, max_output: u64) -> Request {
+    Request(system: string.from(system), messages: list.new(), tools: list.new(), choice: Auto,
+        max_output, temperature: None, reasoning: Off, stop: list.new(), cache: Cache(
+        marks: list.new(), ttl: Short, key: None, handle: None))
+}
+
+pub fn user(text: String) -> Message {
+    let mut blocks: List[Block] = list.with_capacity(1)
+    list.push(mut blocks, Text(string.from(text)))
+    Message(role: User, blocks: take blocks)
+}
+
+fn target(api: Api, model: String, base_path: String, take auth: Auth) -> Target {
+    Target(api, model: string.from(model), base_path: string.from(base_path), auth: take auth,
+        chat: ChatDialect(done: Marker, max_tokens_field: "max_completion_tokens",
+        reasoning_field: None, stream_usage: true), extra: list.new())
+}
+
+pub fn anthropic_target(model: String) -> Target {
+    target(Anthropic, model, "/v1", Header("x-api-key"))
+}
+
+pub fn openai_target(model: String) -> Target {
+    target(OpenAiResponses, model, "/v1", Bearer)
+}
+
+pub fn chat_target(model: String, base_path: String) -> Target {
+    target(OpenAiChat, model, base_path, Bearer)
+}
+
+pub fn gemini_target(model: String) -> Target {
+    target(Gemini, model, "/v1beta", Header("x-goog-api-key"))
+}

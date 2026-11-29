@@ -1,0 +1,71 @@
+pub opaque type Decoder: send = MessagesDecoder(anthropic.Decoder) | ResponsesDecoder(
+    openai_responses.Decoder) | ChatDecoder(openai_chat.Decoder) | GeminiDecoder(gemini.Decoder)
+
+pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
+    match t.api {
+        Anthropic => anthropic.build(t, r, mode),
+        OpenAiResponses => openai_responses.build(t, r, mode),
+        OpenAiChat => openai_chat.build(t, r, mode),
+        Gemini => gemini.build(t, r, mode),
+    }
+}
+
+pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
+    match t.api {
+        Anthropic => MessagesDecoder(anthropic.decoder(t, b)),
+        OpenAiResponses => ResponsesDecoder(openai_responses.decoder(t, b)),
+        OpenAiChat => ChatDecoder(openai_chat.decoder(t, b)),
+        Gemini => GeminiDecoder(gemini.decoder(t, b)),
+    }
+}
+
+pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    match d {
+        MessagesDecoder(mut state) => anthropic.feed(mut state, input, mut out),
+        ResponsesDecoder(mut state) => openai_responses.feed(mut state, input, mut out),
+        ChatDecoder(mut state) => openai_chat.feed(mut state, input, mut out),
+        GeminiDecoder(mut state) => gemini.feed(mut state, input, mut out),
+    }
+}
+
+pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    match d {
+        MessagesDecoder(mut state) => anthropic.finish(mut state, mut out),
+        ResponsesDecoder(mut state) => openai_responses.finish(mut state, mut out),
+        ChatDecoder(mut state) => openai_chat.finish(mut state, mut out),
+        GeminiDecoder(mut state) => gemini.finish(mut state, mut out),
+    }
+}
+
+pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
+    llm.Error] {
+    match t.api {
+        Anthropic => anthropic.whole(t, body, b, mut out),
+        OpenAiResponses => openai_responses.whole(t, body, b, mut out),
+        OpenAiChat => openai_chat.whole(t, body, b, mut out),
+        Gemini => gemini.whole(t, body, b, mut out),
+    }
+}
+
+pub fn classify(api: llm.Api, status: u16, headers: List[(String, String)], body: Bytes) ->
+    llm.Error {
+    match api {
+        Anthropic => anthropic.classify(status, headers, body),
+        OpenAiResponses => openai_responses.classify(status, headers, body),
+        OpenAiChat => openai_chat.classify(status, headers, body),
+        Gemini => gemini.classify(status, headers, body),
+    }
+}
+
+/// Interpret HTTP-date Retry-After against the caller's wall-time sample.
+pub fn classify_at(api: llm.Api, status: u16, headers: List[(String, String)], body: Bytes,
+    wall_ms: Option[u64]) -> llm.Error {
+    let Some(delay) = retry_hint.from_headers(headers, wall_ms) else {
+        return classify(api, status, headers, body)
+    }
+    let mut canonical = string.new()
+    string.push_u64(mut canonical, delay)
+    let mut hint: List[(String, String)] = list.with_capacity(1)
+    list.push(mut hint, ("retry-after-ms", take canonical))
+    classify(api, status, hint, body)
+}

@@ -1,0 +1,285 @@
+pub type Control: key = Continue | Stop
+
+pub type End: key = Finished | Stopped
+
+fn cast_error(take error: std.http_client.FetchError) -> llm.Error {
+    match take error {
+        Http(Deadline) => Deadline,
+        Http(Cancelled) => Cancelled,
+        Http(TooLarge) => TooLarge(ResponseBytes),
+        take e => Transport(take e),
+    }
+}
+
+fn same_header(name: String, expected: String) -> bool {
+    std.http1.equal_ascii(string.as_bytes(name), string.as_bytes(expected))
+}
+
+fn protected_name(auth: llm.Auth) -> String {
+    match auth {
+        Bearer => "authorization",
+        Header(name) => string.from(name),
+        NoAuth => "",
+    }
+}
+
+fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm.Error] {
+    let name = protected_name(w.auth)
+    let mut headers: List[std.http_client.Header] = list.new()
+    for (header, content) in w.headers {
+        if same_header(header, "authorization") || same_header(header, "proxy-authorization") ||
+            same_header(header, "cookie") || same_header(header, "x-api-key") || same_header(header,
+            "x-goog-api-key") || same_header(header, name) {
+            return Error(Invalid("credential header must be protected"))
+        }
+        if same_header(header, "accept-encoding") {
+            return Error(Invalid("exchange requires identity content encoding"))
+        }
+        if !std.http1.valid_field(string.as_bytes(header), string.as_bytes(content)) {
+            return Error(Invalid("invalid HTTP field"))
+        }
+        list.push(mut headers, std.http_client.Header(name: string.from(header), value: Public(
+            clone(string.as_bytes(content)))))
+    }
+    list.push(mut headers, std.http_client.Header(name: "accept-encoding", value: Public(
+        b"identity")))
+    if let NoAuth = w.auth {
+        if let Some(_) = key {
+            return Error(Invalid("credential supplied for an unauthenticated request"))
+        }
+    } else {
+        if !std.http1.valid_field(string.as_bytes(name), b"") {
+            return Error(Invalid("invalid protected header"))
+        }
+        let Some(credential) = view key else {
+            return Error(Invalid("credential required"))
+        }
+        let prefix = if let Bearer = w.auth {
+            b"Bearer "
+        } else {
+            b""
+        }
+        // std sends a protected field only through a TLS output with a matching
+        // destination grant. The opaque Endpoint carries the origin.
+        list.push(mut headers, std.http_client.Header(name: string.from(name), value: Protected(
+            take prefix, secret.share(credential))))
+    }
+    let mut body: List[std.http_client.Segment] = list.with_capacity(1)
+    list.push(mut body, Plain(clone(w.body)))
+    Ok(std.http_client.Call(method: string.from(w.method), target: string.from(w.target),
+        headers: take headers, body: take body))
+}
+
+fn media(value: Bytes, expected: Bytes) -> bool {
+    let end = match list.find_byte(value, 0, list.len(value), b';') {
+        Some(n) => n,
+        None => list.len(value),
+    }
+    let mut at = end
+    while at > 0 && (value[at - 1] == b' ' || value[at - 1] == b'\t') {
+        at -= 1
+    }
+    std.http1.equal_ascii(list.slice(value, 0, at), expected)
+}
+
+fn validate_head(head: std.http_client.ResponseHead, mode: llm.Mode) -> Result[(), llm.Error] {
+    let expected = if mode == Stream {
+        b"text/event-stream"
+    } else {
+        b"application/json"
+    }
+    let mut found = false
+    let mut encoding = false
+    for index in 0u64 .. std.http_client.field_count(head) {
+        if let Some((name, value)) = std.http_client.field_at(head, index) {
+            if std.http1.equal_ascii(name, b"content-type") {
+                if found || !media(value, expected) {
+                    return Error(Invalid("unexpected response content type"))
+                }
+                found = true
+            } else if std.http1.equal_ascii(name, b"content-encoding") {
+                if encoding || !std.http1.equal_ascii(value, b"identity") {
+                    return Error(Invalid("unsupported response content encoding"))
+                }
+                encoding = true
+            }
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Error(Invalid("missing response content type"))
+    }
+}
+
+fn retry_headers(head: std.http_client.ResponseHead) -> List[(String, String)] {
+    let mut headers: List[(String, String)] = list.new()
+    for index in 0u64 .. std.http_client.field_count(head) {
+        if let Some((name, value)) = std.http_client.field_at(head, index) {
+            let label = if std.http1.equal_ascii(name, b"retry-after-ms") {
+                "retry-after-ms"
+            } else if std.http1.equal_ascii(name, b"retry-after") {
+                "retry-after"
+            } else {
+                continue
+            }
+            if let Ok(take data) = string.from_utf8(clone(value)) {
+                list.push(mut headers, (take label, take data))
+            }
+        }
+    }
+    take headers
+}
+
+// Reserve a prefix in the fixed scratch buffer when this read can accept less than
+// its capacity. fetch_read fills only spare capacity and never grows the buffer.
+fn window(mut scratch: Bytes, permitted: u64) -> u64 {
+    list.clear(mut scratch)
+    let padding = list.capacity(scratch) - order.min(list.capacity(scratch), permitted)
+    if padding != 0 {
+        list.fill(mut scratch, padding, 0)
+    }
+    padding
+}
+
+fn error_response(mut response: std.http_client.Response, mut scratch: Bytes, b: llm.Bounds,
+    api: Option[llm.Api], status: u16, wall_ms: Option[u64]) -> llm.Error waits {
+    let headers = retry_headers(std.http_client.fetch_head(response))
+    let mut body: Bytes = list.new()
+    while list.len(body) < b.error_bytes {
+        let start = window(mut scratch, b.error_bytes - list.len(body))
+        match std.http_client.fetch_read(mut response, mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                let _ = list.append(mut body, list.slice(scratch, start, start + n))
+            },
+            Error(Http(Deadline)) => return Deadline,
+            Error(Http(Cancelled)) => return Cancelled,
+            Error(_) => break,
+        }
+    }
+    if let Some(provider) = api {
+        return wire.classify_at(provider, status, headers, body, wall_ms)
+    }
+    response_json.error(status, "", retry_hint.from_headers(headers, wall_ms))
+}
+
+fn read_response(mut response: std.http_client.Response, mut scratch: Bytes, b: llm.Bounds,
+    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits) -> Result[End, llm.Error] waits {
+    let mut seen = 0u64
+    loop {
+        let remaining = b.response_bytes - seen
+        let start = window(mut scratch, int.saturating_add(remaining, 1))
+        let n = std.http_client.fetch_read(mut response, mut scratch) ?=> cast_error
+        if n == 0 {
+            return Ok(Finished)
+        }
+        if n > remaining {
+            return Error(TooLarge(ResponseBytes))
+        }
+        seen += n
+        if on(list.slice(scratch, start, start + n))? == Stop {
+            return Ok(Stopped)
+        }
+    }
+}
+
+fn exchange_attempt(e: std.http_client.Endpoint, key: Option[Secret], w: llm.Wire, b: llm.Bounds,
+    api: Option[llm.Api], mode: llm.Mode, deadline_ns: u64, wall_ms: Option[u64], on: scoped fn(
+    Bytes) -> Result[Control, llm.Error] waits) -> Result[End, llm.Error] waits {
+    if b.chunk_bytes == 0 {
+        return Error(Invalid("chunk capacity must be positive"))
+    }
+    let call = request(w, key)?
+    let mut response = std.http_client.call(e, call, deadline_ns) ?=> cast_error
+    let status = std.http_client.status(std.http_client.fetch_head(response))
+    let mut scratch: Bytes = list.with_capacity(b.chunk_bytes)
+    if status < 200 || status >= 300 {
+        return Error(error_response(mut response, mut scratch, b, api, status, wall_ms))
+    }
+    validate_head(std.http_client.fetch_head(response), mode)?
+    read_response(mut response, mut scratch, b, on)
+}
+
+pub fn exchange(e: std.http_client.Endpoint, key: Option[Secret], w: llm.Wire, b: llm.Bounds,
+    deadline_ns: u64, on: scoped fn(Bytes) -> Result[Control, llm.Error] waits) -> Result[End,
+    llm.Error] waits {
+    let mut mode: llm.Mode = Whole
+    for (name, value) in w.headers {
+        if same_header(name, "accept") && same_header(value, "text/event-stream") {
+            mode = Stream
+        }
+    }
+    exchange_attempt(e, key, w, b, None, mode, deadline_ns, None, on)
+}
+
+fn deliver(mut batch: List[llm.Event], mut terminal: bool, mut stopped: bool, on: scoped fn(
+    llm.Event) -> Control waits) -> Control waits {
+    for event in batch {
+        if let Done(_) = event {
+            terminal = true
+        }
+        if on(event) == Stop {
+            stopped = true
+            return Stop
+        }
+    }
+    list.clear(mut batch)
+    if terminal {
+        Stop
+    } else {
+        Continue
+    }
+}
+
+pub fn stream_at(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target, r: llm.Request,
+    b: llm.Bounds, deadline_ns: u64, wall_ms: Option[u64], on: scoped fn(llm.Event) ->
+    Control waits) -> Result[End, llm.Error] waits {
+    let w = wire.build(t, r, Stream)?
+    let mut decoder = wire.decoder(t, b)
+    let mut batch: List[llm.Event] = list.new()
+    let mut terminal = false
+    let mut stopped = false
+    let _ = exchange_attempt(e, key, w, b, Some(t.api), Stream, deadline_ns, wall_ms, scoped fn(
+        chunk: Bytes) -> Result[Control, llm.Error] waits {
+        let fed = wire.feed(mut decoder, chunk, mut batch)
+        let next = deliver(mut batch, mut terminal, mut stopped, on)
+        fed?
+        Ok(next)
+    })?
+    if stopped {
+        return Ok(Stopped)
+    }
+    if !terminal {
+        wire.finish(mut decoder, mut batch)?
+        let _ = deliver(mut batch, mut terminal, mut stopped, on)
+    }
+    if stopped {
+        Ok(Stopped)
+    } else {
+        Ok(Finished)
+    }
+}
+
+pub fn stream(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target, r: llm.Request,
+    b: llm.Bounds, deadline_ns: u64, on: scoped fn(llm.Event) -> Control waits) -> Result[End,
+    llm.Error] waits {
+    stream_at(e, key, t, r, b, deadline_ns, None, on)
+}
+
+pub fn complete(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target, r: llm.Request,
+    b: llm.Bounds, deadline_ns: u64) -> Result[llm.Reply, llm.Error] waits {
+    let mut assembled = llm.assembler(b)
+    let mut failure: Option[llm.Error] = None
+    let _ = stream(e, key, t, r, b, deadline_ns, scoped fn(event: llm.Event) -> Control {
+        if let Error(take issue) = llm.push(mut assembled, event) {
+            failure = Some(take issue)
+            return Stop
+        }
+        Continue
+    })?
+    if let Some(take issue) = take failure {
+        return Error(take issue)
+    }
+    llm.finish(take assembled)
+}

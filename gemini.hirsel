@@ -1,0 +1,358 @@
+fn valid_model(value: String) -> bool {
+    if value == "" || value == "." || value == ".." {
+        return false
+    }
+    for byte in string.as_bytes(value) {
+        if !((byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' &&
+            byte <= b'9') || byte == b'.' || byte == b'-' || byte == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+fn admit(t: llm.Target, r: llm.Request) -> Result[Map[String, bool], llm.Error] {
+    if t.api != Gemini || !valid_model(t.model) {
+        return Error(Invalid("invalid Gemini model path"))
+    }
+    request_json.validate(t, r, scoped fn(name: String) -> bool {
+        for key in["systemInstruction", "contents", "tools", "toolConfig", "generationConfig",
+            "cachedContent"] {
+            if key == name {
+                return true
+            }
+        }
+        false
+    })?
+    if let Some(_) = r.cache.key {
+        return Error(Unsupported(CacheKey))
+    }
+    if let Some(handle) = r.cache.handle {
+        let Some(name) = std.string.strip_prefix(handle, "cachedContents/") else {
+            return Error(Invalid("invalid Gemini cache handle"))
+        }
+        if !valid_model(name) {
+            return Error(Invalid("invalid Gemini cache handle"))
+        }
+    }
+    let mut synthetic: Map[String, bool] = map.new()
+    for turn in r.messages {
+        for part in turn.blocks {
+            match part {
+                Thinking(value) => {
+                    if value.redacted {
+                        return Error(Unsupported(Replay))
+                    }
+                    if let Some(_) = value.item_id {
+                        return Error(Unsupported(Replay))
+                    }
+                },
+                ToolCall(call) => {
+                    if !request_json.checked_json(call.args, true) {
+                        return Error(Invalid("tool arguments must be an object"))
+                    }
+                    if call.synthetic {
+                        let _ = map.insert(mut synthetic, string.from(call.id), true)
+                    }
+                },
+                Refusal(_) => return Error(Unsupported(Replay)),
+                _ => (),
+            }
+        }
+    }
+    Ok(take synthetic)
+}
+
+fn references(root: std.json.Json, current: std.json.Json, mut visited: Map[String, bool],
+    depth: u64) -> bool {
+    if depth == 128 {
+        return false
+    }
+    if let Obj(fields) = current {
+        if let Some(reference) = response_json.field(current, "$ref") {
+            let Str(raw) = reference else {
+                return false
+            }
+            let Some(path) = std.string.strip_prefix(text.as_string(raw), "#") else {
+                return false
+            }
+            let previous = match map.get(visited, path) {
+                Some(done) => if done {
+                    2u8
+                } else {
+                    1u8
+                },
+                None => 0u8,
+            }
+            if previous == 1 {
+                return false
+            }
+            if previous == 0 {
+                let Some(target) = std.json.pointer(root, path) else {
+                    return false
+                }
+                let _ = map.insert(mut visited, string.from(path), false)
+                if !references(root, target, mut visited, depth + 1) {
+                    return false
+                }
+                let _ = map.insert(mut visited, string.from(path), true)
+            }
+        }
+        for entry in fields {
+            if !references(root, entry.value, mut visited, depth + 1) {
+                return false
+            }
+        }
+    } else if let Arr(items) = current {
+        for entry in items {
+            if !references(root, entry, mut visited, depth + 1) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn tool_schema(source: String) -> Result[String, llm.Error] {
+    let mut body = string.new()
+    region arena {
+        let Ok(doc) = std.json.parse(arena, source) else {
+            return Error(Invalid("invalid Gemini tool schema"))
+        }
+        let Obj(fields) = doc else {
+            return Error(Invalid("Gemini tool schema must be an object"))
+        }
+        let Some(kind) = response_json.value(doc, "type") else {
+            return Error(Invalid("Gemini tool schema must have object root"))
+        }
+        if kind != "object" {
+            return Error(Invalid("Gemini tool schema must have object root"))
+        }
+        let mut visited: Map[String, bool] = map.new()
+        if !references(doc, doc, mut visited, 0) {
+            return Error(Invalid("unsupported Gemini tool schema reference"))
+        }
+        std.json.write(mut body, false, scoped fn(w: std.json.Writer) {
+            std.json.object(w, 0, scoped fn(out: std.json.Writer, mut props: std.json.Items) {
+                for entry in fields {
+                    let key = text.as_string(entry.key)
+                    if key != "$schema" {
+                        request_json.raw(out, mut props, key, response_json.compact(entry.value))
+                    }
+                }
+            })
+        })
+    }
+    Ok(take body)
+}
+
+fn signed(w: std.json.Writer, mut fields: std.json.Items, signature: Option[llm.Seal]) {
+    if let Some(value) = signature {
+        request_json.text(w, mut fields, "thoughtSignature", value.token)
+    }
+}
+
+fn image(w: std.json.Writer, mut fields: std.json.Items, file: llm.Media) {
+    request_json.member_object(w, mut fields, "inlineData", scoped fn(obj: std.json.Writer,
+        mut props: std.json.Items) {
+        request_json.text(obj, mut props, "mimeType", file.mime)
+        request_json.text(obj, mut props, "data", std.base64.encode_string(file.data))
+    })
+}
+
+fn write_part(w: std.json.Writer, mut fields: std.json.Items, part: llm.Block, synthetic: Map[
+    String, bool]) {
+    match part {
+        Text(value) => request_json.text(w, mut fields, "text", value),
+        SignedText(value, signature) => {
+            request_json.text(w, mut fields, "text", value)
+            request_json.text(w, mut fields, "thoughtSignature", signature.token)
+        },
+        Thinking(value) => {
+            request_json.text(w, mut fields, "text", value.text)
+            request_json.flag(w, mut fields, "thought", true)
+            signed(w, mut fields, value.seal)
+        },
+        Image(file) => image(w, mut fields, file),
+        ToolCall(call) => {
+            request_json.member_object(w, mut fields, "functionCall", scoped fn(
+                obj: std.json.Writer, mut props: std.json.Items) {
+                if !call.synthetic {
+                    request_json.text(obj, mut props, "id", call.id)
+                }
+                request_json.text(obj, mut props, "name", call.name)
+                request_json.raw(obj, mut props, "args", call.args)
+            })
+            signed(w, mut fields, call.seal)
+        },
+        ToolResult(value) => request_json.member_object(w, mut fields, "functionResponse",
+            scoped fn(obj: std.json.Writer, mut props: std.json.Items) {
+            if map.get(synthetic, value.call_id) == None {
+                request_json.text(obj, mut props, "id", value.call_id)
+            }
+            request_json.text(obj, mut props, "name", value.name)
+            request_json.member_object(obj, mut props, "response", scoped fn(
+                response: std.json.Writer, mut items: std.json.Items) {
+                request_json.text(response, mut items, if value.failed {
+                    "error"
+                } else {
+                    "output"
+                }, value.text)
+            })
+            if list.len(value.images) != 0 {
+                request_json.member_array(obj, mut props, "parts", scoped fn(out: std.json.Writer,
+                    mut array: std.json.Items) {
+                    for file in value.images {
+                        std.json.element(out, mut array)
+                        std.json.object(out, array.depth, scoped fn(entry: std.json.Writer,
+                            mut item: std.json.Items) {
+                            image(entry, mut item, file)
+                        })
+                    }
+                })
+            }
+        }),
+        Refusal(_) => fail("Gemini part validated"),
+    }
+}
+
+fn write_input(w: std.json.Writer, mut items: std.json.Items, r: llm.Request, synthetic: Map[String,
+    bool]) {
+    if r.system != "" {
+        request_json.member_object(w, mut items, "systemInstruction", scoped fn(
+            obj: std.json.Writer, mut props: std.json.Items) {
+            request_json.member_array(obj, mut props, "parts", scoped fn(out: std.json.Writer,
+                mut entries: std.json.Items) {
+                std.json.element(out, mut entries)
+                std.json.object(out, entries.depth, scoped fn(entry: std.json.Writer,
+                    mut part: std.json.Items) {
+                    request_json.text(entry, mut part, "text", r.system)
+                })
+            })
+        })
+    }
+    request_json.member_array(w, mut items, "contents", scoped fn(out: std.json.Writer,
+        mut entries: std.json.Items) {
+        for turn in r.messages {
+            std.json.element(out, mut entries)
+            std.json.object(out, entries.depth, scoped fn(obj: std.json.Writer,
+                mut props: std.json.Items) {
+                request_json.text(obj, mut props, "role", if turn.role == User {
+                    "user"
+                } else {
+                    "model"
+                })
+                request_json.member_array(obj, mut props, "parts", scoped fn(array: std.json.Writer,
+                    mut blocks: std.json.Items) {
+                    for part in turn.blocks {
+                        std.json.element(array, mut blocks)
+                        std.json.object(array, blocks.depth, scoped fn(entry: std.json.Writer,
+                            mut item: std.json.Items) {
+                            write_part(entry, mut item, part, synthetic)
+                        })
+                    }
+                })
+            })
+        }
+    })
+}
+
+fn config(w: std.json.Writer, mut items: std.json.Items, r: llm.Request) {
+    request_json.member_object(w, mut items, "generationConfig", scoped fn(obj: std.json.Writer,
+        mut props: std.json.Items) {
+        request_json.natural(obj, mut props, "maxOutputTokens", r.max_output)
+        request_json.natural(obj, mut props, "candidateCount", 1)
+        openai_request.temperature(obj, mut props, r)
+        if list.len(r.stop) != 0 {
+            request_json.strings(obj, mut props, "stopSequences", r.stop)
+        }
+        if let Off = r.reasoning {} else {
+            request_json.member_object(obj, mut props, "thinkingConfig", scoped fn(
+                think: std.json.Writer, mut opts: std.json.Items) {
+                request_json.flag(think, mut opts, "includeThoughts", true)
+                match r.reasoning {
+                    Budget(n) => request_json.natural(think, mut opts, "thinkingBudget", n),
+                    Effort(e) => request_json.text(think, mut opts, "thinkingLevel",
+                        std.string.to_upper(request_json.effort(e))),
+                    Off => (),
+                }
+            })
+        }
+    })
+    if let Some(handle) = r.cache.handle {
+        request_json.text(w, mut items, "cachedContent", handle)
+    }
+}
+
+fn tools(w: std.json.Writer, mut items: std.json.Items, r: llm.Request, schemas: List[String]) {
+    if list.len(r.tools) == 0 {
+        return
+    }
+    request_json.member_array(w, mut items, "tools", scoped fn(out: std.json.Writer,
+        mut groups: std.json.Items) {
+        std.json.element(out, mut groups)
+        std.json.object(out, groups.depth, scoped fn(obj: std.json.Writer,
+            mut group: std.json.Items) {
+            request_json.member_array(obj, mut group, "functionDeclarations", scoped fn(
+                array: std.json.Writer, mut declarations: std.json.Items) {
+                for i in 0u64 .. list.len(r.tools) {
+                    let def = view r.tools[i]
+                    std.json.element(array, mut declarations)
+                    std.json.object(array, declarations.depth, scoped fn(entry: std.json.Writer,
+                        mut props: std.json.Items) {
+                        request_json.text(entry, mut props, "name", def.name)
+                        request_json.text(entry, mut props, "description", def.description)
+                        request_json.raw(entry, mut props, "parametersJsonSchema", schemas[i])
+                    })
+                }
+            })
+        })
+    })
+    request_json.member_object(w, mut items, "toolConfig", scoped fn(obj: std.json.Writer,
+        mut props: std.json.Items) {
+        request_json.member_object(obj, mut props, "functionCallingConfig", scoped fn(
+            fun: std.json.Writer, mut settings: std.json.Items) {
+            match r.choice {
+                Auto => request_json.text(fun, mut settings, "mode", "AUTO"),
+                Required => request_json.text(fun, mut settings, "mode", "ANY"),
+                Forbidden => request_json.text(fun, mut settings, "mode", "NONE"),
+                Named(name) => {
+                    request_json.text(fun, mut settings, "mode", "ANY")
+                    request_json.member_array(fun, mut settings, "allowedFunctionNames", scoped fn(
+                        out: std.json.Writer, mut names: std.json.Items) {
+                        std.json.element(out, mut names)
+                        std.json.write_string_value(out, name)
+                    })
+                },
+            }
+        })
+    })
+}
+
+pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
+    let synthetic = admit(t, r)?
+    let mut schemas: List[String] = list.with_capacity(list.len(r.tools))
+    for tool in r.tools {
+        let schema = tool_schema(tool.schema)?
+        list.push(mut schemas, take schema)
+    }
+    let mut body = string.new()
+    std.json.write(mut body, false, scoped fn(w: std.json.Writer) {
+        std.json.object(w, 0, scoped fn(out: std.json.Writer, mut items: std.json.Items) {
+            write_input(out, mut items, r, synthetic)
+            config(out, mut items, r)
+            tools(out, mut items, r, schemas)
+            for (name, value) in t.extra {
+                request_json.raw(out, mut items, name, value)
+            }
+        })
+    })
+    let mut suffix = string.from("/models/")
+    string.push(mut suffix, t.model)
+    string.push(mut suffix, if mode == Stream {
+        ":streamGenerateContent?alt=sse"
+    } else {
+        ":generateContent"
+    })
+    request_json.wire(t, suffix, mode, take body)
+}

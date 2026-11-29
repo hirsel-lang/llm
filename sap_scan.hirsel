@@ -1,0 +1,608 @@
+type Token: key = ObjectNode | ArrayNode | Quoted | Bare | NumberNode | BooleanNode | NullNode
+
+type Node {
+    token: Token,
+    lo: u64,
+    hi: u64,
+    key: Option[String],
+    first: Option[u64],
+    next: Option[u64],
+    closed: bool,
+    cost: u64,
+    notes: u64,
+    value: String
+}
+
+type Candidate: key {
+    root: u64,
+    cost: u64
+}
+
+type Arena {
+    nodes: List[Node],
+    choices: List[Candidate],
+    left: u64
+}
+
+type Stage: key = KeyOrEnd | ElementOrEnd | Colon | Value | CommaOrEnd
+
+type Frame {
+    node: u64,
+    last: Option[u64],
+    key: Option[String],
+    stage: Stage,
+    comma: bool
+}
+
+const TRAILING: u64 = 1
+
+const MISSING: u64 = 2
+
+const BARE_KEY: u64 = 4
+
+const SINGLE: u64 = 8
+
+const CONTROL: u64 = 16
+
+const QUOTE: u64 = 32
+
+const COMMENT: u64 = 64
+
+const EOF: u64 = 128
+
+const EXTRACT: u64 = 256
+
+const COERCE: u64 = 512
+
+const NAME: u64 = 1024
+
+const OMIT: u64 = 2048
+
+fn work(mut arena: Arena, ticks: u64) -> Result[(), Refusal] {
+    if ticks > arena.left {
+        return Error(Limit(Work))
+    }
+    arena.left -= ticks
+    Ok(())
+}
+
+fn at(raw: Bytes, i: u64) -> u8 {
+    if i < list.len(raw) {
+        raw[i]
+    } else {
+        0
+    }
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+fn trim_end(raw: Bytes, lo: u64, hi: u64) -> u64 {
+    let mut i = hi
+    while i > lo && space(raw[i - 1]) {
+        i -= 1
+    }
+    i
+}
+
+fn node(raw: Bytes, lo: u64, token: Token, closed: bool) -> Node {
+    Node(token, lo, hi: lo, key: None, first: None, next: None, closed, cost: 0, notes: 0,
+        value: "")
+}
+
+fn mark(mut entry: Node, flag: u64) {
+    entry.cost += 1
+    entry.notes |= flag
+}
+
+fn append(mut arena: Arena, l: Limits, take entry: Node) -> Result[u64, Refusal] {
+    if list.len(arena.nodes) == l.nodes {
+        return Error(Limit(Nodes))
+    }
+    work(mut arena, 1)?
+    let id = list.len(arena.nodes)
+    list.push(mut arena.nodes, take entry)
+    Ok(id)
+}
+
+fn choose(mut arena: Arena, l: Limits, root: u64, cost: u64) -> Result[(), Refusal] {
+    if list.len(arena.choices) == l.candidates {
+        return Error(Limit(Candidates))
+    }
+    list.push(mut arena.choices, Candidate(root, cost))
+    Ok(())
+}
+
+fn literal_end(raw: Bytes, c: u64, end: u64) -> bool {
+    if c >= end {
+        return true
+    }
+    let byte = raw[c]
+    space(byte) || byte == b',' || byte == b']' || byte == b'}' || byte == b'/' && (at(raw, c +
+        1) == b'/' || at(raw, c + 1) == b'*')
+}
+
+fn read_bare(source: String, raw: Bytes, mut pos: u64, end: u64) -> Node {
+    let start = pos
+    while pos < end {
+        let c = raw[pos]
+        if c == b',' || c == b'}' || c == b']' || c == b'\n' || c == b'\r' || c == b'/' && (at(raw,
+            pos + 1) == b'/' || at(raw, pos + 1) == b'*') {
+            break
+        }
+        // A following member with an explicit colon starts a new value.
+        if space(c) {
+            let token = string.slice(source, start, pos)
+            if token == "true" || token == "false" || token == "null" || number(token) {
+                break
+            }
+            let mut probe = pos + 1
+            while probe < end && (raw[probe] == b' ' || raw[probe] == b'\t') {
+                probe += 1
+            }
+            if probe < end && (raw[probe] == b'"' || raw[probe] == b'\'' || raw[probe] == b'{' ||
+                raw[probe] == b'[') {
+                break
+            }
+            if probe < end && std.int.is_ascii_alpha(raw[probe]) {
+                while probe < end && (std.int.is_ascii_alpha(raw[probe]) || std.int.is_ascii_digit(
+                    raw[probe]) || raw[probe] == b'_') {
+                    probe += 1
+                }
+                if probe < end && raw[probe] == b':' {
+                    break
+                }
+            }
+            pos = probe
+        } else {
+            pos += 1
+        }
+    }
+    let hi = trim_end(raw, start, pos)
+    let text = string.slice(source, start, hi)
+    let token: Token = if text == "true" || text == "false" {
+        BooleanNode
+    } else if text == "null" {
+        NullNode
+    } else if number(text) {
+        NumberNode
+    } else {
+        Bare
+    }
+    Node(token, lo: start, hi: pos, key: None, first: None, next: None, closed: literal_end(raw, hi,
+        end) && hi < end, cost: 0, notes: 0, value: string.from(text))
+}
+
+fn number(text: String) -> bool {
+    if text == "" {
+        return false
+    }
+    let raw = string.as_bytes(text)
+    if raw[0] != b'-' && !std.int.is_ascii_digit(raw[0]) {
+        return false
+    }
+    if let Ok(_) = std.json.size(text) {
+        true
+    } else {
+        false
+    }
+}
+
+fn read_key(source: String, raw: Bytes, mut pos: u64, end: u64, mut arena: Arena) -> Result[Node,
+    Refusal] {
+    if at(raw, pos) == b'"' || at(raw, pos) == b'\'' {
+        return read_quoted(source, raw, mut pos, end, true, mut arena)
+    }
+    let start = pos
+    while pos < end {
+        let c = raw[pos]
+        if !std.int.is_ascii_alpha(c) && !std.int.is_ascii_digit(c) && c != b'_' && c != b'-' {
+            break
+        }
+        pos += 1
+    }
+    if pos == start {
+        return Error(Syntax(start))
+    }
+    let mut item = node(raw, start, Bare, true)
+    item.hi = pos
+    item.value = string.from(string.slice(source, start, pos))
+    mark(mut item, BARE_KEY)
+    Ok(take item)
+}
+
+fn can_close(raw: Bytes, after: u64, end: u64, is_key: bool) -> bool {
+    if is_key {
+        return true
+    }
+    let mut pos = after
+    while pos < end && space(raw[pos]) {
+        pos += 1
+    }
+    if pos == end {
+        return true
+    }
+    let c = raw[pos]
+    if c == b',' || c == b'}' || c == b']' || c == b'/' || c == b'"' || c == b'\'' || c == b'{' ||
+        c == b'[' {
+        return true
+    }
+    if pos > after && std.int.is_ascii_alpha(c) {
+        while pos < end && (std.int.is_ascii_alpha(raw[pos]) || std.int.is_ascii_digit(raw[pos]) ||
+            raw[pos] == b'_') {
+            pos += 1
+        }
+        return pos < end && raw[pos] == b':'
+    }
+    false
+}
+
+fn read_quoted(source: String, raw: Bytes, mut pos: u64, end: u64, is_key: bool,
+    mut arena: Arena) -> Result[Node, Refusal] {
+    let start = pos
+    let quote = raw[pos]
+    let mut item = node(raw, start, Quoted, false)
+    let mut escaped = string.from("\"")
+    if quote == b'\'' {
+        mark(mut item, SINGLE)
+    }
+    pos += 1
+    while pos < end {
+        work(mut arena, 1)?
+        let c = raw[pos]
+        if c == quote && can_close(raw, pos + 1, end, is_key) {
+            pos += 1
+            item.closed = true
+            break
+        }
+        if c == b'\\' {
+            if pos + 1 == end {
+                return Error(Syntax(pos))
+            }
+            let next = raw[pos + 1]
+            if next == b'\'' && quote == b'\'' {
+                string.push(mut escaped, "'")
+            } else if next == b'"' || next == b'\\' || next == b'/' || next == b'b' || next ==
+                b'f' || next == b'n' || next == b'r' || next == b't' || next == b'u' {
+                string.push(mut escaped, string.slice(source, pos, pos + 2))
+            } else {
+                string.push(mut escaped, "\\\\")
+                mark(mut item, QUOTE)
+                pos += 1
+                continue
+            }
+            pos += 2
+            continue
+        }
+        if c == b'"' {
+            string.push(mut escaped, "\\\"")
+            if quote == b'"' {
+                mark(mut item, QUOTE)
+            }
+            pos += 1
+        } else if c < 32 {
+            string.push(mut escaped, "\\u00")
+            std.string.push_uint(mut escaped, int.widen(c), 16, 2, '0')
+            mark(mut item, CONTROL)
+            pos += 1
+        } else {
+            let Some((_, next)) = string.next_scalar(source, pos) else {
+                return Error(Syntax(pos))
+            }
+            string.push(mut escaped, string.slice(source, pos, next))
+            pos = next
+        }
+    }
+    string.push(mut escaped, "\"")
+    work(mut arena, string.byte_len(escaped))?
+    let Ok(take text) = std.json.decode(escaped, std.json.read_string) else {
+        return Error(Syntax(start))
+    }
+    item.hi = pos
+    item.value = take text
+    Ok(take item)
+}
+
+fn comment(raw: Bytes, mut pos: u64, end: u64) {
+    let line = raw[pos + 1] == b'/'
+    pos += 2
+    while pos < end {
+        if line && (raw[pos] == b'\n' || raw[pos] == b'\r') {
+            return
+        }
+        if !line && raw[pos] == b'*' && at(raw, pos + 1) == b'/' {
+            pos += 2
+            return
+        }
+        pos += 1
+    }
+}
+
+fn push_value(source: String, raw: Bytes, mut pos: u64, end: u64, l: Limits, mut arena: Arena,
+    mut stack: List[Frame], take key: Option[String]) -> Result[u64, Refusal] {
+    let start = pos
+    let c = raw[pos]
+    let compound = c == b'{' || c == b'['
+    let mut entry = if compound {
+        if list.len(stack) >= l.depth {
+            return Error(Limit(Depth))
+        }
+        pos += 1
+        node(raw, start, if c == b'{' {
+            ObjectNode
+        } else {
+            ArrayNode
+        }, false)
+    } else if c == b'"' || c == b'\'' {
+        read_quoted(source, raw, mut pos, end, false, mut arena)?
+    } else {
+        read_bare(source, raw, mut pos, end)
+    }
+    if pos == start {
+        return Error(Syntax(start))
+    }
+    work(mut arena, pos - start)?
+    entry.key = take key
+    let id = append(mut arena, l, take entry)?
+    let depth = list.len(stack)
+    if depth != 0 {
+        let parent = stack[depth - 1].node
+        if let Some(last) = stack[depth - 1].last {
+            arena.nodes[last].next = Some(id)
+        } else {
+            arena.nodes[parent].first = Some(id)
+        }
+        stack[depth - 1].last = Some(id)
+        stack[depth - 1].stage = CommaOrEnd
+        stack[depth - 1].comma = false
+    }
+    if compound {
+        list.push(mut stack, Frame(node: id, last: None, key: None, stage: if c == b'{' {
+            KeyOrEnd
+        } else {
+            ElementOrEnd
+        }, comma: false))
+    }
+    Ok(id)
+}
+
+fn candidate(source: String, raw: Bytes, mut pos: u64, end: u64, l: Limits, mut arena: Arena) ->
+    Result[u64, Refusal] {
+    let mut stack: List[Frame] = list.new()
+    let root = push_value(source, raw, mut pos, end, l, mut arena, mut stack, None)?
+    while pos < end && list.len(stack) != 0 {
+        let top = list.len(stack) - 1
+        let id = stack[top].node
+        let c = raw[pos]
+        if space(c) {
+            pos += 1
+            work(mut arena, 1)?
+            continue
+        }
+        if c == b'/' && (at(raw, pos + 1) == b'/' || at(raw, pos + 1) == b'*') {
+            let start = pos
+            comment(raw, mut pos, end)
+            work(mut arena, pos - start)?
+            mark(mut arena.nodes[id], COMMENT)
+            continue
+        }
+        let object = arena.nodes[id].token == ObjectNode
+        let close = if object {
+            b'}'
+        } else {
+            b']'
+        }
+        if c == close {
+            if stack[top].stage == Colon || stack[top].stage == Value {
+                return Error(Syntax(pos))
+            }
+            if stack[top].comma {
+                mark(mut arena.nodes[id], TRAILING)
+            }
+            pos += 1
+            work(mut arena, 1)?
+            arena.nodes[id].hi = pos
+            arena.nodes[id].closed = true
+            let _ = list.pop(mut stack)
+            continue
+        }
+        if c == b']' || c == b'}' {
+            return Error(Syntax(pos))
+        }
+        match stack[top].stage {
+            KeyOrEnd => {
+                let start = pos
+                let parsed = read_key(source, raw, mut pos, end, mut arena)?
+                if !parsed.closed && pos == end {
+                    break
+                }
+                work(mut arena, pos - start)?
+                arena.nodes[id].cost += parsed.cost
+                arena.nodes[id].notes |= parsed.notes
+                stack[top].key = Some(string.from(parsed.value))
+                stack[top].stage = Colon
+            },
+            Colon => {
+                if c != b':' {
+                    return Error(Syntax(pos))
+                }
+                pos += 1
+                work(mut arena, 1)?
+                stack[top].stage = Value
+            },
+            Value => {
+                let key = replace(mut stack[top].key, None)
+                let _ = push_value(source, raw, mut pos, end, l, mut arena, mut stack, take key)?
+            },
+            ElementOrEnd => {
+                let _ = push_value(source, raw, mut pos, end, l, mut arena, mut stack, None)?
+            },
+            CommaOrEnd => {
+                if c == b',' {
+                    stack[top].comma = true
+                    pos += 1
+                    work(mut arena, 1)?
+                } else {
+                    mark(mut arena.nodes[id], MISSING)
+                }
+                stack[top].stage = if object {
+                    KeyOrEnd
+                } else {
+                    ElementOrEnd
+                }
+            },
+        }
+    }
+    for frame in stack {
+        arena.nodes[frame.node].hi = pos
+        if frame.stage == Value || frame.stage == Colon {
+            mark(mut arena.nodes[frame.node], EOF)
+        }
+    }
+    Ok(root)
+}
+
+fn prefix(raw: Bytes, start: u64) -> bool {
+    let mut pos = start
+    while pos > 0 && start - pos < 3 && raw[pos - 1] == b' ' {
+        pos -= 1
+    }
+    pos == 0 || raw[pos - 1] == b'\n'
+}
+
+fn fence_width(raw: Bytes, start: u64, end: u64) -> u64 {
+    let mut pos = start
+    while pos < end && raw[pos] == b'`' {
+        pos += 1
+    }
+    pos - start
+}
+
+fn fence_end(raw: Bytes, start: u64, end: u64, width: u64) -> u64 {
+    let mut pos = start
+    while pos < end {
+        if raw[pos] == b'`' && prefix(raw, pos) && fence_width(raw, pos, end) >= width {
+            return pos
+        }
+        pos += 1
+    }
+    end
+}
+
+fn scan(source: String, l: Limits, raw_root: bool) -> Result[Arena, Refusal] {
+    let input = string.as_bytes(source)
+    let n = list.len(input)
+    if n > l.input_bytes {
+        return Error(Limit(InputBytes))
+    }
+    let mut arena = Arena(nodes: list.new(), choices: list.new(), left: l.work)
+    // Charge the outer lexical pass before advancing. Subscans charge tokens/repairs.
+    work(mut arena, n)?
+    let mut pos = 0u64
+    while pos < n && space(input[pos]) {
+        pos += 1
+    }
+    let first = pos
+    let end = trim_end(input, first, n)
+    if first == end {
+        return Error(Empty)
+    }
+    let b = input[first]
+    let primitive = b == b'"' || b == b'\'' || b == b'-' || std.int.is_ascii_digit(b) ||
+        string.slice(source, first, end) == "true" || string.slice(source, first, end) == "false" ||
+        string.slice(source, first, end) == "null"
+    if primitive || b == b'{' || b == b'[' {
+        let start = list.len(arena.nodes)
+        match candidate(source, input, mut pos, n, l, mut arena) {
+            Ok(root) => {
+                let cost = if end <= pos {
+                    0u64
+                } else {
+                    1u64
+                }
+                if cost == 0 || b == b'{' || b == b'[' {
+                    choose(mut arena, l, root, cost)?
+                } else {
+                    list.truncate(mut arena.nodes, start)
+                }
+            },
+            Error(Limit(kind)) => return Error(Limit(kind)),
+            Error(_) => {
+                list.truncate(mut arena.nodes, start)
+                pos = first + 1
+            },
+        }
+    }
+    while pos < end {
+        let c = input[pos]
+        let width = if c == b'`' && prefix(input, pos) {
+            fence_width(input, pos, end)
+        } else {
+            0u64
+        }
+        if width >= 3 {
+            let Some(line_end) = list.find_byte(input, pos + width, end, b'\n') else {
+                break
+            }
+            let label = std.string.trim_ascii(string.slice(source, pos + width, line_end))
+            let close = fence_end(input, line_end + 1, end, width)
+            pos = line_end + 1
+            if label == "" || label == "json" || label == "JSON" {
+                while pos < close && space(input[pos]) {
+                    pos += 1
+                }
+                if pos < close {
+                    let start = list.len(arena.nodes)
+                    match candidate(source, input, mut pos, close, l, mut arena) {
+                        Ok(root) => choose(mut arena, l, root, 1)?,
+                        Error(Limit(kind)) => return Error(Limit(kind)),
+                        Error(_) => list.truncate(mut arena.nodes, start),
+                    }
+                }
+            }
+            pos = close
+            while pos < end && input[pos] != b'\n' {
+                pos += 1
+            }
+        } else if c == b'{' || c == b'[' {
+            let start = list.len(arena.nodes)
+            let from = pos
+            match candidate(source, input, mut pos, end, l, mut arena) {
+                Ok(root) => choose(mut arena, l, root, 1)?,
+                Error(Limit(kind)) => return Error(Limit(kind)),
+                Error(_) => {
+                    list.truncate(mut arena.nodes, start)
+                    pos = order.max(pos, from + 1)
+                },
+            }
+        } else if c == b'"' || c == b'\'' {
+            let quote = c
+            pos += 1
+            while pos < end {
+                if input[pos] == b'\\' && pos + 1 < end {
+                    pos += 2
+                } else if input[pos] == quote {
+                    pos += 1
+                    break
+                } else {
+                    pos += 1
+                }
+            }
+        } else {
+            pos += 1
+        }
+    }
+    if raw_root || list.len(arena.choices) == 0 {
+        let mut fallback = node(input, first, Bare, false)
+        fallback.hi = end
+        fallback.value = string.from(string.slice(source, first, end))
+        let id = append(mut arena, l, take fallback)?
+        choose(mut arena, l, id, if raw_root {
+            2
+        } else {
+            0
+        })?
+    }
+    Ok(take arena)
+}
