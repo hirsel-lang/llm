@@ -1,4 +1,5 @@
-type Token: key = ObjectNode | ArrayNode | Quoted | Bare | NumberNode | BooleanNode | NullNode
+type Token: key = ObjectNode | ArrayNode | Quoted | Bare | RawText | NumberNode | BooleanNode
+    | NullNode
 
 type Node {
     token: Token,
@@ -197,17 +198,19 @@ fn read_key(source: String, raw: Bytes, mut pos: u64, end: u64, mut arena: Arena
     let start = pos
     while pos < end {
         let c = raw[pos]
-        if !std.int.is_ascii_alpha(c) && !std.int.is_ascii_digit(c) && c != b'_' && c != b'-' {
+        if c == b':' || c == b',' || c == b'}' || c == b']' || c == b'{' || c == b'[' || c ==
+            b'\r' || c == b'\n' || c == b'"' || c == b'\'' || c == b'#' || c == b'/' {
             break
         }
         pos += 1
     }
-    if pos == start {
+    let hi = trim_end(raw, start, pos)
+    if hi == start {
         return Error(Syntax(start))
     }
     let mut item = node(raw, start, Bare, true)
     item.hi = pos
-    item.value = string.from(string.slice(source, start, pos))
+    item.value = string.from(string.slice(source, start, hi))
     mark(mut item, BARE_KEY)
     Ok(take item)
 }
@@ -490,7 +493,38 @@ fn fence_end(raw: Bytes, start: u64, end: u64, width: u64) -> u64 {
     end
 }
 
-fn scan(source: String, l: Limits, raw_root: bool) -> Result[Arena, Refusal] {
+// A failed array is one candidate. Consume through its closing bracket so
+// valid-looking elements cannot re-enter the fit as independent responses.
+fn skip_array(raw: Bytes, start: u64, end: u64, mut arena: Arena) -> Result[u64, Refusal] {
+    let mut pos = start + 1
+    let mut depth = 1u64
+    let mut quote = 0u8
+    while pos < end && depth != 0 {
+        let c = raw[pos]
+        let from = pos
+        pos += 1
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else if c == b'\\' && pos < end {
+                pos += 1
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c
+        } else if c == b'[' {
+            depth += 1
+        } else if c == b']' {
+            depth -= 1
+        } else if c == b'/' && (at(raw, pos) == b'/' || at(raw, pos) == b'*') {
+            pos = from
+            comment(raw, mut pos, end)
+        }
+        work(mut arena, pos - from)?
+    }
+    Ok(pos)
+}
+
+fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[Arena, Refusal] {
     let input = string.as_bytes(source)
     let n = list.len(input)
     if n > l.input_bytes {
@@ -528,7 +562,10 @@ fn scan(source: String, l: Limits, raw_root: bool) -> Result[Arena, Refusal] {
                 }
             },
             Error(Limit(kind)) => return Error(Limit(kind)),
-            Error(_) => {
+            Error(take issue) => {
+                if b == b'[' && array_root {
+                    return Error(take issue)
+                }
                 list.truncate(mut arena.nodes, start)
                 pos = first + 1
             },
@@ -573,13 +610,17 @@ fn scan(source: String, l: Limits, raw_root: bool) -> Result[Arena, Refusal] {
                 Error(Limit(kind)) => return Error(Limit(kind)),
                 Error(_) => {
                     list.truncate(mut arena.nodes, start)
-                    pos = order.max(pos, from + 1)
+                    pos = if c == b'[' && array_root {
+                        skip_array(input, from, end, mut arena)?
+                    } else {
+                        order.max(pos, from + 1)
+                    }
                 },
             }
-        } else if c == b'"' || c == b'\'' {
+        } else if c == b'"' || c == b'\'' && (pos == 0 || !ascii_alnum(input[pos - 1])) {
             let quote = c
             pos += 1
-            while pos < end {
+            while pos < end && input[pos] != b'\n' && input[pos] != b'\r' {
                 if input[pos] == b'\\' && pos + 1 < end {
                     pos += 2
                 } else if input[pos] == quote {
@@ -594,9 +635,17 @@ fn scan(source: String, l: Limits, raw_root: bool) -> Result[Arena, Refusal] {
         }
     }
     if raw_root || list.len(arena.choices) == 0 {
-        let mut fallback = node(input, first, Bare, false)
+        let mut fallback = node(input, first, if raw_root {
+            RawText
+        } else {
+            Bare
+        }, false)
         fallback.hi = end
-        fallback.value = string.from(string.slice(source, first, end))
+        fallback.value = if raw_root {
+            string.from(source)
+        } else {
+            string.from(string.slice(source, first, end))
+        }
         let id = append(mut arena, l, take fallback)?
         choose(mut arena, l, id, if raw_root {
             2

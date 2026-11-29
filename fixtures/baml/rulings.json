@@ -1,0 +1,364 @@
+{
+  "case_sensitive_non_ambiguous_match": {
+    "status": "differs(multiple enum names are ambiguous)",
+    "reason": "Fable \u00a78.5 refuses prose with multiple matching enum names.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_array_in_object": {
+    "status": "differs(open: inner quote followed by a delimiter)",
+    "reason": "The Fable closing-quote rule treats a quote before a comma as a delimiter. Recovering these inputs the BAML way needs a rule that distinguishes real delimiters from punctuation within prose."
+  },
+  "test_bool_mismatched_case_followed_by_text": {
+    "status": "differs(primitive token required)",
+    "reason": "Fable \u00a78.3 coerces complete primitive spellings. It only specifies matching inside prose for enum names.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_bool_wrapped": {
+    "status": "differs(primitive token required)",
+    "reason": "Fable \u00a78.3 coerces complete primitive spellings. It only specifies matching inside prose for enum names.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_bool_wrapped_mismatched_case": {
+    "status": "differs(primitive token required)",
+    "reason": "Fable \u00a78.3 coerces complete primitive spellings. It only specifies matching inside prose for enum names.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_bool_wrapped_mismatched_case_preceded_by_text": {
+    "status": "differs(primitive token required)",
+    "reason": "Fable \u00a78.3 coerces complete primitive spellings. It only specifies matching inside prose for enum names.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_class_list": {
+    "status": "cut(comma or currency numbers)",
+    "reason": "The upstream result uses a comma as a digit-group separator."
+  },
+  "test_complete_missing_containers_default": {
+    "status": "cut(synthesized defaults)",
+    "reason": "BAML fills absent required list and map fields with empty containers."
+  },
+  "test_defaults_fill_pending_fields": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/text"
+    }
+  },
+  "test_edge_deeply_nested_partial": {
+    "status": "differs(required fields stay pending)",
+    "expect": {
+      "kind": "value",
+      "values": [
+        {
+          "leaf": {
+            "value": "root"
+          },
+          "children": [
+            {
+              "leaf": {
+                "value": "child"
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    "reason": "Fable \u00a78.4 leaves the grandchild's unseen required children list pending. Partial mode drops that unclosed last element."
+  },
+  "test_edge_empty_incomplete_object": {
+    "status": "differs(required fields stay pending)",
+    "expect": {
+      "kind": "pending",
+      "path": "/children"
+    },
+    "reason": "Fable \u00a78.4 does not synthesize the missing required children list."
+  },
+  "test_enum_variant_beats_enum": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_float_1": {
+    "status": "differs(fractional notation)",
+    "reason": "Fable \u00a78.5 excludes fraction spellings from numeric coercions.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_float_comma_german2": {
+    "status": "differs(primitive token required)",
+    "reason": "Fable \u00a78.3 coerces complete primitive spellings. It only specifies matching inside prose for enum names.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_float_comma_us": {
+    "status": "cut(comma or currency numbers)",
+    "reason": "The upstream result uses a comma as a digit-group separator."
+  },
+  "test_incomplete_number_falls_back_to_null": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/nums"
+    }
+  },
+  "test_incomplete_string": {
+    "status": "differs(EOF closes quoted strings)",
+    "reason": "Fable \u00a78.2 closes the unclosed opening quote. The decoded content is the rest of the upstream input.",
+    "expect": {
+      "kind": "value",
+      "values": [
+        "hello"
+      ]
+    }
+  },
+  "test_injected_triple_quoted_string": {
+    "status": "differs(triple-quoted strings excluded)",
+    "reason": "Fable \u00a78.5 excludes triple-quoted value syntax and dedenting.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_json_with_markdown_without_quotes": {
+    "status": "differs(bare values end at a delimiter)",
+    "reason": "Fable \u00a78.2 ends a bare value at a comma or newline. These records need the bare value to cross that boundary.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_list_drops_incomplete_number": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/words"
+    }
+  },
+  "test_localization2": {
+    "status": "differs(triple-quoted strings excluded)",
+    "reason": "Fable \u00a78.5 excludes triple-quoted value syntax. Final mode cannot recover this array by dropping its malformed item.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_mal_formed_json_sequence": {
+    "status": "differs(open: overlapping malformed object prefixes)",
+    "reason": "The brief does not specify whether an unfinished bare field can absorb a later object opened without any delimiter."
+  },
+  "test_multiple_top_level_1": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_multiple_top_level_prefix_suffix_1": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_nested_class_with_extra_text": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_nested_class_with_prefix": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_nested_incomplete_class_streams": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/inner/tags"
+    }
+  },
+  "test_nested_obj_from_string_fails_0": {
+    "status": "differs(implied required member)",
+    "reason": "Fable \u00a78.3 permits implied keys for records with one required member, including nested records.",
+    "expect": {
+      "kind": "value",
+      "values": [
+        {
+          "foo": {
+            "bar": "My inner string",
+            "option": null
+          }
+        }
+      ]
+    }
+  },
+  "test_nested_obj_from_string_fails_1": {
+    "status": "differs(implied required member)",
+    "reason": "Fable \u00a78.3 permits implied keys for records with one required member, including nested records.",
+    "expect": {
+      "kind": "value",
+      "values": [
+        {
+          "foo": {
+            "bar": "My inner string"
+          }
+        }
+      ]
+    }
+  },
+  "test_nested_obj_from_string_fails_2": {
+    "status": "differs(implied required member)",
+    "reason": "Fable \u00a78.3 wraps the upstream string in the record's only required member.",
+    "expect": {
+      "kind": "value",
+      "values": [
+        {
+          "foo": "My inner string"
+        }
+      ]
+    }
+  },
+  "test_nested_pending_class_is_object_of_defaults": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/inner"
+    }
+  },
+  "test_number_2": {
+    "status": "cut(comma or currency numbers)",
+    "reason": "The upstream result uses a comma as a digit-group separator."
+  },
+  "test_partial_choppy": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/edges"
+    }
+  },
+  "test_partial_choppy_union": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves every still-viable arm pending when it lacks required members. It does not choose a pointer across arms.",
+    "expect": {
+      "kind": "pending"
+    }
+  },
+  "test_partial_choppy_union_2": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves every still-viable arm pending when it lacks required members. It does not choose a pointer across arms.",
+    "expect": {
+      "kind": "pending"
+    }
+  },
+  "test_partial_class_with_pending_literal": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/bar"
+    }
+  },
+  "test_partial_uses_default_where_complete_would_error": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/name"
+    }
+  },
+  "test_resume_partial": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/education"
+    }
+  },
+  "test_resume_partial_2": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/name"
+    }
+  },
+  "test_sidd": {
+    "status": "differs(triple-quoted strings excluded)",
+    "reason": "Fable \u00a78.5 excludes triple-quoted value syntax and dedenting.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_string_field_with_spaces": {
+    "status": "differs(bare values end at a delimiter)",
+    "reason": "Fable \u00a78.2 ends a bare value at a comma or newline. These records need the bare value to cross that boundary.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_string_from_string23": {
+    "status": "differs(open: malformed placeholder before a valid object)",
+    "reason": "The brief does not specify whether unmatched prose braces can absorb the valid object that follows."
+  },
+  "test_string_in_object_with_unescaped_quotes": {
+    "status": "differs(open: inner quote followed by a delimiter)",
+    "reason": "The Fable closing-quote rule treats a quote before a comma as a delimiter. Recovering these inputs the BAML way needs a rule that distinguishes real delimiters from punctuation within prose."
+  },
+  "test_string_streams_its_prefix": {
+    "status": "differs(required fields stay pending)",
+    "reason": "Fable \u00a78.4 leaves the missing required member pending. The pointer names the absent field in the translated record.",
+    "expect": {
+      "kind": "pending",
+      "path": "/nums"
+    }
+  },
+  "test_string_to_float_from_comma_separated": {
+    "status": "differs(primitive token required)",
+    "reason": "Fable \u00a78.3 coerces complete primitive spellings. It only specifies matching inside prose for enum names.",
+    "expect": {
+      "kind": "refused"
+    }
+  },
+  "test_union_literal_string_with_both": {
+    "status": "differs(multiple enum names are ambiguous)",
+    "reason": "Fable \u00a78.5 refuses prose with multiple matching enum names.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_union_of_class_and_map": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  },
+  "test_union_of_map_and_class": {
+    "status": "differs(equal-cost alternatives are ambiguous)",
+    "reason": "Fable \u00a78.3 refuses different minimum-cost readings, including record versus map and enum versus enum subset.",
+    "expect": {
+      "kind": "ambiguous"
+    }
+  }
+}

@@ -1,108 +1,155 @@
-type Shape: key = Numbers | Keyed | StringList | UnionShape | Picker | PendingFields | Grouped
+type Expected: key = Value | Refused | Pending | Ambiguous | Open
 
-type Row {
-    name: String,
-    shape: Shape,
-    raw: String,
-    expected: String
-}
-
-type WithKey: codec {
-    key: String
-}
-
-type ManyStrings: codec {
-    hi: List[String]
-}
-
-type OneString: codec {
-    foo: String
-}
-
-type Pick: codec = Many(ManyStrings) | One(OneString)
-
-type CatA: codec = A | UnusedA
-
-type CatB: codec = C | D
-
-type CatC: codec = E | F | G | H | I
-
-type APicker: codec {
-    cat: CatA
-}
-
-type BPicker: codec {
-    cat: CatB,
-    item: i64
-}
-
-type Value: codec = AsInt(i64) | AsText(String)
-
-type CPicker: codec {
-    cat: CatC,
-    item: Option[Value],
-    data: Option[i64]
-}
-
-type Mixed: codec = PickA(APicker) | PickB(BPicker) | PickC(CPicker)
-
-type Required: codec {
-    text: String,
-    list_values: List[i64],
-    dict: Map[String, i64],
-    maybe: Option[i64],
-    literal: String,
-    one: String
-}
-
-fn normalized[T](witness: std.codec.Codec[T], row: Row) -> Result[(), String] {
-    let Ok(t) = sap.target(witness) else {
-        return Error("fixture schema refused")
+fn equal_json(a: std.json.Json, b: std.json.Json) -> bool {
+    match (a, b) {
+        (Null, Null) => true,
+        (False, False) => true,
+        (True, True) => true,
+        (Str(x), Str(y)) => text.as_string(x) == text.as_string(y),
+        (Num(x), Num(y)) => {
+            if text.as_string(x) == text.as_string(y) {
+                return true
+            }
+            if let (Some(left), Some(right)) = (std.json.as_i64(a), std.json.as_i64(b)) {
+                return left == right
+            }
+            if let (Some(left), Some(right)) = (std.json.as_f64(a), std.json.as_f64(b)) {
+                return float.to_bits64(left) == float.to_bits64(right)
+            }
+            false
+        },
+        (Arr(left), Arr(right)) => {
+            if seq.len(left) != seq.len(right) {
+                return false
+            }
+            for i in 0u64 .. seq.len(left) {
+                let Some(x) = indexed.get(left, i) else {
+                    return false
+                }
+                let Some(y) = indexed.get(right, i) else {
+                    return false
+                }
+                if !equal_json(x, y) {
+                    return false
+                }
+            }
+            true
+        },
+        (Obj(left), Obj(right)) => {
+            if seq.len(left) != seq.len(right) {
+                return false
+            }
+            for member in left {
+                let Some(other) = std.json.find(right, text.as_string(member.key)) else {
+                    return false
+                }
+                if !equal_json(member.value, other) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
     }
-    let mut out = string.new()
-    if let Error(_) = sap.align(t, row.raw, sap.limits(), Final, mut out) {
-        return Error(string.from(row.name))
-    }
-    if out != row.expected {
-        return Error(string.from(row.name))
-    }
-    if let Error(_) = sap.parse(t, row.raw, sap.limits()) {
-        return Error(string.from(row.name))
-    }
-    Ok(())
 }
 
-@test
-fn baml_reviewed_corpus() -> Result[(), String] {
-    for row in harvested() {
-        match row.shape {
-            Numbers => normalized((std.codec.of() : std.codec.Codec[List[i64]]), row)?,
-            Keyed => normalized((std.codec.of() : std.codec.Codec[WithKey]), row)?,
-            StringList => normalized((std.codec.of() : std.codec.Codec[ManyStrings]), row)?,
-            UnionShape => normalized((std.codec.of() : std.codec.Codec[Pick]), row)?,
-            Picker => normalized((std.codec.of() : std.codec.Codec[Mixed]), row)?,
-            PendingFields => {
-                let witness: std.codec.Codec[Required] = std.codec.of()
-                let Ok(t) = sap.target(witness) else {
-                    return Error("pending fixture schema refused")
-                }
-                let Error(Pending(path)) = sap.partial(t, row.raw, sap.limits()) else {
-                    return Error(string.from(row.name))
-                }
-                if path != row.expected {
-                    return Error(string.from(row.name))
-                }
-            },
-            Grouped => {
-                let witness: std.codec.Codec[i64] = std.codec.of()
-                let Ok(t) = sap.target(witness) else {
-                    return Error("grouped fixture schema refused")
-                }
-                if let Ok(_) = sap.parse(t, row.raw, sap.limits()) {
-                    return Error(string.from(row.name))
-                }
-            },
+fn equals_one(actual: String, expected: String) -> bool {
+    region r {
+        let Ok(doc) = std.json.parse(r, actual) else {
+            return false
+        }
+        let Ok(Arr(values)) = std.json.parse(r, expected) else {
+            return false
+        }
+        for value in values {
+            if equal_json(doc, value) {
+                return true
+            }
         }
     }
-    Ok(())
+    false
+}
+
+fn matches_path(actual: String, path: Option[String]) -> bool {
+    if let Some(expected) = path {
+        return actual == expected
+    }
+    true
+}
+
+fn check[T](witness: std.codec.Codec[T], raw: String, mode: sap.Mode, kind: Expected,
+    values: String, path: Option[String]) -> Result[(), String] {
+    let Ok(t) = sap.target(witness) else {
+        return Error("schema refused")
+    }
+    let mut out = string.new()
+    match sap.align(t, raw, sap.limits(), mode, mut out) {
+        Error(Pending(actual)) => if kind == Open || kind == Pending && matches_path(actual, path) {
+            Ok(())
+        } else {
+            let mut message = string.from("pending ")
+            string.push(mut message, actual)
+            Error(take message)
+        },
+        Error(Ambiguous(_)) => if kind == Open || kind == Ambiguous || kind == Refused {
+            Ok(())
+        } else {
+            Error("ambiguous")
+        },
+        Error(Mismatch(actual, _)) => if kind == Open || kind == Refused {
+            Ok(())
+        } else {
+            let mut message = string.from("mismatch ")
+            string.push(mut message, actual)
+            Error(take message)
+        },
+        Error(Syntax(_)) => if kind == Open || kind == Refused {
+            Ok(())
+        } else {
+            Error("syntax refused")
+        },
+        Error(Empty) => if kind == Open || kind == Refused {
+            Ok(())
+        } else {
+            Error("empty")
+        },
+        Error(_) => Error("unexpected limit, schema or decoding refusal"),
+        Ok(_) => {
+            if kind == Open && equals_one(out, values) {
+                return Error("now agrees with the upstream value")
+            }
+            if kind != Open && (kind != Value || !equals_one(out, values)) {
+                let mut message = string.from("got ")
+                string.push(mut message, out)
+                return Error(take message)
+            }
+            let decoded = if mode == Final {
+                sap.parse(t, raw, sap.limits())
+            } else {
+                sap.partial(t, raw, sap.limits())
+            }
+            match decoded {
+                Ok(_) => Ok(()),
+                Error(_) => Error("typed parse refused aligned JSON"),
+            }
+        },
+    }
+}
+
+fn record[T](witness: std.codec.Codec[T], name: String, raw: String, mode: sap.Mode, kind: Expected,
+    values: String, path: Option[String], mut failures: String) {
+    if let Error(message) = check(witness, raw, mode, kind, values, path) {
+        string.push(mut failures, name)
+        string.push(mut failures, ": ")
+        string.push(mut failures, message)
+        string.push(mut failures, "\n")
+    }
+}
+
+fn finish(take failures: String) -> Result[(), String] {
+    if string.byte_len(failures) == 0 {
+        Ok(())
+    } else {
+        Error(take failures)
+    }
 }

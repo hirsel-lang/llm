@@ -242,7 +242,7 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
                 return Error(expected(StringValue))
             }
         }
-        let identity = n.token == Quoted
+        let identity = n.token == Quoted || n.token == RawText
         let mut outcome = leaf(mut fit, n, QuotedText(string.from(string_value)), if identity {
             0
         } else {
@@ -252,7 +252,7 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
         } else {
             COERCE
         })?
-        if !n.closed && identity && fit.mode == Final {
+        if !n.closed && n.token == Quoted && fit.mode == Final {
             outcome.cost += 1
             outcome.notes |= EOF
         }
@@ -441,6 +441,16 @@ fn omit(mut total: Fit) {
     total.notes |= OMIT
 }
 
+fn omit_field(mut total: Fit, mut fields: List[(String, u64)], name: String, has_default: bool,
+    mut fit: Fitter) -> Result[(), Refusal] {
+    omit(mut total)
+    if !has_default {
+        let absent = piece(mut fit, Literal("null"))?
+        list.push(mut fields, (string.from(name), absent))
+    }
+    Ok(())
+}
+
 fn select_field(arena: Arena, start: Option[u64], key: String, skip: Option[u64],
     mut fit: Fitter) -> Result[(Option[u64], u64), Refusal] {
     let mut selected: Option[u64] = None
@@ -467,13 +477,15 @@ fn select_field(arena: Arena, start: Option[u64], key: String, skip: Option[u64]
 }
 
 fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, definition: u64,
-    declared: List[std.json.Field], skip: Option[u64], mut fit: Fitter) -> Result[Fit, Refusal] {
+    declared: List[std.json.Field], skip: Option[u64], implied: bool, mut fit: Fitter) -> Result[
+    Fit, Refusal] {
     let n = view arena.nodes[id]
+    let object = n.token == ObjectNode && !implied
     let mut fields: List[(String, u64)] = list.new()
     let mut consumed: Map[u64, bool] = map.new()
     let mut total = seed(fit, n)
     let mut single: Option[u64] = None
-    if n.token != ObjectNode {
+    if !object {
         for index in 0u64 .. list.len(declared) {
             let field = view declared[index]
             if !optional(plan, field.shape) && !defaulted(plan, definition, field.name) {
@@ -483,15 +495,22 @@ fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, de
                 single = Some(index)
             }
         }
-        if single == None {
+        let Some(required) = single else {
             return Error(expected(Object))
+        }
+        if implied {
+            let (explicit, _) = select_field(arena, n.first, declared[required].name, skip,
+                mut fit)?
+            if explicit != None {
+                return Error(expected(Object))
+            }
         }
         total = Fit(piece: 0, cost: 2, notes: COERCE, closed: true, tied: false)
     }
     for index in 0u64 .. list.len(declared) {
         use_work(mut fit, 1)?
         let field = view declared[index]
-        let (chosen, rank) = if n.token == ObjectNode {
+        let (chosen, rank) = if object {
             select_field(arena, n.first, field.name, skip, mut fit)?
         } else if single == Some(index) {
             (Some(id), 0)
@@ -519,7 +538,7 @@ fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, de
                     if !is_optional && !has_default {
                         return Error(Pending(path_segment(field.name, path)))
                     }
-                    omit(mut total)
+                    omit_field(mut total, mut fields, field.name, has_default, mut fit)?
                 },
                 Error(take issue) => return Error(at_path(take issue, field.name)),
             }
@@ -527,10 +546,10 @@ fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, de
             if !is_optional && !has_default {
                 return Error(missing(fit, field.name))
             }
-            omit(mut total)
+            omit_field(mut total, mut fields, field.name, has_default, mut fit)?
         }
     }
-    if n.token == ObjectNode {
+    if object {
         let mut entry = n.first
         while let Some(child_id) = entry {
             use_work(mut fit, 1)?
@@ -657,7 +676,7 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
             continue
         }
         if list.len(variant.fields) == 0 {
-            if n.token != Quoted && n.token != Bare {
+            if n.token != Quoted && n.token != Bare && n.token != RawText {
                 continue
             }
             if fit.mode == Partial && (!n.closed || n.token == Bare && n.hi == string.byte_len(
@@ -666,7 +685,7 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
             }
             let rank = name_rank(mut fit, n.value, variant.name, 2)?
             if let Some(cost) = rank {
-                let score = if n.token == Bare {
+                let score = if n.token != Quoted {
                     order.max(cost, 1)
                 } else {
                     cost
@@ -690,7 +709,7 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
                 let record = plan.facts[definition].form
                 if let Record(fields) = plan.shapes[record] {
                     let trial = record_fit(plan, source, arena, id, record, fields, Some(tag),
-                        mut fit)
+                        false, mut fit)
                     match take trial {
                         Ok(value) => consider(mut selected, tagged(mut fit, variant.name, value, 1 +
                             rank, COERCE | NAME)?),
@@ -745,7 +764,19 @@ fn match_shape(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, s
                 visit(plan, source, arena, id, child, mut fit)
             }
         },
-        Record(fields) => record_fit(plan, source, arena, id, shape, fields, None, mut fit),
+        Record(fields) => {
+            let direct = record_fit(plan, source, arena, id, shape, fields, None, false, mut fit)
+            match take direct {
+                Error(Mismatch(take path, Required)) if entry.token == ObjectNode => {
+                    match record_fit(plan, source, arena, id, shape, fields, None, true, mut fit) {
+                        Ok(value) => Ok(value),
+                        Error(Limit(kind)) => Error(Limit(kind)),
+                        Error(_) => Error(Mismatch(take path, Required)),
+                    }
+                },
+                take result => take result,
+            }
+        },
         Sum(variants) => sum_fit(plan, source, arena, id, variants, mut fit),
         _ => Error(Schema),
     }

@@ -8,7 +8,16 @@ hirsel.ai/llm@1/live_laws/protected_header_cannot_cross_its_destination src=8b5a
 hirsel.ai/llm@1/live_laws/second_route_answers src=0b64f68aec4420a2 sig=1bfb0bf7bbf61266 run=4979b05f25e5f02b bug=- oracle=- rows=pending
 hirsel.ai/llm@1/live_laws/stop_closes_connection src=6e3d6f5a5f5ecd72 sig=50dd8faa3c1b5b03 run=4979b05f25e5f02b bug=- oracle=- rows=pending
 hirsel.ai/llm@1/policy_laws/delay_decision src=cb414bce1927ac96 sig=85dfd6d3d0fa90a4 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
-hirsel.ai/llm@1/sap_corpus/baml_reviewed_corpus src=40ff94a4430a292a sig=23945cc64ca3e9ad run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_basics src=8e6dbe3845c2a14f sig=f60f14d58180d102 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_class src=bddd76c4091fcbf7 sig=f60f14d58180d102 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_enum src=8d8eec962bd348ea sig=becdd0c2a3b58eba run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_lists src=01f6aecfeb084460 sig=5031d93c952d1f8a run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_literals src=a49c5b0a0336d95c sig=6755bfe0027aff7e run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_maps src=b35ee4efb2e6aec0 sig=3d9a036d1de1209d run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_mod src=e5df68c721689260 sig=691667cb161b62eb run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_partials src=b6ad4032f618bce8 sig=da06ca37619c89d2 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_streaming src=a8b844080af0d58d sig=969533e1ebe10f69 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
+hirsel.ai/llm@1/sap_corpus/baml_unions src=8bafcc138fb23eaa sig=39084602c6c31fa2 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
 hirsel.ai/llm@1/sap_laws/adversarial_is_bounded src=504603ac5421ad2e sig=6d42124606074804 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
 hirsel.ai/llm@1/sap_laws/mutation_recovers_and_prefix_is_monotone src=e648a3c4f70e54e5 sig=57523b7c587946a2 run=1ddd99282e86b5b8 bug=- oracle=- rows=pending
 hirsel.ai/llm@1/sap_laws/strict_json_is_fixed_point src=ef922c2bdf9609c7 sig=14473a52576c1d8b run=1ddd99282e86b5b8 bug=- oracle=- rows=pending

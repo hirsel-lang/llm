@@ -102,7 +102,14 @@ fn is_raw_root(plan: std.json.JsonPlan, id: u64) -> bool {
     match plan.shapes[plan.facts[id].form] {
         Atom(13) => true,
         Atom(2) => true,
-        Sum(_) => true,
+        Sum(variants) => {
+            for variant in variants {
+                if variant.live && list.len(variant.fields) == 0 {
+                    return true
+                }
+            }
+            false
+        },
         Optional(child) => is_raw_root(plan, child),
         _ => false,
     }
@@ -154,7 +161,13 @@ fn add_spans(plan: std.json.JsonPlan, mut arena: Arena, l: Limits) -> Result[(),
 
 fn aligned(plan: std.json.JsonPlan, input: String, l: Limits, mode: Mode, mut out: String) ->
     Result[Aligned, Refusal] {
-    let mut arena = scan(input, l, is_raw_root(plan, plan.root))?
+    let shape = plan.shapes[plan.facts[plan.root].form]
+    let array_root = if let Array(_) = shape {
+        true
+    } else {
+        false
+    }
+    let mut arena = scan(input, l, is_raw_root(plan, plan.root), array_root)?
     add_spans(plan, mut arena, l)?
     let mut fit = Fitter(pieces: list.new(), memo: map.new(), left: arena.left, depth: 0, limits: l,
         mode)
