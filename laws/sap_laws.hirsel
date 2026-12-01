@@ -24,7 +24,9 @@ fn strict_json_is_fixed_point() -> Result[(), String] {
     }
     for count in 0u64 .. 32 {
         let item = Weather(city: "Oslo", count, unit: "C")
-        let Ok(raw) = std.json.to_string(format, item) else {
+        let mut raw = string.new()
+        let mut scratch: Bytes = list.new()
+        if let Error(_) = std.json.push_typed(mut raw, format, item, mut scratch) {
             return Error("std writer refused")
         }
         let Ok(decoded) = sap.parse(t, raw, sap.limits()) else {
@@ -97,8 +99,10 @@ fn adversarial_is_bounded() -> Result[(), String] {
     let Ok(t) = sap.target(witness) else {
         return Error("list schema refused")
     }
-    let opens = std.string.repeat("[", 1048576)
-    let nested = std.string.repeat("{\"x\":", 10000)
+    let mut opens = string.new()
+    std.string.push_repeat(mut opens, "[", 1048576)
+    let mut nested = string.new()
+    std.string.push_repeat(mut nested, "{\"x\":", 10000)
     let depth = bound bytes 4194304 {
         sap.parse(t, opens, sap.limits())
     }
@@ -116,7 +120,7 @@ fn adversarial_is_bounded() -> Result[(), String] {
         return Error("string schema refused")
     }
     let mut token = string.from("\"")
-    string.push(mut token, std.string.repeat("x", 1048575))
+    std.string.push_repeat(mut token, "x", 1048575)
     let mut budget = sap.limits()
     budget.work = 1048640
     let huge = bound bytes 4194304 {
@@ -125,7 +129,8 @@ fn adversarial_is_bounded() -> Result[(), String] {
     if let Ok(Error(Limit(Work))) = huge {} else {
         return Error("one MiB unterminated string overran work")
     }
-    let quote_runs = std.string.repeat("\"a' b \"x ", 5000)
+    let mut quote_runs = string.new()
+    std.string.push_repeat(mut quote_runs, "\"a' b \"x ", 5000)
     budget.work = string.byte_len(quote_runs) + 40
     let alternating = bound bytes 4194304 {
         sap.parse(s, quote_runs, budget)

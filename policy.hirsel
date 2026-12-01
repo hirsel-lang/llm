@@ -1,6 +1,59 @@
+/// How a backoff delay is randomized: not at all, uniformly in `[0, delay]`, or uniformly in
+/// `[delay / 2, delay]`.
+pub type Jitter: send = Exact | Full | Equal
+
+/// Retry delays in milliseconds. Attempt `n` (from zero) waits `base_ms`, or with `doubles`
+/// `base_ms * 2^n`, capped at `cap_ms` and then jittered. Retrying stops after `max_attempts`
+/// attempts, or once the wall clock reaches `deadline_ms`; a delay never runs past that deadline.
+/// `fixed_backoff` and `exponential_backoff` start with no jitter and no stop limit.
+pub type Backoff: send {
+    base_ms: u64,
+    cap_ms: u64,
+    doubles: bool,
+    jitter: Jitter,
+    max_attempts: Option[u64],
+    deadline_ms: Option[u64]
+}
+
 pub type Retry: send {
-    schedule: std.schedule.Policy,
+    backoff: Backoff,
     retry_after_cap_ms: u64
+}
+
+const NO_LIMIT_MS: u64 = 18446744073709551615
+
+/// Waits `base_ms` at every attempt.
+pub fn fixed_backoff(base_ms: u64) -> Backoff {
+    Backoff(base_ms, cap_ms: NO_LIMIT_MS, doubles: false, jitter: Exact, max_attempts: None,
+        deadline_ms: None)
+}
+
+/// Doubles `base_ms` on each attempt up to `cap_ms`.
+pub fn exponential_backoff(base_ms: u64, cap_ms: u64) -> Backoff {
+    Backoff(base_ms, cap_ms, doubles: true, jitter: Exact, max_attempts: None, deadline_ms: None)
+}
+
+/// The jittered backoff before zero-based `attempt`, ignoring the stop limits.
+fn backoff_delay(b: Backoff, attempt: u64, mut rng: std.rand.Pcg) -> u64 {
+    let capped = if !b.doubles || b.base_ms == 0 {
+        order.min(b.base_ms, b.cap_ms)
+    } else if attempt >= 64 || b.base_ms > (b.cap_ms >> attempt) {
+        b.cap_ms
+    } else {
+        b.base_ms << attempt
+    }
+    if capped == 0 {
+        return 0
+    }
+    match b.jitter {
+        Exact => capped,
+        Full => if capped == NO_LIMIT_MS {
+            std.rand.next(mut rng)
+        } else {
+            std.rand.below(mut rng, capped + 1)
+        },
+        Equal => capped / 2 + std.rand.below(mut rng, capped - capped / 2 + 1),
+    }
 }
 
 pub type Route: send {
@@ -65,7 +118,7 @@ pub fn delay_ms(p: Retry, issue: llm.Error, attempts_started: u64, now_ms: u64, 
     if !retryable(issue) || attempts_started == 0 {
         return None
     }
-    if let Some(maximum) = p.schedule.max_attempts {
+    if let Some(maximum) = p.backoff.max_attempts {
         if attempts_started >= maximum {
             return None
         }
@@ -74,7 +127,7 @@ pub fn delay_ms(p: Retry, issue: llm.Error, attempts_started: u64, now_ms: u64, 
     if provider > p.retry_after_cap_ms || provider >= left_ms {
         return None
     }
-    let left = if let Some(until) = p.schedule.deadline {
+    let left = if let Some(until) = p.backoff.deadline_ms {
         if until <= now_ms {
             return None
         }
@@ -82,8 +135,7 @@ pub fn delay_ms(p: Retry, issue: llm.Error, attempts_started: u64, now_ms: u64, 
     } else {
         left_ms
     }
-    let backoff = std.schedule.next_delay(std.schedule.with_deadline(p.schedule, None),
-        attempts_started - 1, now_ms, mut rng)?
+    let backoff = backoff_delay(p.backoff, attempts_started - 1, mut rng)
     let wait = order.max(backoff, provider)
     if wait < left {
         Some(wait)
@@ -110,10 +162,10 @@ fn exhausted(take attempts: List[Attempt], take cause: Option[llm.Error]) -> Fai
 }
 
 fn retry_is_bounded(p: Retry) -> bool {
-    if let Some(n) = p.schedule.max_attempts {
+    if let Some(n) = p.backoff.max_attempts {
         return n > 0
     }
-    if let Some(_) = p.schedule.deadline {
+    if let Some(_) = p.backoff.deadline_ms {
         return true
     }
     false

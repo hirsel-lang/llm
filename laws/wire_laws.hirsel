@@ -285,7 +285,7 @@ fn check_wire_pair(t: llm.Target, raw: Bytes, full: Bytes) -> Result[(), String]
     }
     let witness: std.codec.Codec[List[llm.Event]] = std.codec.of()
     let mut golden: Bytes = list.new()
-    if let Error(_) = std.codec.encode(witness, expected, mut golden) {
+    if let Error(_) = std.codec.encode(witness, mut golden, expected) {
         return Error("whole events did not encode")
     }
     let mut drip = wire.decoder(t, llm.bounds())
@@ -299,7 +299,7 @@ fn check_wire_pair(t: llm.Target, raw: Bytes, full: Bytes) -> Result[(), String]
         return Error("drip terminal refused")
     }
     let mut actual: Bytes = list.new()
-    if let Error(_) = std.codec.encode(witness, dripped, mut actual) {
+    if let Error(_) = std.codec.encode(witness, mut actual, dripped) {
         return Error("drip events did not encode")
     }
     if golden != actual {
@@ -318,7 +318,7 @@ fn check_wire_pair(t: llm.Target, raw: Bytes, full: Bytes) -> Result[(), String]
             return Error("split terminal refused")
         }
         list.clear(mut actual)
-        if let Error(_) = std.codec.encode(witness, out, mut actual) {
+        if let Error(_) = std.codec.encode(witness, mut actual, out) {
             return Error("split events did not encode")
         }
         if golden != actual {

@@ -15,7 +15,8 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   Pass the absolute monotonic deadline and a `Secret` scoped to the
   endpoint. Set the pool's `decode` to false and `redirects` to `Return`.
   Calls request identity encoding and reject unsupported response encodings.
-- `policy` adds retry and ordered routing. Construct a finite retry schedule.
+- `policy` adds retry and ordered routing. Bound its `Backoff` (from `fixed_backoff` or
+  `exponential_backoff`) with `max_attempts` or `deadline_ms`.
   A delivered event ends retry eligibility. Unknown POST delivery ends the
   attempt. An HTTP-date retry requires the caller's wall-time sample.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
@@ -43,7 +44,6 @@ Use the v0.4.2-pre Linux release pinned in the workflow.
 
 ```sh
 hirsel test . --locked --rerun --test-timeout 300
-hirsel laws check .
 tools/check-packed
 ```
 

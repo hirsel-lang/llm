@@ -1,41 +1,47 @@
-pub fn text(w: std.json.Writer, mut items: std.json.Items, key: String, value: String) {
-    std.json.write_member(w, mut items, key)
-    std.json.write_string_value(w, value)
+pub fn text(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    value: String) {
+    std.json.write_member(w, mut w_text, mut items, key)
+    std.json.write_string_value(w, mut w_text, value)
 }
 
-pub fn natural(w: std.json.Writer, mut items: std.json.Items, key: String, value: u64) {
-    std.json.write_member(w, mut items, key)
-    let _ = std.json.write_u64(w, value)
+pub fn natural(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    value: u64) {
+    std.json.write_member(w, mut w_text, mut items, key)
+    let _ = std.json.write_u64(w, mut w_text, value)
 }
 
-pub fn flag(w: std.json.Writer, mut items: std.json.Items, key: String, value: bool) {
-    std.json.write_member(w, mut items, key)
-    std.json.write_bool(w, value)
+pub fn flag(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    value: bool) {
+    std.json.write_member(w, mut w_text, mut items, key)
+    std.json.write_bool(w, mut w_text, value)
 }
 
-pub fn raw(w: std.json.Writer, mut items: std.json.Items, key: String, value: String) {
-    std.json.write_member(w, mut items, key)
+pub fn raw(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    value: String) {
+    std.json.write_member(w, mut w_text, mut items, key)
     // Every raw value is admitted by validate or produced by the JSON writer.
-    let _ = result.unwrap(std.json.write_raw(w, value))
+    let _ = result.unwrap(std.json.write_raw(w, mut w_text, value))
 }
 
-pub fn member_object(w: std.json.Writer, mut items: std.json.Items, key: String, body: scoped fn(
-    std.json.Writer, mut std.json.Items)) {
-    std.json.write_member(w, mut items, key)
-    std.json.object(w, items.depth, body)
+pub fn member_object(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    body: scoped fn(std.json.Writer, mut String, mut std.json.Items)) {
+    std.json.write_member(w, mut w_text, mut items, key)
+    std.json.object(w, mut w_text, items.depth, body)
 }
 
-pub fn member_array(w: std.json.Writer, mut items: std.json.Items, key: String, body: scoped fn(
-    std.json.Writer, mut std.json.Items)) {
-    std.json.write_member(w, mut items, key)
-    std.json.array(w, items.depth, body)
+pub fn member_array(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    body: scoped fn(std.json.Writer, mut String, mut std.json.Items)) {
+    std.json.write_member(w, mut w_text, mut items, key)
+    std.json.array(w, mut w_text, items.depth, body)
 }
 
-pub fn strings(w: std.json.Writer, mut items: std.json.Items, key: String, values: List[String]) {
-    member_array(w, mut items, key, scoped fn(out: std.json.Writer, mut array: std.json.Items) {
+pub fn strings(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, key: String,
+    values: List[String]) {
+    member_array(w, mut w_text, mut items, key, scoped fn(out: std.json.Writer,
+        mut out_text: String, mut array: std.json.Items) {
         for value in values {
-            std.json.element(out, mut array)
-            std.json.write_string_value(out, value)
+            std.json.element(out, mut out_text, mut array)
+            std.json.write_string_value(out, mut out_text, value)
         }
     })
 }

@@ -69,7 +69,7 @@ pub fn target[T](c: std.codec.Codec[T]) -> Result[Target[T], Refusal] {
 
 pub fn schema[T](t: Target[T], annotations: List[(String, String)]) -> Result[String, Refusal] {
     let mut out: Bytes = list.new()
-    let _ = std.json_schema.write(t.plan, annotations, mut out) ?=> |_| Schema
+    let _ = std.json_schema.write(t.plan, mut out, annotations) ?=> |_| Schema
     let written = string.from_utf8(take out) ?=> |_| Schema
     Ok(take written)
 }
@@ -82,7 +82,8 @@ pub fn align[T](t: Target[T], input: String, l: Limits, mode: Mode, mut out: Str
 fn parse_mode[T](t: Target[T], input: String, l: Limits, mode: Mode) -> Result[Parsed[T], Refusal] {
     let mut out = string.new()
     let result = align(t, input, l, mode, mut out)?
-    let wire = std.json.wire_bytes(t.plan, out) ?=> Decode
+    let mut wire: Bytes = list.new()
+    std.json.wire_bytes(mut wire, t.plan, out) ?=> Decode
     let value = std.codec.decode(t.binary, wire) ?=> Codec
     Ok(Parsed(value: take value, cost: result.cost, notes: result.notes, complete: result.complete))
 }

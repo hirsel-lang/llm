@@ -749,7 +749,8 @@ fn match_shape(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, s
             if entry.token != Quoted && entry.token != Bare {
                 return Error(expected(StringValue))
             }
-            if let None() = std.base64.decode(string.as_bytes(entry.value)) {
+            let mut decoded: Bytes = list.new()
+            if !std.base64.decode(mut decoded, string.as_bytes(entry.value)) {
                 return Error(expected(StringValue))
             }
             match_atom(source, entry, 13, mut fit)

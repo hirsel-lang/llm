@@ -4,7 +4,7 @@ fn serve_net(take work: (Clock, Served[NetOp])) waits {
     let mut deterministic = std.sim.world.plan(4038)
     let mut network = std.sim.net.new(config)
     let mut answers: List[Ip] = list.with_capacity(1)
-    list.push(mut answers, V4(2130706433))
+    list.push(mut answers, V4(127, 0, 0, 1))
     std.sim.net.resolve_as(mut network, "llm.test", take answers)
     std.sim.net.handshake_as(mut network, "llm.test", Ok(Handshake(protocol: Some(0), peer: (0, 0,
         0, 0))))
@@ -68,8 +68,8 @@ fn text_event() -> Bytes {
 
 fn fixture(net: Net, clock: Clock, tasks: Tasks, pool: std.http_client.Pool, head: Bytes,
     body: Bytes, hold: bool) -> (std.http_client.Endpoint, Task[bool]) waits {
-    let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(2130706433), port: 0),
-        8))
+    let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1),
+        port: 0), 8))
     let reply_head: Bytes = clone(head)
     let reply_body: Bytes = clone(body)
     let server = task.spawn(tasks, bytes 4194304, (take listener, clock, take reply_head,
@@ -170,7 +170,7 @@ fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] 
     let target = llm.chat_target("fixture", "/v1")
     let outcome = live.complete(endpoint, Some(take key), target, prompt(), llm.bounds(),
         5000000000)
-    if let Error(Transport(Http(Write(_)))) = outcome {} else {
+    if let Error(Transport(Uncertain(Write(_)))) = outcome {} else {
         return Error("plaintext credential was not refused by TLS")
     }
     if let Ok(true) = task.join(take server) {} else {
@@ -184,8 +184,9 @@ fn plan(take first: std.http_client.Endpoint, take next: std.http_client.Endpoin
     let mut routes: List[policy.Route] = list.new()
     list.push(mut routes, policy.Route(endpoint: take first, key: None, target: route()))
     list.push(mut routes, policy.Route(endpoint: take next, key: None, target: route()))
-    let retry = policy.Retry(schedule: std.schedule.with_max_attempts(std.schedule.fixed(0), Some(
-        1)), retry_after_cap_ms: 10000)
+    let mut backoff = policy.fixed_backoff(0)
+    backoff.max_attempts = Some(1)
+    let retry = policy.Retry(backoff, retry_after_cap_ms: 10000)
     policy.Plan(routes: take routes, start: 0, retry: take retry, wall_ms: None)
 }
 
@@ -330,8 +331,8 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (time, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
-    let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(2130706433), port: 0),
-        8))
+    let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1),
+        port: 0), 8))
     let server = task.spawn(tasks, bytes 4194304, (take listener, time, stream_head(), text_event(),
         false), send_reply)
     let mut origin = string.from("https://llm.test:")
@@ -340,7 +341,7 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
     let key = result.unwrap(secret.seal(b"fixture-wrong-destination", "tls_send(other.test)"))
     let outcome = live.complete(endpoint, Some(take key), llm.chat_target("fixture", "/v1"),
         prompt(), llm.bounds(), 5000000000)
-    if let Error(Transport(Http(Write(Denied)))) = outcome {} else {
+    if let Error(Transport(Uncertain(Write(Denied)))) = outcome {} else {
         return Error("wrong TLS destination was not denied")
     }
     if let Ok(true) = task.join(take server) {} else {

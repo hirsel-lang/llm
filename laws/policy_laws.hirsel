@@ -6,8 +6,9 @@ fn header(name: String, value: String) -> List[(String, String)] {
 
 @test
 fn delay_decision() -> Result[(), String] {
-    let schedule = std.schedule.with_max_attempts(std.schedule.exponential(250, 4000), Some(3))
-    let p = policy.Retry(schedule, retry_after_cap_ms: 8000)
+    let mut backoff = policy.exponential_backoff(250, 4000)
+    backoff.max_attempts = Some(3)
+    let p = policy.Retry(backoff, retry_after_cap_ms: 8000)
     let mut rng = std.rand.new(4, 9)
     let delta = wire.classify_at(OpenAiChat, 429, header("Retry-After", "7"), b"", None)
     if policy.delay_ms(p, delta, 1, 0, 10000, mut rng) != Some(7000) {

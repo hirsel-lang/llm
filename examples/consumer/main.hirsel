@@ -64,7 +64,7 @@ pub fn main() -> Result[(), Exit] {
     }
     let message_codec: std.codec.Codec[llm.Message] = std.codec.of()
     let mut transcript: Bytes = list.new()
-    if let Error(_) = std.codec.encode(message_codec, done.message, mut transcript) {
+    if let Error(_) = std.codec.encode(message_codec, mut transcript, done.message) {
         return Error(Exit(status: 16))
     }
     let ToolCall(call) = done.message.blocks[0] else {
