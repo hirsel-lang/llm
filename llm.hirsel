@@ -5,8 +5,14 @@ pub type Message: codec + send {
     blocks: List[Block]
 }
 
-pub type Block: codec + send = Text(String) | Thinking(Thought) | ToolCall(Call) | ToolResult(
-    Outcome) | Image(Media) | Refusal(String) | SignedText(String, Seal)
+pub type Block: codec + send =
+    Text(String)
+    | Thinking(Thought)
+    | ToolCall(Call)
+    | ToolResult(Outcome)
+    | Image(Media)
+    | Refusal(String)
+    | SignedText(String, Seal)
 
 pub type Seal: codec + send {
     api: Api,
@@ -88,10 +94,19 @@ pub type Usage: key + codec {
 
 pub type StopReason: codec + send = Stop | Length | ToolUse | Refused | Filtered | Other(String)
 
-pub type Event: codec + send = TextDelta(u64, String) | ThinkingDelta(u64, String) | RefusalDelta(
-    u64, String) | RedactedThinking(u64, Seal) | Seal(u64, Seal) | ReasoningItem(u64, String, List[
-    String]) | ToolCallStart(u64, String, String) | ToolCallDelta(u64, String) | ToolCallEnd(u64)
-    | SyntheticCall(u64) | Usage(Usage) | Done(StopReason)
+pub type Event: codec + send =
+    TextDelta(u64, String)
+    | ThinkingDelta(u64, String)
+    | RefusalDelta(u64, String)
+    | RedactedThinking(u64, Seal)
+    | Seal(u64, Seal)
+    | ReasoningItem(u64, String, List[String])
+    | ToolCallStart(u64, String, String)
+    | ToolCallDelta(u64, String)
+    | ToolCallEnd(u64)
+    | SyntheticCall(u64)
+    | Usage(Usage)
+    | Done(StopReason)
 
 pub type Reply: send {
     message: Message,
@@ -99,15 +114,40 @@ pub type Reply: send {
     stop: StopReason
 }
 
-pub type Limit: key = ChunkBytes | EventBytes | ResponseBytes | TextBytes | ArgsBytes | Blocks
+pub type Limit: key =
+    ChunkBytes
+    | EventBytes
+    | ResponseBytes
+    | TextBytes
+    | ArgsBytes
+    | Blocks
     | ErrorBytes
 
-pub type Feature: key = ReasoningBudget | ReasoningEffort | CacheMarks | Images | ToolChoiceNamed
-    | StopSequences | CacheKey | CacheHandle | Replay
+pub type Feature: key =
+    ReasoningBudget
+    | ReasoningEffort
+    | CacheMarks
+    | Images
+    | ToolChoiceNamed
+    | StopSequences
+    | CacheKey
+    | CacheHandle
+    | Replay
 
-pub type Error: send = RateLimited(Option[u64]) | Overloaded(Option[u64]) | Auth(u16)
-    | ContextLength | Invalid(String) | Provider(u16, String) | Truncated | Parse(u64) | TooLarge(
-    Limit) | Unsupported(Feature) | Transport(std.http_client.FetchError) | Deadline | Cancelled
+pub type Error: send =
+    RateLimited(Option[u64])
+    | Overloaded(Option[u64])
+    | Auth(u16)
+    | ContextLength
+    | Invalid(String)
+    | Provider(u16, String)
+    | Truncated
+    | Parse(u64)
+    | TooLarge(Limit)
+    | Unsupported(Feature)
+    | Transport(std.http_client.FetchError)
+    | Deadline
+    | Cancelled
 
 pub type Auth: codec + send = NoAuth | Bearer | Header(String)
 

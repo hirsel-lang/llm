@@ -1,5 +1,8 @@
-pub opaque type Decoder: send = MessagesDecoder(anthropic.Decoder) | ResponsesDecoder(
-    openai_responses.Decoder) | ChatDecoder(openai_chat.Decoder) | GeminiDecoder(gemini.Decoder)
+pub opaque type Decoder: send =
+    MessagesDecoder(anthropic.Decoder)
+    | ResponsesDecoder(openai_responses.Decoder)
+    | ChatDecoder(openai_chat.Decoder)
+    | GeminiDecoder(gemini.Decoder)
 
 pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
     match t.api {

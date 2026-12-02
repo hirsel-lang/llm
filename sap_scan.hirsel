@@ -1,4 +1,11 @@
-type Token: key = ObjectNode | ArrayNode | Quoted | Bare | RawText | NumberNode | BooleanNode
+type Token: key =
+    ObjectNode
+    | ArrayNode
+    | Quoted
+    | Bare
+    | RawText
+    | NumberNode
+    | BooleanNode
     | NullNode
 
 type Node {

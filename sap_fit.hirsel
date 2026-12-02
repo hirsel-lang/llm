@@ -1,5 +1,8 @@
-type Piece = Literal(String) | QuotedText(String) | Sequence(List[u64]) | Fields(List[(String,
-    u64)])
+type Piece =
+    Literal(String)
+    | QuotedText(String)
+    | Sequence(List[u64])
+    | Fields(List[(String, u64)])
 
 type Fit: key {
     piece: u64,

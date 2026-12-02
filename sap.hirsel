@@ -14,8 +14,19 @@ pub type Notes: key {
     bits: u64
 }
 
-pub type Kind: key = TrailingComma | MissingComma | BareKey | SingleQuote | RawControl
-    | RepairedQuote | Comment | ClosedAtEof | Extracted | Coerced | NameMatched | Omitted
+pub type Kind: key =
+    TrailingComma
+    | MissingComma
+    | BareKey
+    | SingleQuote
+    | RawControl
+    | RepairedQuote
+    | Comment
+    | ClosedAtEof
+    | Extracted
+    | Coerced
+    | NameMatched
+    | Omitted
 
 pub type Aligned: key {
     cost: u64,
@@ -30,12 +41,27 @@ pub type Parsed[T] {
     complete: bool
 }
 
-pub type Want: key = Scalar | StringValue | Number | Boolean | NullValue | Object | ListValue | Enum
+pub type Want: key =
+    Scalar
+    | StringValue
+    | Number
+    | Boolean
+    | NullValue
+    | Object
+    | ListValue
+    | Enum
     | Required
 
-pub type Refusal = Schema | Empty | Syntax(u64) | Mismatch(String, Want) | Ambiguous(String)
-    | Pending(String) | Limit(LimitKind) | Decode(std.json.TypedError) | Codec(
-    std.codec.DecodeError)
+pub type Refusal =
+    Schema
+    | Empty
+    | Syntax(u64)
+    | Mismatch(String, Want)
+    | Ambiguous(String)
+    | Pending(String)
+    | Limit(LimitKind)
+    | Decode(std.json.TypedError)
+    | Codec(std.codec.DecodeError)
 
 pub opaque type Target[T]: shareable + send {
     binary: std.codec.Codec[T],

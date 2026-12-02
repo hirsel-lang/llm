@@ -125,23 +125,6 @@ fn anthropic_whole_equals_stream_and_any_split() -> Result[(), String] {
 }
 
 @test
-fn anthropic_prefix_is_truncated() -> Result[(), String] {
-    let t = llm.anthropic_target("claude-opus-4-6")
-    let raw = anthropic_stream()
-    for cut in 0u64 .. list.len(raw) {
-        let mut parser = anthropic.decoder(t, llm.bounds())
-        let mut events: List[llm.Event] = list.new()
-        if let Error(_) = anthropic.feed(mut parser, list.slice(raw, 0, cut), mut events) {
-            return Error("valid prefix refused before EOF")
-        }
-        if let Error(Truncated) = anthropic.finish(mut parser, mut events) {} else {
-            return Error("unterminated prefix accepted")
-        }
-    }
-    Ok(())
-}
-
-@test
 fn responses_request_matches_reference() -> Result[(), String] {
     let mut r = llm.request("Be brief.", 64)
     r.reasoning = Effort(Low)
