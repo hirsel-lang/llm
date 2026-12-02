@@ -1,5 +1,5 @@
-fn serve_net(take work: (Clock, Served[NetOp])) waits {
-    let (clock, take port) = take work
+fn serve_net(take work: (Tasks, Net, Clock, Served[NetOp])) waits {
+    let (tasks, net, clock, take port) = take work
     let config = std.sim.net.Config(queue_bytes: 4096, fragment_bytes: 79, latency_ns: 0)
     let mut deterministic = std.sim.world.plan(4038)
     let mut network = std.sim.net.new(config)
@@ -8,7 +8,7 @@ fn serve_net(take work: (Clock, Served[NetOp])) waits {
     std.sim.net.resolve_as(mut network, "llm.test", take answers)
     std.sim.net.handshake_as(mut network, "llm.test", Ok(Handshake(protocol: Some(0), peer: (0, 0,
         0, 0))))
-    let _ = std.sim.net.serve(network, mut deterministic, clock, take port)
+    let _ = std.sim.net.serve(tasks, net, network, mut deterministic, clock, take port)
 }
 
 fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
@@ -105,7 +105,7 @@ fn prompt() -> llm.Request {
 fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (clock, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let owner = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
     let (take endpoint, take server) = fixture(net, clock, tasks, owner, stream_head(),
         text_event(), false)
@@ -140,7 +140,7 @@ fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
 fn stop_closes_connection(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (clock, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
     let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
         true)
@@ -162,7 +162,7 @@ fn stop_closes_connection(tasks: Tasks) -> Result[(), String] waits {
 fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (clock, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
     let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
         false)
@@ -194,7 +194,7 @@ fn plan(take first: std.http_client.Endpoint, take next: std.http_client.Endpoin
 fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (clock, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
     let unavailable =
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -229,7 +229,7 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
 fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (clock, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
     let (take first, take first_server) = fixture(net, clock, tasks, pool, stream_head(),
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"delivered\"}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
@@ -266,7 +266,7 @@ fn deadline_during_read_is_typed(tasks: Tasks) -> Result[(), String] waits {
     let (time, take hand) = provide.clock(0, 0)
     let mut manual = take hand
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (time, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
     let (take endpoint, take server) = fixture(net, time, tasks, pool, stream_head(), text_event(),
         true)
@@ -302,7 +302,7 @@ fn run_cancellable(take job: Job) -> Result[live.End, llm.Error] waits {
 fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (clock, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
     let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
         true)
@@ -329,7 +329,7 @@ fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] wait
 fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), String] waits {
     let (time, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
-    let sim = task.spawn(tasks, bytes 4194304, (time, take port), serve_net)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
     let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1),
         port: 0), 8))

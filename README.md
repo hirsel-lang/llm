@@ -40,10 +40,11 @@ provider omits an ID. Replay omits those synthetic IDs on the Gemini wire.
 
 ## Verification
 
-Use the v0.4.2-pre Linux release pinned in the workflow.
+Use a Hirsel toolchain with package content v5 support.
 
 ```sh
-hirsel test . --locked --rerun --test-timeout 300
+hirsel check . --locked
+hirsel test . --locked --rerun --test-timeout 300 -j 2
 tools/check-packed
 ```
 

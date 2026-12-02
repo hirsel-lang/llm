@@ -75,11 +75,7 @@ fn media(value: Bytes, expected: Bytes) -> bool {
         Some(n) => n,
         None => list.len(value),
     }
-    let mut at = end
-    while at > 0 && (value[at - 1] == b' ' || value[at - 1] == b'\t') {
-        at -= 1
-    }
-    std.http1.equal_ascii(list.slice(value, 0, at), expected)
+    std.http1.equal_ascii(std.http1.trim_ows(list.slice(value, 0, end)), expected)
 }
 
 fn validate_head(head: std.http_client.ResponseHead, mode: llm.Mode) -> Result[(), llm.Error] {
@@ -123,8 +119,8 @@ fn retry_headers(head: std.http_client.ResponseHead) -> List[(String, String)] {
             } else {
                 continue
             }
-            if let Ok(take data) = string.from_utf8(clone(value)) {
-                list.push(mut headers, (take label, take data))
+            if let Some(data) = string.view_utf8(value) {
+                list.push(mut headers, (take label, string.from(data)))
             }
         }
     }

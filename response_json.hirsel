@@ -6,16 +6,12 @@ pub fn field(doc: std.json.Json, name: String) -> Option[View[std.json.Json]] in
 }
 
 pub fn value(doc: std.json.Json, key: String) -> Option[View[String]] in doc {
-    let Some(Str(content)) = field(doc, key) else {
-        return None
-    }
-    Some(text.as_string(content))
+    let entry = field(doc, key)?
+    std.json.as_text(entry)
 }
 
 pub fn number(doc: std.json.Json, key: String) -> Option[u64] {
-    let Some(entry) = field(doc, key) else {
-        return None
-    }
+    let entry = field(doc, key)?
     std.json.as_u64(entry)
 }
 
