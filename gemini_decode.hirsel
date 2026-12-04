@@ -90,8 +90,8 @@ fn decode_call(t: llm.Target, mut progress: State, doc: std.json.Json, signature
     if map.get(progress.ids, id) != None {
         return Error(Parse(at))
     }
-    reserve(mut progress, int.saturating_add(signature_size(t, signature), int.saturating_add(
-        string.byte_len(id), string.byte_len(name))))?
+    reserve(mut progress, int.saturating_add(signature_size(t, signature),
+        int.saturating_add(string.byte_len(id), string.byte_len(name))))?
     let _ = map.insert(mut progress.ids, string.from(id), true)
     list.push(mut out, ToolCallStart(index, take id, string.from(name)))
     if absent {

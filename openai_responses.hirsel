@@ -3,7 +3,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
         return Error(Invalid("wrong API for Responses"))
     }
     request_json.validate(t, r, scoped fn(name: String) -> bool {
-        for key in["model", "max_output_tokens", "store", "stream", "instructions", "input",
+        for key in ["model", "max_output_tokens", "store", "stream", "instructions", "input",
             "tools", "tool_choice", "temperature", "reasoning", "include", "prompt_cache_key"] {
             if key == name {
                 return true
@@ -160,8 +160,8 @@ pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, 
             if let Effort(value) = r.reasoning {
                 request_json.member_object(out, mut out_text, mut items, "reasoning", scoped fn(
                     obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
-                    request_json.text(obj, mut obj_text, mut fields, "effort", request_json.effort(
-                        value))
+                    request_json.text(obj, mut obj_text, mut fields, "effort",
+                        request_json.effort(value))
                 })
                 request_json.raw(out, mut out_text, mut items, "include",
                     "[\"reasoning.encrypted_content\"]")

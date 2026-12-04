@@ -52,8 +52,9 @@ fn reason(value: String) -> llm.StopReason {
 }
 
 fn usage_snapshot(doc: std.json.Json) -> llm.Usage {
-    llm.Usage(input: response_json.number(doc, "input_tokens"), output: response_json.number(doc,
-        "output_tokens"), cache_read: response_json.number(doc, "cache_read_input_tokens"),
+    llm.Usage(input: response_json.number(doc, "input_tokens"),
+        output: response_json.number(doc, "output_tokens"),
+        cache_read: response_json.number(doc, "cache_read_input_tokens"),
         cache_write: response_json.number(doc, "cache_creation_input_tokens"), reasoning: None)
 }
 
@@ -215,8 +216,8 @@ fn close(t: llm.Target, mut state: Progress, index: u64, at: u64, mut events: Li
     }
     if state.blocks[index].kind == ThoughtText && state.blocks[index].signed {
         let token = replace(mut state.blocks[index].signature, "")
-        list.push(mut events, Seal(index, llm.Seal(api: t.api, model: string.from(t.model),
-            token: take token)))
+        list.push(mut events,
+            Seal(index, llm.Seal(api: t.api, model: string.from(t.model), token: take token)))
     }
     if state.blocks[index].kind == Tool {
         if let Some(take initial) = replace(mut state.blocks[index].initial, None) {

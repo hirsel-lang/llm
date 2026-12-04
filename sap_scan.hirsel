@@ -178,8 +178,8 @@ fn read_bare(source: String, raw: Bytes, mut pos: u64, end: u64) -> Node {
     } else {
         Bare
     }
-    Node(token, lo: start, hi: pos, key: None, first: None, next: None, closed: literal_end(raw, hi,
-        end) && hi < end, cost: 0, notes: 0, value: string.from(text))
+    Node(token, lo: start, hi: pos, key: None, first: None, next: None,
+        closed: literal_end(raw, hi, end) && hi < end, cost: 0, notes: 0, value: string.from(text))
 }
 
 fn number(text: String) -> bool {

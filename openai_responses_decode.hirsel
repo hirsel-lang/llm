@@ -254,8 +254,8 @@ fn account_reasoning(t: llm.Target, mut progress: State, item: u64, doc: std.jso
             }
         }
         if !previous {
-            reserve(mut progress, int.saturating_add(string.byte_len(t.model), string.byte_len(
-                token)))?
+            reserve(mut progress,
+                int.saturating_add(string.byte_len(t.model), string.byte_len(token)))?
             progress.items[item].encrypted = Some(string.from(token))
             list.push(mut out, Seal(progress.items[item].block, response_json.seal(t, token)))
         }
@@ -365,8 +365,8 @@ fn final_response(t: llm.Target, mut progress: State, doc: std.json.Json, at: u6
         index += 1
     }
     if let Some(counts) = response_json.field(doc, "usage") {
-        progress.counts = llm.merge_usage(progress.counts, response_json.openai_usage(counts,
-            false))
+        progress.counts = llm.merge_usage(progress.counts,
+            response_json.openai_usage(counts, false))
     }
     let mut refusal = false
     for item in progress.items {

@@ -20,13 +20,13 @@ fn delay_decision() -> Result[(), String] {
     if policy.delay_ms(p, delta, 3, 0, 10000, mut rng) != None {
         return Error("delay exceeded attempt count")
     }
-    let date = wire.classify_at(Anthropic, 429, header("Retry-After",
-        "Sun, 06 Nov 1994 08:49:37 GMT"), b"", Some(784111770000))
+    let date = wire.classify_at(Anthropic, 429,
+        header("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT"), b"", Some(784111770000))
     if policy.delay_ms(p, date, 1, 0, 10000, mut rng) != Some(7000) {
         return Error("HTTP date did not override backoff")
     }
-    let unknown = wire.classify_at(Anthropic, 429, header("Retry-After",
-        "Sun, 06 Nov 1994 08:49:37 GMT"), b"", None)
+    let unknown = wire.classify_at(Anthropic, 429,
+        header("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT"), b"", None)
     if policy.delay_ms(p, unknown, 1, 0, 10000, mut rng) != None {
         return Error("undated retry guessed a delay")
     }

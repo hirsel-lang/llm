@@ -16,7 +16,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[Map[String, bool], llm.Error] 
         return Error(Invalid("invalid Gemini model path"))
     }
     request_json.validate(t, r, scoped fn(name: String) -> bool {
-        for key in["systemInstruction", "contents", "tools", "toolConfig", "generationConfig",
+        for key in ["systemInstruction", "contents", "tools", "toolConfig", "generationConfig",
             "cachedContent"] {
             if key == name {
                 return true
@@ -138,8 +138,8 @@ fn tool_schema(source: String) -> Result[String, llm.Error] {
                 for entry in fields {
                     let key = text.as_string(entry.key)
                     if key != "$schema" {
-                        request_json.raw(out, mut out_text, mut props, key, response_json.compact(
-                            entry.value))
+                        request_json.raw(out, mut out_text, mut props, key,
+                            response_json.compact(entry.value))
                     }
                 }
             })

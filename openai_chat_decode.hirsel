@@ -190,8 +190,8 @@ fn reduce(dialect: llm.ChatDialect, mut progress: State, doc: std.json.Json, ful
         return Error(response_json.openai_error(doc, 200, None))
     }
     if let Some(snapshot) = response_json.field(doc, "usage") {
-        progress.counts = llm.merge_usage(progress.counts, response_json.openai_usage(snapshot,
-            true))
+        progress.counts = llm.merge_usage(progress.counts,
+            response_json.openai_usage(snapshot, true))
     }
     let Some(Arr(choices)) = response_json.field(doc, "choices") else {
         return Error(Parse(at))

@@ -3,7 +3,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
         return Error(Invalid("wrong API for Anthropic"))
     }
     request_json.validate(t, r, scoped fn(name: String) -> bool {
-        for key in["model", "max_tokens", "stream", "system", "messages", "tools", "tool_choice",
+        for key in ["model", "max_tokens", "stream", "system", "messages", "tools", "tool_choice",
             "temperature", "thinking", "output_config", "stop_sequences"] {
             if key == name {
                 return true
@@ -178,8 +178,8 @@ fn messages(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r
             std.json.element(out, mut out_text, mut turns)
             std.json.object(out, mut out_text, turns.depth, scoped fn(obj: std.json.Writer,
                 mut obj_text: String, mut fields: std.json.Items) {
-                request_json.text(obj, mut obj_text, mut fields, "role", request_json.role(
-                    turn.role))
+                request_json.text(obj, mut obj_text, mut fields, "role",
+                    request_json.role(turn.role))
                 request_json.member_array(obj, mut obj_text, mut fields, "content", scoped fn(
                     body: std.json.Writer, mut body_text: String, mut parts: std.json.Items) {
                     for j in 0u64 .. list.len(turn.blocks) {
@@ -253,8 +253,8 @@ fn settings(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r
             request_json.raw(w, mut w_text, mut items, "thinking", "{\"type\":\"adaptive\"}")
             request_json.member_object(w, mut w_text, mut items, "output_config", scoped fn(
                 obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
-                request_json.text(obj, mut obj_text, mut fields, "effort", request_json.effort(
-                    value))
+                request_json.text(obj, mut obj_text, mut fields, "effort",
+                    request_json.effort(value))
             })
         },
     }

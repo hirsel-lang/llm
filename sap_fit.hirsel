@@ -700,8 +700,8 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
                     NAME
                 })?)
             } else if prose_name(mut fit, n.value, variant.name)? {
-                consider(mut selected, leaf(mut fit, n, QuotedText(string.from(variant.name)), 3,
-                    NAME)?)
+                consider(mut selected,
+                    leaf(mut fit, n, QuotedText(string.from(variant.name)), 3, NAME)?)
             }
             continue
         }

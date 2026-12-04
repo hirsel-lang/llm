@@ -202,8 +202,8 @@ pub fn usage() -> Usage {
 
 pub fn request(system: String, max_output: u64) -> Request {
     Request(system: string.from(system), messages: list.new(), tools: list.new(), choice: Auto,
-        max_output, temperature: None, reasoning: Off, stop: list.new(), cache: Cache(
-        marks: list.new(), ttl: Short, key: None, handle: None))
+        max_output, temperature: None, reasoning: Off, stop: list.new(),
+        cache: Cache(marks: list.new(), ttl: Short, key: None, handle: None))
 }
 
 pub fn user(text: String) -> Message {

@@ -174,9 +174,9 @@ fn last(current: Option[u64], new_value: Option[u64]) -> Option[u64] {
 
 pub fn merge_usage(current: Usage, update: Usage) -> Usage {
     Usage(input: last(current.input, update.input), output: last(current.output, update.output),
-        cache_read: last(current.cache_read, update.cache_read), cache_write: last(
-        current.cache_write, update.cache_write), reasoning: last(current.reasoning,
-        update.reasoning))
+        cache_read: last(current.cache_read, update.cache_read),
+        cache_write: last(current.cache_write, update.cache_write),
+        reasoning: last(current.reasoning, update.reasoning))
 }
 
 fn discard_incomplete(reason: StopReason) -> bool {

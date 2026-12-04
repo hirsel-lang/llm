@@ -10,8 +10,8 @@ fn emit(mut fit: Fitter, id: u64, mut out: String) -> Result[(), Refusal] {
     if shape <= 1 {
         let n = match fit.pieces[id] {
             Literal(value) => string.byte_len(value),
-            QuotedText(value) => int.saturating_add(2, int.saturating_mul(6u64, string.byte_len(
-                value))),
+            QuotedText(value) => int.saturating_add(2,
+                int.saturating_mul(6u64, string.byte_len(value))),
             _ => 0,
         }
         use_work(mut fit, n)?
@@ -200,8 +200,9 @@ fn aligned(plan: std.json.JsonPlan, input: String, l: Limits, mode: Mode, mut ou
                         } else {
                             let mut other = string.new()
                             emit(mut fit, trial.piece, mut other)?
-                            use_work(mut fit, int.saturating_add(string.byte_len(output),
-                                string.byte_len(other)))?
+                            use_work(mut fit,
+                                int.saturating_add(string.byte_len(output), string.byte_len(
+                                other)))?
                             trial.tied = output != other
                         }
                         if trial.tied {

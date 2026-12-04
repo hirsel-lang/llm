@@ -1110,8 +1110,8 @@ fn baml_streaming() -> Result[(), String] {
         "test_nested_pending_class_is_object_of_defaults", "{\"title\": \"hel", Partial, Pending,
         "[]", Some("/inner"), mut failures)
     record((std.codec.of() : std.codec.Codec[CorpusType84]), "test_nested_incomplete_class_streams",
-        "{\"title\": \"hello\", \"inner\": {\"data\": \"tes", Partial, Pending, "[]", Some(
-        "/inner/tags"), mut failures)
+        "{\"title\": \"hello\", \"inner\": {\"data\": \"tes", Partial, Pending, "[]",
+        Some("/inner/tags"), mut failures)
     record((std.codec.of() : std.codec.Codec[CorpusType86]),
         "test_nested_never_default_blocks_holder", "{\"title\": \"hel", Partial, Pending, "[]",
         None, mut failures)

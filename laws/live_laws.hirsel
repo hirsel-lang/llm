@@ -24,8 +24,8 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
         if let Complete = std.http1.request(request, mut head) {
             break
         }
-        let count = result.unwrap(host.recv_bounded(mut reader, mut request, 4096 - list.len(
-            request), Never))
+        let count = result.unwrap(
+            host.recv_bounded(mut reader, mut request, 4096 - list.len(request), Never))
         if count == 0 {
             return list.len(request) == 0
         }
@@ -35,8 +35,8 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
         let field = head.fields[i]
         if std.http1.equal_ascii(list.slice(request, field.name.start, field.name.end),
             b"content-length") {
-            body_length = result.unwrap(std.int.parse_decimal_span(request, field.value.start,
-                field.value.end, 4096))
+            body_length = result.unwrap(
+                std.int.parse_decimal_span(request, field.value.start, field.value.end, 4096))
         }
     }
     while list.len(request) < head.end + body_length {
@@ -68,8 +68,8 @@ fn text_event() -> Bytes {
 
 fn fixture(net: Net, clock: Clock, tasks: Tasks, pool: std.http_client.Pool, head: Bytes,
     body: Bytes, hold: bool) -> (std.http_client.Endpoint, Task[bool]) waits {
-    let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1),
-        port: 0), 8))
+    let (take listener, address) = result.unwrap(
+        host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
     let reply_head: Bytes = clone(head)
     let reply_body: Bytes = clone(body)
     let server = task.spawn(tasks, bytes 4194304, (take listener, clock, take reply_head,
@@ -307,8 +307,8 @@ fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] wait
     let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
         true)
     let (take arrived, take exposed): (Sender[()], Receiver[()]) = channel.new(1)
-    let running = task.spawn(tasks, bytes 4194304, Job(endpoint: take endpoint,
-        arrived: take arrived), run_cancellable)
+    let running = task.spawn(tasks, bytes 4194304,
+        Job(endpoint: take endpoint, arrived: take arrived), run_cancellable)
     if let Error(_) = channel.receive(exposed) {
         return Error("reader did not expose data before cancel")
     }
@@ -331,8 +331,8 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
-    let (take listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1),
-        port: 0), 8))
+    let (take listener, address) = result.unwrap(
+        host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
     let server = task.spawn(tasks, bytes 4194304, (take listener, time, stream_head(), text_event(),
         false), send_reply)
     let mut origin = string.from("https://llm.test:")

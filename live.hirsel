@@ -38,11 +38,11 @@ fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm
         if !std.http1.valid_field(string.as_bytes(header), string.as_bytes(content)) {
             return Error(Invalid("invalid HTTP field"))
         }
-        list.push(mut headers, std.http_client.Header(name: string.from(header), value: Public(
-            clone(string.as_bytes(content)))))
+        list.push(mut headers, std.http_client.Header(name: string.from(header),
+            value: Public(clone(string.as_bytes(content)))))
     }
-    list.push(mut headers, std.http_client.Header(name: "accept-encoding", value: Public(
-        b"identity")))
+    list.push(mut headers,
+        std.http_client.Header(name: "accept-encoding", value: Public(b"identity")))
     if let NoAuth = w.auth {
         if let Some(_) = key {
             return Error(Invalid("credential supplied for an unauthenticated request"))
@@ -61,8 +61,8 @@ fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm
         }
         // std sends a protected field only through a TLS output with a matching
         // destination grant. The opaque Endpoint carries the origin.
-        list.push(mut headers, std.http_client.Header(name: string.from(name), value: Protected(
-            take prefix, secret.share(credential))))
+        list.push(mut headers, std.http_client.Header(name: string.from(name),
+            value: Protected(take prefix, secret.share(credential))))
     }
     let mut body: List[std.http_client.Segment] = list.with_capacity(1)
     list.push(mut body, Plain(clone(w.body)))

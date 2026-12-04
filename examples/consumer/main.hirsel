@@ -38,8 +38,8 @@ pub fn main() -> Result[(), Exit] {
     }
     let mut request = llm.request("Call weather.", 64)
     list.push(mut request.messages, llm.user("Weather in Oslo?"))
-    list.push(mut request.tools, llm.ToolDef(name: "weather", description: "Weather for a city",
-        schema: take schema))
+    list.push(mut request.tools,
+        llm.ToolDef(name: "weather", description: "Weather for a city", schema: take schema))
     let route = llm.anthropic_target("claude-opus-4-6")
     let Ok(w) = llm.wire.build(route, request, Stream) else {
         return Error(Exit(status: 3))
