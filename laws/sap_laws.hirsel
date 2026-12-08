@@ -18,8 +18,13 @@ fn strict_json_is_fixed_point() -> Result[(), String] {
     let Ok(t) = sap.target(codec) else {
         return Error("schema refused")
     }
-    let Ok(format) = (std.json.interop() : Result[std.json.Format[Weather],
-        std.json.TypedError]) else {
+    let Ok(
+        format,
+    ) = (
+        std.json.interop(
+            std.json.IgnoreUnknown,
+        ) : Result[std.json.Format[Weather], std.json.TypedError]
+    ) else {
         return Error("std format refused")
     }
     for count in 0u64 .. 32 {

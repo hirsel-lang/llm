@@ -74,7 +74,8 @@ pub fn limits() -> Limits {
 
 pub fn target[T](c: std.codec.Codec[T]) -> Result[Target[T], Refusal] {
     let description = std.codec.describe(c) ?=> |_| Schema
-    let plan = std.json.prepare_schema(take description, Interop) ?=> Decode
+    let plan = std.json.prepare_schema(take description, External(std.json.IgnoreUnknown))
+        ?=> Decode
     for shape in plan.shapes {
         match shape {
             Outcome(_, _) => return Error(Schema),
