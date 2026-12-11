@@ -37,9 +37,12 @@ fn strict_json_is_fixed_point() -> Result[(), String] {
         let Ok(decoded) = sap.parse(t, raw, sap.limits()) else {
             return Error("canonical value refused")
         }
-        if decoded.cost != 0 || decoded.notes.bits != 0 || !decoded.complete ||
-            decoded.value.city != "Oslo" || decoded.value.count != count || decoded.value.unit !=
-            "C" {
+        if decoded.cost != 0
+            || decoded.notes.bits != 0
+            || !decoded.complete
+            || decoded.value.city != "Oslo"
+            || decoded.value.count != count
+            || decoded.value.unit != "C" {
             return Error("canonical value changed")
         }
     }
@@ -56,8 +59,11 @@ fn mutation_recovers_and_prefix_is_monotone() -> Result[(), String] {
     let Ok(decoded) = sap.parse(t, raw, sap.limits()) else {
         return Error("repair refused")
     }
-    if decoded.value.city != "Oslo" || decoded.value.count != 12 || decoded.value.unit != "C" ||
-        decoded.cost == 0 || decoded.notes.bits == 0 {
+    if decoded.value.city != "Oslo"
+        || decoded.value.count != 12
+        || decoded.value.unit != "C"
+        || decoded.cost == 0
+        || decoded.notes.bits == 0 {
         return Error("repair changed meaning or score")
     }
     let prefix = "{\"city\":\"Oslo\",\"count\":12"

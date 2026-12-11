@@ -40,8 +40,12 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     }
 }
 
-pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
-    llm.Error] {
+pub fn whole(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     match t.api {
         Anthropic => anthropic.whole(t, body, b, mut out),
         OpenAiResponses => openai_responses.whole(t, body, b, mut out),
@@ -50,8 +54,12 @@ pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]
     }
 }
 
-pub fn classify(api: llm.Api, status: u16, headers: List[(String, String)], body: Bytes) ->
-    llm.Error {
+pub fn classify(
+    api: llm.Api,
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+) -> llm.Error {
     match api {
         Anthropic => anthropic.classify(status, headers, body),
         OpenAiResponses => openai_responses.classify(status, headers, body),
@@ -61,8 +69,13 @@ pub fn classify(api: llm.Api, status: u16, headers: List[(String, String)], body
 }
 
 /// Interpret HTTP-date Retry-After against the caller's wall-time sample.
-pub fn classify_at(api: llm.Api, status: u16, headers: List[(String, String)], body: Bytes,
-    wall_ms: Option[u64]) -> llm.Error {
+pub fn classify_at(
+    api: llm.Api,
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    wall_ms: Option[u64],
+) -> llm.Error {
     let Some(delay) = retry_hint.from_headers(headers, wall_ms) else {
         return classify(api, status, headers, body)
     }

@@ -1,3 +1,5 @@
+//! Low-level JSON field extraction helpers for decoding LLM API responses.
+
 pub fn field(doc: std.json.Json, name: String) -> Option[View[std.json.Json]] in doc {
     let Obj(members) = doc else {
         return None
@@ -23,8 +25,11 @@ pub fn flag(doc: std.json.Json, key: String) -> bool {
     }
 }
 
-pub fn text_required(doc: std.json.Json, key: String, offset: u64) -> Result[View[String],
-    llm.Error] in doc {
+pub fn text_required(
+    doc: std.json.Json,
+    key: String,
+    offset: u64,
+) -> Result[View[String], llm.Error] in doc {
     let Some(content) = value(doc, key) else {
         return Error(Parse(offset))
     }
@@ -61,12 +66,15 @@ pub fn seal(t: llm.Target, token: String) -> llm.Seal {
 }
 
 pub fn error(status: u16, code: String, retry: Option[u64]) -> llm.Error {
-    if status == 401 || status == 403 || code == "authentication_error" || code ==
-        "permission_error" {
+    if status == 401
+        || status == 403
+        || code == "authentication_error"
+        || code == "permission_error" {
         return Auth(status)
     }
-    if code == "context_length_exceeded" || code == "context_window_exceeded" || code ==
-        "prompt_too_long" {
+    if code == "context_length_exceeded"
+        || code == "context_window_exceeded"
+        || code == "prompt_too_long" {
         return ContextLength
     }
     if status == 429 || code == "rate_limit_error" {
@@ -93,8 +101,11 @@ fn zero(count: Option[u64]) -> u64 {
     }
 }
 
-pub fn optional_text(doc: std.json.Json, key: String, at: u64) -> Result[Option[View[String]],
-    llm.Error] in doc {
+pub fn optional_text(
+    doc: std.json.Json,
+    key: String,
+    at: u64,
+) -> Result[Option[View[String]], llm.Error] in doc {
     match field(doc, key) {
         None => Ok(None),
         Some(Null) => Ok(None),
@@ -136,8 +147,13 @@ pub fn openai_usage(doc: std.json.Json, chat: bool) -> llm.Usage {
         Some(details) => number(details, "reasoning_tokens"),
         None => None,
     }
-    llm.Usage(input: number(doc, input_key), output: number(doc, output_key), cache_read: cached,
-        cache_write: None, reasoning)
+    llm.Usage(
+        input: number(doc, input_key),
+        output: number(doc, output_key),
+        cache_read: cached,
+        cache_write: None,
+        reasoning,
+    )
 }
 
 pub fn without_cache(raw: llm.Usage, at: u64) -> Result[llm.Usage, llm.Error] {

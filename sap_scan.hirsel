@@ -95,8 +95,18 @@ fn trim_end(raw: Bytes, lo: u64, hi: u64) -> u64 {
 }
 
 fn node(raw: Bytes, lo: u64, token: Token, closed: bool) -> Node {
-    Node(token, lo, hi: lo, key: None, first: None, next: None, closed, cost: 0, notes: 0,
-        value: "")
+    Node(
+        token,
+        lo,
+        hi: lo,
+        key: None,
+        first: None,
+        next: None,
+        closed,
+        cost: 0,
+        notes: 0,
+        value: "",
+    )
 }
 
 fn mark(mut entry: Node, flag: u64) {
@@ -127,16 +137,23 @@ fn literal_end(raw: Bytes, c: u64, end: u64) -> bool {
         return true
     }
     let byte = raw[c]
-    space(byte) || byte == b',' || byte == b']' || byte == b'}' || byte == b'/' && (at(raw, c +
-        1) == b'/' || at(raw, c + 1) == b'*')
+    space(byte)
+        || byte == b','
+        || byte == b']'
+        || byte == b'}'
+        || byte == b'/' && (at(raw, c + 1) == b'/' || at(raw, c + 1) == b'*')
 }
 
 fn read_bare(source: String, raw: Bytes, mut pos: u64, end: u64) -> Node {
     let start = pos
     while pos < end {
         let c = raw[pos]
-        if c == b',' || c == b'}' || c == b']' || c == b'\n' || c == b'\r' || c == b'/' && (at(raw,
-            pos + 1) == b'/' || at(raw, pos + 1) == b'*') {
+        if c == b','
+            || c == b'}'
+            || c == b']'
+            || c == b'\n'
+            || c == b'\r'
+            || c == b'/' && (at(raw, pos + 1) == b'/' || at(raw, pos + 1) == b'*') {
             break
         }
         // A following member with an explicit colon starts a new value.
@@ -149,13 +166,22 @@ fn read_bare(source: String, raw: Bytes, mut pos: u64, end: u64) -> Node {
             while probe < end && (raw[probe] == b' ' || raw[probe] == b'\t') {
                 probe += 1
             }
-            if probe < end && (raw[probe] == b'"' || raw[probe] == b'\'' || raw[probe] == b'{' ||
-                raw[probe] == b'[') {
+            if probe < end
+                && (
+                    raw[probe] == b'"'
+                        || raw[probe] == b'\''
+                        || raw[probe] == b'{'
+                        || raw[probe] == b'['
+                ) {
                 break
             }
             if probe < end && std.int.is_ascii_alpha(raw[probe]) {
-                while probe < end && (std.int.is_ascii_alpha(raw[probe]) || std.int.is_ascii_digit(
-                    raw[probe]) || raw[probe] == b'_') {
+                while probe < end
+                    && (
+                        std.int.is_ascii_alpha(raw[probe])
+                            || std.int.is_ascii_digit(raw[probe])
+                            || raw[probe] == b'_'
+                    ) {
                     probe += 1
                 }
                 if probe < end && raw[probe] == b':' {
@@ -178,8 +204,18 @@ fn read_bare(source: String, raw: Bytes, mut pos: u64, end: u64) -> Node {
     } else {
         Bare
     }
-    Node(token, lo: start, hi: pos, key: None, first: None, next: None,
-        closed: literal_end(raw, hi, end) && hi < end, cost: 0, notes: 0, value: string.from(text))
+    Node(
+        token,
+        lo: start,
+        hi: pos,
+        key: None,
+        first: None,
+        next: None,
+        closed: literal_end(raw, hi, end) && hi < end,
+        cost: 0,
+        notes: 0,
+        value: string.from(text),
+    )
 }
 
 fn number(text: String) -> bool {
@@ -197,16 +233,31 @@ fn number(text: String) -> bool {
     }
 }
 
-fn read_key(source: String, raw: Bytes, mut pos: u64, end: u64, mut arena: Arena) -> Result[Node,
-    Refusal] {
+fn read_key(
+    source: String,
+    raw: Bytes,
+    mut pos: u64,
+    end: u64,
+    mut arena: Arena,
+) -> Result[Node, Refusal] {
     if at(raw, pos) == b'"' || at(raw, pos) == b'\'' {
         return read_quoted(source, raw, mut pos, end, true, mut arena)
     }
     let start = pos
     while pos < end {
         let c = raw[pos]
-        if c == b':' || c == b',' || c == b'}' || c == b']' || c == b'{' || c == b'[' || c ==
-            b'\r' || c == b'\n' || c == b'"' || c == b'\'' || c == b'#' || c == b'/' {
+        if c == b':'
+            || c == b','
+            || c == b'}'
+            || c == b']'
+            || c == b'{'
+            || c == b'['
+            || c == b'\r'
+            || c == b'\n'
+            || c == b'"'
+            || c == b'\''
+            || c == b'#'
+            || c == b'/' {
             break
         }
         pos += 1
@@ -234,13 +285,23 @@ fn can_close(raw: Bytes, after: u64, end: u64, is_key: bool) -> bool {
         return true
     }
     let c = raw[pos]
-    if c == b',' || c == b'}' || c == b']' || c == b'/' || c == b'"' || c == b'\'' || c == b'{' ||
-        c == b'[' {
+    if c == b','
+        || c == b'}'
+        || c == b']'
+        || c == b'/'
+        || c == b'"'
+        || c == b'\''
+        || c == b'{'
+        || c == b'[' {
         return true
     }
     if pos > after && std.int.is_ascii_alpha(c) {
-        while pos < end && (std.int.is_ascii_alpha(raw[pos]) || std.int.is_ascii_digit(raw[pos]) ||
-            raw[pos] == b'_') {
+        while pos < end
+            && (
+                std.int.is_ascii_alpha(raw[pos])
+                    || std.int.is_ascii_digit(raw[pos])
+                    || raw[pos] == b'_'
+            ) {
             pos += 1
         }
         return pos < end && raw[pos] == b':'
@@ -248,8 +309,14 @@ fn can_close(raw: Bytes, after: u64, end: u64, is_key: bool) -> bool {
     false
 }
 
-fn read_quoted(source: String, raw: Bytes, mut pos: u64, end: u64, is_key: bool,
-    mut arena: Arena) -> Result[Node, Refusal] {
+fn read_quoted(
+    source: String,
+    raw: Bytes,
+    mut pos: u64,
+    end: u64,
+    is_key: bool,
+    mut arena: Arena,
+) -> Result[Node, Refusal] {
     let start = pos
     let quote = raw[pos]
     let mut item = node(raw, start, Quoted, false)
@@ -273,8 +340,15 @@ fn read_quoted(source: String, raw: Bytes, mut pos: u64, end: u64, is_key: bool,
             let next = raw[pos + 1]
             if next == b'\'' && quote == b'\'' {
                 string.push(mut escaped, "'")
-            } else if next == b'"' || next == b'\\' || next == b'/' || next == b'b' || next ==
-                b'f' || next == b'n' || next == b'r' || next == b't' || next == b'u' {
+            } else if next == b'"'
+                || next == b'\\'
+                || next == b'/'
+                || next == b'b'
+                || next == b'f'
+                || next == b'n'
+                || next == b'r'
+                || next == b't'
+                || next == b'u' {
                 string.push(mut escaped, string.slice(source, pos, pos + 2))
             } else {
                 string.push(mut escaped, "\\\\")
@@ -335,8 +409,16 @@ fn comment(raw: Bytes, mut pos: u64, end: u64) {
     }
 }
 
-fn push_value(source: String, raw: Bytes, mut pos: u64, end: u64, l: Limits, mut arena: Arena,
-    mut stack: List[Frame], take key: Option[String]) -> Result[u64, Refusal] {
+fn push_value(
+    source: String,
+    raw: Bytes,
+    mut pos: u64,
+    end: u64,
+    l: Limits,
+    mut arena: Arena,
+    mut stack: List[Frame],
+    take key: Option[String],
+) -> Result[u64, Refusal] {
     let start = pos
     let c = raw[pos]
     let compound = c == b'{' || c == b'['
@@ -345,11 +427,16 @@ fn push_value(source: String, raw: Bytes, mut pos: u64, end: u64, l: Limits, mut
             return Error(Limit(Depth))
         }
         pos += 1
-        node(raw, start, if c == b'{' {
-            ObjectNode
-        } else {
-            ArrayNode
-        }, false)
+        node(
+            raw,
+            start,
+            if c == b'{' {
+                ObjectNode
+            } else {
+                ArrayNode
+            },
+            false,
+        )
     } else if c == b'"' || c == b'\'' {
         read_quoted(source, raw, mut pos, end, false, mut arena)?
     } else {
@@ -374,17 +461,32 @@ fn push_value(source: String, raw: Bytes, mut pos: u64, end: u64, l: Limits, mut
         stack[depth - 1].comma = false
     }
     if compound {
-        list.push(mut stack, Frame(node: id, last: None, key: None, stage: if c == b'{' {
-            KeyOrEnd
-        } else {
-            ElementOrEnd
-        }, comma: false))
+        list.push(
+            mut stack,
+            Frame(
+                node: id,
+                last: None,
+                key: None,
+                stage: if c == b'{' {
+                    KeyOrEnd
+                } else {
+                    ElementOrEnd
+                },
+                comma: false,
+            ),
+        )
     }
     Ok(id)
 }
 
-fn candidate(source: String, raw: Bytes, mut pos: u64, end: u64, l: Limits, mut arena: Arena) ->
-    Result[u64, Refusal] {
+fn candidate(
+    source: String,
+    raw: Bytes,
+    mut pos: u64,
+    end: u64,
+    l: Limits,
+    mut arena: Arena,
+) -> Result[u64, Refusal] {
     let mut stack: List[Frame] = list.new()
     let root = push_value(source, raw, mut pos, end, l, mut arena, mut stack, None)?
     while pos < end && list.len(stack) != 0 {
@@ -556,9 +658,13 @@ fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[A
         return Error(Empty)
     }
     let b = input[first]
-    let primitive = b == b'"' || b == b'\'' || b == b'-' || std.int.is_ascii_digit(b) ||
-        string.slice(source, first, end) == "true" || string.slice(source, first, end) == "false" ||
-        string.slice(source, first, end) == "null"
+    let primitive = b == b'"'
+        || b == b'\''
+        || b == b'-'
+        || std.int.is_ascii_digit(b)
+        || string.slice(source, first, end) == "true"
+        || string.slice(source, first, end) == "false"
+        || string.slice(source, first, end) == "null"
     if primitive || b == b'{' || b == b'[' {
         let start = list.len(arena.nodes)
         match candidate(source, input, mut pos, n, l, mut arena) {
@@ -648,11 +754,16 @@ fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[A
         }
     }
     if raw_root || list.len(arena.choices) == 0 {
-        let mut fallback = node(input, first, if raw_root {
-            RawText
-        } else {
-            Bare
-        }, false)
+        let mut fallback = node(
+            input,
+            first,
+            if raw_root {
+                RawText
+            } else {
+                Bare
+            },
+            false,
+        )
         fallback.hi = end
         fallback.value = if raw_root {
             string.from(source)
@@ -660,11 +771,16 @@ fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[A
             string.from(string.slice(source, first, end))
         }
         let id = append(mut arena, l, take fallback)?
-        choose(mut arena, l, id, if raw_root {
-            2
-        } else {
-            0
-        })?
+        choose(
+            mut arena,
+            l,
+            id,
+            if raw_root {
+                2
+            } else {
+                0
+            },
+        )?
     }
     Ok(take arena)
 }

@@ -1,3 +1,5 @@
+//! OpenAI Responses API request encoding and streaming event decoder.
+
 type Kind: key = MessageItem | ReasoningOutput | FunctionItem
 
 type PartKind: key = Plain | RefusalPart | Summary
@@ -39,8 +41,16 @@ pub opaque type Decoder: send {
 }
 
 fn state(b: llm.Bounds) -> State {
-    State(b, items: list.new(), ids: map.new(), call_ids: map.new(), blocks: 0, text_bytes: 0,
-        counts: llm.usage(), terminal: false)
+    State(
+        b,
+        items: list.new(),
+        ids: map.new(),
+        call_ids: map.new(),
+        blocks: 0,
+        text_bytes: 0,
+        counts: llm.usage(),
+        terminal: false,
+    )
 }
 
 pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
@@ -78,8 +88,13 @@ fn kind_of(doc: std.json.Json, at: u64) -> Result[Kind, llm.Error] {
     Error(Unsupported(Replay))
 }
 
-fn add(mut progress: State, public_index: u64, doc: std.json.Json, at: u64, mut out: List[
-    llm.Event]) -> Result[(), llm.Error] {
+fn add(
+    mut progress: State,
+    public_index: u64,
+    doc: std.json.Json,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if public_index != list.len(progress.items) {
         return Error(Parse(at))
     }
@@ -92,8 +107,18 @@ fn add(mut progress: State, public_index: u64, doc: std.json.Json, at: u64, mut 
         return Error(Parse(at))
     }
     reserve(mut progress, string.byte_len(id))?
-    let mut item = Item(id: string.from(id), kind, block: 0, parts: list.new(), call_id: "",
-        name: "", args: "", encrypted: None, accounted: false, ended: false)
+    let mut item = Item(
+        id: string.from(id),
+        kind,
+        block: 0,
+        parts: list.new(),
+        call_id: "",
+        name: "",
+        args: "",
+        encrypted: None,
+        accounted: false,
+        ended: false,
+    )
     if kind == FunctionItem {
         let call_id = response_json.text_required(doc, "call_id", at)?
         let name = response_json.text_required(doc, "name", at)?
@@ -119,8 +144,12 @@ fn add(mut progress: State, public_index: u64, doc: std.json.Json, at: u64, mut 
     Ok(())
 }
 
-fn extend_args(mut progress: State, item: u64, content: String, mut out: List[llm.Event]) -> Result[
-    (), llm.Error] {
+fn extend_args(
+    mut progress: State,
+    item: u64,
+    content: String,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let current = string.byte_len(progress.items[item].args)
     if string.byte_len(content) > progress.b.args_bytes - current {
         return Error(TooLarge(ArgsBytes))
@@ -132,8 +161,13 @@ fn extend_args(mut progress: State, item: u64, content: String, mut out: List[ll
     Ok(())
 }
 
-fn args_snapshot(mut progress: State, item: u64, full: String, at: u64, mut out: List[llm.Event]) ->
-    Result[(), llm.Error] {
+fn args_snapshot(
+    mut progress: State,
+    item: u64,
+    full: String,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let consumed = {
         let current = view progress.items[item].args
         if !std.string.starts_with(full, current) {
@@ -147,8 +181,16 @@ fn args_snapshot(mut progress: State, item: u64, full: String, at: u64, mut out:
     extend_args(mut progress, item, string.slice(full, consumed, string.byte_len(full)), mut out)
 }
 
-fn extend_part(mut progress: State, item: u64, number: u64, kind: PartKind, fragment: String,
-    is_snapshot: bool, at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn extend_part(
+    mut progress: State,
+    item: u64,
+    number: u64,
+    kind: PartKind,
+    fragment: String,
+    is_snapshot: bool,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let count = list.len(progress.items[item].parts)
     if number > count {
         return Error(Parse(at))
@@ -191,11 +233,14 @@ fn extend_part(mut progress: State, item: u64, number: u64, kind: PartKind, frag
     }
     let suffix = string.slice(fragment, start, string.byte_len(fragment))
     let size = string.byte_len(suffix)
-    reserve(mut progress, if kind == Summary {
-        int.saturating_add(size, size)
-    } else {
-        size
-    })?
+    reserve(
+        mut progress,
+        if kind == Summary {
+            int.saturating_add(size, size)
+        } else {
+            size
+        },
+    )?
     string.push(mut progress.items[item].parts[number].data, suffix)
     if size != 0 || number == count && kind != Summary {
         let event: llm.Event = match kind {
@@ -208,8 +253,14 @@ fn extend_part(mut progress: State, item: u64, number: u64, kind: PartKind, frag
     Ok(())
 }
 
-fn parts_snapshot(mut progress: State, item: u64, grouped: std.json.Json, summary: bool, at: u64,
-    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn parts_snapshot(
+    mut progress: State,
+    item: u64,
+    grouped: std.json.Json,
+    summary: bool,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let Arr(parts) = grouped else {
         return Error(Parse(at))
     }
@@ -240,8 +291,14 @@ fn parts_snapshot(mut progress: State, item: u64, grouped: std.json.Json, summar
     Ok(())
 }
 
-fn account_reasoning(t: llm.Target, mut progress: State, item: u64, doc: std.json.Json, at: u64,
-    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn account_reasoning(
+    t: llm.Target,
+    mut progress: State,
+    item: u64,
+    doc: std.json.Json,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if let Some(token) = response_json.optional_text(doc, "encrypted_content", at)? {
         let previous = {
             if let Some(existing) = progress.items[item].encrypted {
@@ -254,8 +311,10 @@ fn account_reasoning(t: llm.Target, mut progress: State, item: u64, doc: std.jso
             }
         }
         if !previous {
-            reserve(mut progress,
-                int.saturating_add(string.byte_len(t.model), string.byte_len(token)))?
+            reserve(
+                mut progress,
+                int.saturating_add(string.byte_len(t.model), string.byte_len(token)),
+            )?
             progress.items[item].encrypted = Some(string.from(token))
             list.push(mut out, Seal(progress.items[item].block, response_json.seal(t, token)))
         }
@@ -274,8 +333,16 @@ fn account_reasoning(t: llm.Target, mut progress: State, item: u64, doc: std.jso
     Ok(())
 }
 
-fn snapshot(t: llm.Target, mut progress: State, item: u64, doc: std.json.Json, finish_item: bool,
-    partial_item: bool, at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn snapshot(
+    t: llm.Target,
+    mut progress: State,
+    item: u64,
+    doc: std.json.Json,
+    finish_item: bool,
+    partial_item: bool,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let id = response_json.text_required(doc, "id", at)?
     let kind = kind_of(doc, at)?
     if progress.items[item].id != id || progress.items[item].kind != kind {
@@ -337,8 +404,13 @@ fn incomplete_reason(doc: std.json.Json, at: u64) -> Result[llm.StopReason, llm.
     Ok(Other(string.from(reason)))
 }
 
-fn final_response(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut out: List[
-    llm.Event]) -> Result[(), llm.Error] {
+fn final_response(
+    t: llm.Target,
+    mut progress: State,
+    doc: std.json.Json,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let status = response_json.text_required(doc, "status", at)?
     if status == "failed" {
         return Error(response_json.openai_error(doc, 200, None))
@@ -365,8 +437,8 @@ fn final_response(t: llm.Target, mut progress: State, doc: std.json.Json, at: u6
         index += 1
     }
     if let Some(counts) = response_json.field(doc, "usage") {
-        progress.counts = llm.merge_usage(progress.counts,
-            response_json.openai_usage(counts, false))
+        progress
+            .counts = llm.merge_usage(progress.counts, response_json.openai_usage(counts, false))
     }
     let mut refusal = false
     for item in progress.items {
@@ -415,8 +487,14 @@ fn existing_item(progress: State, doc: std.json.Json, at: u64) -> Result[u64, ll
     Ok(index)
 }
 
-fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, name: String, at: u64,
-    mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn reduce(
+    t: llm.Target,
+    mut progress: State,
+    doc: std.json.Json,
+    name: String,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let typ = response_json.text_required(doc, "type", at)?
     if name != "message" && name != typ {
         return Error(Parse(at))
@@ -458,8 +536,8 @@ fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, name: String, 
         }
         return snapshot(t, mut progress, index, item, ended, false, at, mut out)
     }
-    if typ == "response.function_call_arguments.delta" || typ ==
-        "response.function_call_arguments.done" {
+    if typ == "response.function_call_arguments.delta"
+        || typ == "response.function_call_arguments.done" {
         let index = existing_item(progress, doc, at)?
         if progress.items[index].kind != FunctionItem || progress.items[index].ended {
             return Error(Parse(at))
@@ -512,22 +590,30 @@ fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, name: String, 
     extend_part(mut progress, index, number, kind, content, !delta, at, mut out)
 }
 
-fn accept(t: llm.Target, mut parser: framing.Decoder, mut progress: State, input: Bytes,
-    mut out: List[llm.Event]) -> Result[(), llm.Error] {
-    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, at: u64) -> Result[bool,
-        llm.Error] {
-        if frame.data == "[DONE]" {
-            return Ok(false)
-        }
-        region arena {
-            let Ok(doc) = std.json.parse(arena, frame.data) else {
-                return Error(Parse(at))
+fn accept(
+    t: llm.Target,
+    mut parser: framing.Decoder,
+    mut progress: State,
+    input: Bytes,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    framing.drive(
+        mut parser,
+        input,
+        scoped fn(frame: framing.Frame, at: u64) -> Result[bool, llm.Error] {
+            if frame.data == "[DONE]" {
+                return Ok(false)
             }
-            response_json.check(doc, at)?
-            reduce(t, mut progress, doc, frame.name, at, mut out)?
-        }
-        Ok(progress.terminal)
-    })
+            region arena {
+                let Ok(doc) = std.json.parse(arena, frame.data) else {
+                    return Error(Parse(at))
+                }
+                response_json.check(doc, at)?
+                reduce(t, mut progress, doc, frame.name, at, mut out)?
+            }
+            Ok(progress.terminal)
+        },
+    )
 }
 
 pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
@@ -541,8 +627,12 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     framing.finish(mut d.sse)
 }
 
-pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
-    llm.Error] {
+pub fn whole(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if list.len(body) > b.response_bytes {
         return Error(TooLarge(ResponseBytes))
     }

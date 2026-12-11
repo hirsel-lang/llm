@@ -192,8 +192,15 @@ pub type Wire: send {
 }
 
 pub fn bounds() -> Bounds {
-    Bounds(chunk_bytes: 16384, event_bytes: 1048576, response_bytes: 33554432, text_bytes: 8388608,
-        args_bytes: 1048576, blocks: 256, error_bytes: 65536)
+    Bounds(
+        chunk_bytes: 16384,
+        event_bytes: 1048576,
+        response_bytes: 33554432,
+        text_bytes: 8388608,
+        args_bytes: 1048576,
+        blocks: 256,
+        error_bytes: 65536,
+    )
 }
 
 pub fn usage() -> Usage {
@@ -201,9 +208,17 @@ pub fn usage() -> Usage {
 }
 
 pub fn request(system: String, max_output: u64) -> Request {
-    Request(system: string.from(system), messages: list.new(), tools: list.new(), choice: Auto,
-        max_output, temperature: None, reasoning: Off, stop: list.new(),
-        cache: Cache(marks: list.new(), ttl: Short, key: None, handle: None))
+    Request(
+        system: string.from(system),
+        messages: list.new(),
+        tools: list.new(),
+        choice: Auto,
+        max_output,
+        temperature: None,
+        reasoning: Off,
+        stop: list.new(),
+        cache: Cache(marks: list.new(), ttl: Short, key: None, handle: None),
+    )
 }
 
 pub fn user(text: String) -> Message {
@@ -213,9 +228,19 @@ pub fn user(text: String) -> Message {
 }
 
 fn target(api: Api, model: String, base_path: String, take auth: Auth) -> Target {
-    Target(api, model: string.from(model), base_path: string.from(base_path), auth: take auth,
-        chat: ChatDialect(done: Marker, max_tokens_field: "max_completion_tokens",
-        reasoning_field: None, stream_usage: true), extra: list.new())
+    Target(
+        api,
+        model: string.from(model),
+        base_path: string.from(base_path),
+        auth: take auth,
+        chat: ChatDialect(
+            done: Marker,
+            max_tokens_field: "max_completion_tokens",
+            reasoning_field: None,
+            stream_usage: true,
+        ),
+        extra: list.new(),
+    )
 }
 
 pub fn anthropic_target(model: String) -> Target {

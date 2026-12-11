@@ -21,8 +21,16 @@ type Progress: send {
 }
 
 fn progress(b: llm.Bounds) -> Progress {
-    Progress(b, blocks: list.new(), ids: map.new(), text_bytes: 0, counts: llm.usage(), stop: None,
-        started: false, terminal: false)
+    Progress(
+        b,
+        blocks: list.new(),
+        ids: map.new(),
+        text_bytes: 0,
+        counts: llm.usage(),
+        stop: None,
+        started: false,
+        terminal: false,
+    )
 }
 
 pub opaque type Decoder: send {
@@ -52,10 +60,13 @@ fn reason(value: String) -> llm.StopReason {
 }
 
 fn usage_snapshot(doc: std.json.Json) -> llm.Usage {
-    llm.Usage(input: response_json.number(doc, "input_tokens"),
+    llm.Usage(
+        input: response_json.number(doc, "input_tokens"),
         output: response_json.number(doc, "output_tokens"),
         cache_read: response_json.number(doc, "cache_read_input_tokens"),
-        cache_write: response_json.number(doc, "cache_creation_input_tokens"), reasoning: None)
+        cache_write: response_json.number(doc, "cache_creation_input_tokens"),
+        reasoning: None,
+    )
 }
 
 fn update_usage(mut state: Progress, doc: std.json.Json) {
@@ -72,8 +83,13 @@ fn charge_text(mut state: Progress, n: u64) -> Result[(), llm.Error] {
     Ok(())
 }
 
-fn emit_text(mut state: Progress, index: u64, content_kind: Kind, text_value: String,
-    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+fn emit_text(
+    mut state: Progress,
+    index: u64,
+    content_kind: Kind,
+    text_value: String,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
     charge_text(mut state, string.byte_len(text_value))?
     let event: llm.Event = if content_kind == PlainText {
         TextDelta(index, string.from(text_value))
@@ -84,8 +100,14 @@ fn emit_text(mut state: Progress, index: u64, content_kind: Kind, text_value: St
     Ok(())
 }
 
-fn begin(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at: u64,
-    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+fn begin(
+    t: llm.Target,
+    mut state: Progress,
+    index: u64,
+    doc: std.json.Json,
+    at: u64,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
     if index != list.len(state.blocks) {
         return Error(Parse(at))
     }
@@ -93,8 +115,14 @@ fn begin(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at:
         return Error(TooLarge(Blocks))
     }
     let kind_name = response_json.text_required(doc, "type", at)?
-    let mut slot = Content(kind: PlainText, closed: false, arguments: 0, initial: None,
-        signature: "", signed: false)
+    let mut slot = Content(
+        kind: PlainText,
+        closed: false,
+        arguments: 0,
+        initial: None,
+        signature: "",
+        signed: false,
+    )
     if kind_name == "text" {
         let part = response_json.text_required(doc, "text", at)?
         emit_text(mut state, index, PlainText, part, mut events)?
@@ -108,8 +136,10 @@ fn begin(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at:
     } else if kind_name == "redacted_thinking" {
         slot.kind = Redacted
         let token = response_json.text_required(doc, "data", at)?
-        charge_text(mut state, int.saturating_add(string.byte_len(t.model), string.byte_len(
-            token)))?
+        charge_text(
+            mut state,
+            int.saturating_add(string.byte_len(t.model), string.byte_len(token)),
+        )?
         list.push(mut events, RedactedThinking(index, response_json.seal(t, token)))
     } else if kind_name == "tool_use" {
         slot.kind = Tool
@@ -141,8 +171,12 @@ fn begin(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at:
     Ok(())
 }
 
-fn set_signature(t: llm.Target, mut state: Progress, mut slot: Content, token: String) -> Result[(),
-    llm.Error] {
+fn set_signature(
+    t: llm.Target,
+    mut state: Progress,
+    mut slot: Content,
+    token: String,
+) -> Result[(), llm.Error] {
     let overhead = if slot.signed {
         0u64
     } else {
@@ -154,8 +188,14 @@ fn set_signature(t: llm.Target, mut state: Progress, mut slot: Content, token: S
     Ok(())
 }
 
-fn delta(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at: u64,
-    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+fn delta(
+    t: llm.Target,
+    mut state: Progress,
+    index: u64,
+    doc: std.json.Json,
+    at: u64,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
     if index >= list.len(state.blocks) || state.blocks[index].closed {
         return Error(Parse(at))
     }
@@ -209,15 +249,22 @@ fn delta(t: llm.Target, mut state: Progress, index: u64, doc: std.json.Json, at:
     Ok(())
 }
 
-fn close(t: llm.Target, mut state: Progress, index: u64, at: u64, mut events: List[llm.Event]) ->
-    Result[(), llm.Error] {
+fn close(
+    t: llm.Target,
+    mut state: Progress,
+    index: u64,
+    at: u64,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
     if index >= list.len(state.blocks) || state.blocks[index].closed {
         return Error(Parse(at))
     }
     if state.blocks[index].kind == ThoughtText && state.blocks[index].signed {
         let token = replace(mut state.blocks[index].signature, "")
-        list.push(mut events,
-            Seal(index, llm.Seal(api: t.api, model: string.from(t.model), token: take token)))
+        list.push(
+            mut events,
+            Seal(index, llm.Seal(api: t.api, model: string.from(t.model), token: take token)),
+        )
     }
     if state.blocks[index].kind == Tool {
         if let Some(take initial) = replace(mut state.blocks[index].initial, None) {
@@ -264,8 +311,14 @@ fn provider_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Er
     response_json.error(status, "", retry)
 }
 
-fn reduce(t: llm.Target, mut state: Progress, doc: std.json.Json, event_name: String, at: u64,
-    mut events: List[llm.Event]) -> Result[(), llm.Error] {
+fn reduce(
+    t: llm.Target,
+    mut state: Progress,
+    doc: std.json.Json,
+    event_name: String,
+    at: u64,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
     let kind = response_json.text_required(doc, "type", at)?
     if event_name != "message" && kind != event_name {
         return Error(Parse(at))
@@ -332,8 +385,13 @@ fn reduce(t: llm.Target, mut state: Progress, doc: std.json.Json, event_name: St
     Ok(())
 }
 
-fn consume(t: llm.Target, mut state: Progress, frame: framing.Frame, at: u64, mut events: List[
-    llm.Event]) -> Result[(), llm.Error] {
+fn consume(
+    t: llm.Target,
+    mut state: Progress,
+    frame: framing.Frame,
+    at: u64,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
     region arena {
         let Ok(doc) = std.json.parse(arena, frame.data) else {
             return Error(Parse(at))
@@ -347,13 +405,21 @@ pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[()
     accept(d.target, mut d.sse, mut d.state, input, mut out)
 }
 
-fn accept(target: llm.Target, mut parser: framing.Decoder, mut state: Progress, input: Bytes,
-    mut events: List[llm.Event]) -> Result[(), llm.Error] {
-    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, offset: u64) -> Result[bool,
-        llm.Error] {
-        consume(target, mut state, frame, offset, mut events)?
-        Ok(state.terminal)
-    })
+fn accept(
+    target: llm.Target,
+    mut parser: framing.Decoder,
+    mut state: Progress,
+    input: Bytes,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
+    framing.drive(
+        mut parser,
+        input,
+        scoped fn(frame: framing.Frame, offset: u64) -> Result[bool, llm.Error] {
+            consume(target, mut state, frame, offset, mut events)?
+            Ok(state.terminal)
+        },
+    )
 }
 
 pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {
@@ -363,8 +429,12 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     framing.finish(mut d.sse)
 }
 
-pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
-    llm.Error] {
+pub fn whole(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if list.len(body) > b.response_bytes {
         return Error(TooLarge(ResponseBytes))
     }

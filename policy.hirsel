@@ -1,3 +1,5 @@
+//! Retry, backoff jitter, and rate-limit policy helpers for LLM requests.
+
 /// How a backoff delay is randomized: not at all, uniformly in `[0, delay]`, or uniformly in
 /// `[delay / 2, delay]`.
 pub type Jitter: send = Exact | Full | Equal
@@ -24,8 +26,14 @@ const NO_LIMIT_MS: u64 = 18446744073709551615
 
 /// Waits `base_ms` at every attempt.
 pub fn fixed_backoff(base_ms: u64) -> Backoff {
-    Backoff(base_ms, cap_ms: NO_LIMIT_MS, doubles: false, jitter: Exact, max_attempts: None,
-        deadline_ms: None)
+    Backoff(
+        base_ms,
+        cap_ms: NO_LIMIT_MS,
+        doubles: false,
+        jitter: Exact,
+        max_attempts: None,
+        deadline_ms: None,
+    )
 }
 
 /// Doubles `base_ms` on each attempt up to `cap_ms`.
@@ -113,8 +121,14 @@ fn hint(issue: llm.Error) -> u64 {
     }
 }
 
-pub fn delay_ms(p: Retry, issue: llm.Error, attempts_started: u64, now_ms: u64, left_ms: u64,
-    mut rng: std.rand.Pcg) -> Option[u64] {
+pub fn delay_ms(
+    p: Retry,
+    issue: llm.Error,
+    attempts_started: u64,
+    now_ms: u64,
+    left_ms: u64,
+    mut rng: std.rand.Pcg,
+) -> Option[u64] {
     if !retryable(issue) || attempts_started == 0 {
         return None
     }
@@ -171,9 +185,15 @@ fn retry_is_bounded(p: Retry) -> bool {
     false
 }
 
-pub fn stream(clock: Clock, plan: Plan, mut rng: std.rand.Pcg, request: llm.Request,
-    bounds: llm.Bounds, deadline_ns: u64, on: scoped fn(llm.Event) -> live.Control waits) -> Result[
-    (live.End, List[Attempt]), Failed] waits {
+pub fn stream(
+    clock: Clock,
+    plan: Plan,
+    mut rng: std.rand.Pcg,
+    request: llm.Request,
+    bounds: llm.Bounds,
+    deadline_ns: u64,
+    on: scoped fn(llm.Event) -> live.Control waits,
+) -> Result[(live.End, List[Attempt]), Failed] waits {
     let mut attempts: List[Attempt] = list.new()
     let routes = list.len(plan.routes)
     if routes == 0 || plan.start >= routes || !retry_is_bounded(plan.retry) {
@@ -189,11 +209,19 @@ pub fn stream(clock: Clock, plan: Plan, mut rng: std.rand.Pcg, request: llm.Requ
         let current = view plan.routes[route]
         let mut delivered = false
         started += 1
-        let outcome = live.stream_at(current.endpoint, current.key, current.target, request, bounds,
-            deadline_ns, plan.wall_ms, scoped fn(event: llm.Event) -> live.Control waits {
-            delivered = true
-            on(event)
-        })
+        let outcome = live.stream_at(
+            current.endpoint,
+            current.key,
+            current.target,
+            request,
+            bounds,
+            deadline_ns,
+            plan.wall_ms,
+            scoped fn(event: llm.Event) -> live.Control waits {
+                delivered = true
+                on(event)
+            },
+        )
         let issue = match take outcome {
             Ok(end) => return Ok((end, take attempts)),
             Error(take error) => take error,
@@ -236,18 +264,34 @@ pub fn stream(clock: Clock, plan: Plan, mut rng: std.rand.Pcg, request: llm.Requ
     Error(exhausted(take attempts, None))
 }
 
-pub fn complete(clock: Clock, plan: Plan, mut rng: std.rand.Pcg, request: llm.Request,
-    bounds: llm.Bounds, deadline_ns: u64) -> Result[(llm.Reply, List[Attempt]), Failed] waits {
+pub fn complete(
+    clock: Clock,
+    plan: Plan,
+    mut rng: std.rand.Pcg,
+    request: llm.Request,
+    bounds: llm.Bounds,
+    deadline_ns: u64,
+) -> Result[(llm.Reply, List[Attempt]), Failed] waits {
     let mut assembled = llm.assembler(bounds)
     let mut failure: Option[llm.Error] = None
-    let (_, take attempts) = stream(clock, plan, mut rng, request, bounds, deadline_ns, scoped fn(
-        event: llm.Event) -> live.Control {
-        if let Error(take issue) = llm.push(mut assembled, event) {
-            failure = Some(take issue)
-            return Stop
-        }
-        Continue
-    })?
+    let (
+        _,
+        take attempts,
+    ) = stream(
+        clock,
+        plan,
+        mut rng,
+        request,
+        bounds,
+        deadline_ns,
+        scoped fn(event: llm.Event) -> live.Control {
+            if let Error(take issue) = llm.push(mut assembled, event) {
+                failure = Some(take issue)
+                return Stop
+            }
+            Continue
+        },
+    )?
     if let Some(take issue) = take failure {
         return Error(exhausted(take attempts, Some(take issue)))
     }

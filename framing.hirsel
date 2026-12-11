@@ -1,3 +1,5 @@
+//! Incremental Server-Sent Events (SSE) frame decoder for streaming LLM responses.
+
 pub type Frame: send {
     name: String,
     data: String
@@ -15,8 +17,16 @@ pub opaque type Decoder: send {
 }
 
 pub fn decoder(b: llm.Bounds) -> Decoder {
-    Decoder(inner: std.sse.decoder(b.event_bytes), bounds: b, seen: 0, rest: 0, lowest: 0x80,
-        highest: 0xbf, failed: false, terminal: false)
+    Decoder(
+        inner: std.sse.decoder(b.event_bytes),
+        bounds: b,
+        seen: 0,
+        rest: 0,
+        lowest: 0x80,
+        highest: 0xbf,
+        failed: false,
+        terminal: false,
+    )
 }
 
 fn validate(mut d: Decoder, input: Bytes, offset: u64) -> Result[(), llm.Error] {
@@ -53,11 +63,14 @@ fn step(mut d: Decoder, input: Bytes) -> Result[(u64, Option[Frame]), llm.Error]
     let remaining = d.bounds.response_bytes - d.seen
     let end = order.min(remaining, list.len(input))
     let mut frame: Option[(Bytes, Bytes)] = None
-    let outcome = std.sse.feed(mut d.inner, list.slice(input, 0, end), scoped fn(name: Bytes,
-        value: Bytes, _id: Bytes) -> std.sse.FeedControl[()] {
-        frame = Some((clone(name), clone(value)))
-        Stop
-    })
+    let outcome = std.sse.feed(
+        mut d.inner,
+        list.slice(input, 0, end),
+        scoped fn(name: Bytes, value: Bytes, _id: Bytes) -> std.sse.FeedControl[()] {
+            frame = Some((clone(name), clone(value)))
+            Stop
+        },
+    )
     let consumed = match outcome {
         Ok(Consumed(n)) => n,
         Ok(Stopped(n)) => n,
@@ -95,8 +108,11 @@ pub fn finish(mut d: Decoder) -> Result[(), llm.Error] {
 }
 
 /// Process only complete frames. The reducer returns true when its terminal event commits.
-pub fn drive(mut d: Decoder, input: Bytes, reduce: scoped fn(Frame, u64) -> Result[bool,
-    llm.Error]) -> Result[(), llm.Error] {
+pub fn drive(
+    mut d: Decoder,
+    input: Bytes,
+    reduce: scoped fn(Frame, u64) -> Result[bool, llm.Error],
+) -> Result[(), llm.Error] {
     if d.failed {
         return Error(Parse(d.seen))
     }
@@ -110,8 +126,11 @@ pub fn drive(mut d: Decoder, input: Bytes, reduce: scoped fn(Frame, u64) -> Resu
     take outcome
 }
 
-fn drive_active(mut d: Decoder, input: Bytes, reduce: scoped fn(Frame, u64) -> Result[bool,
-    llm.Error]) -> Result[(), llm.Error] {
+fn drive_active(
+    mut d: Decoder,
+    input: Bytes,
+    reduce: scoped fn(Frame, u64) -> Result[bool, llm.Error],
+) -> Result[(), llm.Error] {
     let mut at = 0u64
     while at < list.len(input) && !d.terminal {
         let offset = d.seen

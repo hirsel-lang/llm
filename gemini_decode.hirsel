@@ -19,8 +19,17 @@ pub opaque type Decoder: send {
 }
 
 fn state(b: llm.Bounds) -> State {
-    State(b, blocks: 0, text_bytes: 0, last: None, counts: llm.usage(), stop: None, response_id: "",
-        ids: map.new(), terminal: false)
+    State(
+        b,
+        blocks: 0,
+        text_bytes: 0,
+        last: None,
+        counts: llm.usage(),
+        stop: None,
+        response_id: "",
+        ids: map.new(),
+        terminal: false,
+    )
 }
 
 pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
@@ -52,8 +61,14 @@ fn signature_size(t: llm.Target, signature: Option[View[String]]) -> u64 {
     }
 }
 
-fn decode_call(t: llm.Target, mut progress: State, doc: std.json.Json, signature: Option[View[
-    String]], at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn decode_call(
+    t: llm.Target,
+    mut progress: State,
+    doc: std.json.Json,
+    signature: Option[View[String]],
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let Some(args) = response_json.field(doc, "args") else {
         return Error(Parse(at))
     }
@@ -90,8 +105,13 @@ fn decode_call(t: llm.Target, mut progress: State, doc: std.json.Json, signature
     if map.get(progress.ids, id) != None {
         return Error(Parse(at))
     }
-    reserve(mut progress, int.saturating_add(signature_size(t, signature),
-        int.saturating_add(string.byte_len(id), string.byte_len(name))))?
+    reserve(
+        mut progress,
+        int.saturating_add(
+            signature_size(t, signature),
+            int.saturating_add(string.byte_len(id), string.byte_len(name)),
+        ),
+    )?
     let _ = map.insert(mut progress.ids, string.from(id), true)
     list.push(mut out, ToolCallStart(index, take id, string.from(name)))
     if absent {
@@ -106,8 +126,13 @@ fn decode_call(t: llm.Target, mut progress: State, doc: std.json.Json, signature
     Ok(())
 }
 
-fn decode_part(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut out: List[
-    llm.Event]) -> Result[(), llm.Error] {
+fn decode_part(
+    t: llm.Target,
+    mut progress: State,
+    doc: std.json.Json,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let signature = response_json.optional_text(doc, "thoughtSignature", at)?
     let content = response_json.optional_text(doc, "text", at)?
     if let Some(function) = response_json.field(doc, "functionCall") {
@@ -170,9 +195,13 @@ fn stop_reason(value: String, calls: bool) -> llm.StopReason {
     if value == "MAX_TOKENS" {
         return Length
     }
-    if value == "SAFETY" || value == "RECITATION" || value == "BLOCKLIST" || value ==
-        "PROHIBITED_CONTENT" || value == "SPII" || value == "IMAGE_SAFETY" || value ==
-        "MODEL_ARMOR" {
+    if value == "SAFETY"
+        || value == "RECITATION"
+        || value == "BLOCKLIST"
+        || value == "PROHIBITED_CONTENT"
+        || value == "SPII"
+        || value == "IMAGE_SAFETY"
+        || value == "MODEL_ARMOR" {
         return Filtered
     }
     Other(string.from(value))
@@ -257,8 +286,13 @@ fn provider_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Er
     response_json.error(status, "", delay)
 }
 
-fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut out: List[
-    llm.Event]) -> Result[(), llm.Error] {
+fn reduce(
+    t: llm.Target,
+    mut progress: State,
+    doc: std.json.Json,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if let Some(_) = response_json.field(doc, "error") {
         return Error(provider_error(doc, 200, None))
     }
@@ -272,10 +306,13 @@ fn reduce(t: llm.Target, mut progress: State, doc: std.json.Json, at: u64, mut o
         }
     }
     if let Some(meta) = response_json.field(doc, "usageMetadata") {
-        let raw = llm.Usage(input: response_json.number(meta, "promptTokenCount"),
+        let raw = llm.Usage(
+            input: response_json.number(meta, "promptTokenCount"),
             output: response_json.number(meta, "candidatesTokenCount"),
-            cache_read: response_json.number(meta, "cachedContentTokenCount"), cache_write: None,
-            reasoning: response_json.number(meta, "thoughtsTokenCount"))
+            cache_read: response_json.number(meta, "cachedContentTokenCount"),
+            cache_write: None,
+            reasoning: response_json.number(meta, "thoughtsTokenCount"),
+        )
         progress.counts = llm.merge_usage(progress.counts, raw)
     }
     if let Some(feedback) = response_json.field(doc, "promptFeedback") {
@@ -347,19 +384,27 @@ fn commit(mut progress: State, mut out: List[llm.Event]) -> Result[(), llm.Error
     Ok(())
 }
 
-fn accept(t: llm.Target, mut parser: framing.Decoder, mut progress: State, input: Bytes,
-    mut out: List[llm.Event]) -> Result[(), llm.Error] {
-    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, at: u64) -> Result[bool,
-        llm.Error] {
-        region arena {
-            let Ok(doc) = std.json.parse(arena, frame.data) else {
-                return Error(Parse(at))
+fn accept(
+    t: llm.Target,
+    mut parser: framing.Decoder,
+    mut progress: State,
+    input: Bytes,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    framing.drive(
+        mut parser,
+        input,
+        scoped fn(frame: framing.Frame, at: u64) -> Result[bool, llm.Error] {
+            region arena {
+                let Ok(doc) = std.json.parse(arena, frame.data) else {
+                    return Error(Parse(at))
+                }
+                response_json.check(doc, at)?
+                reduce(t, mut progress, doc, at, mut out)?
             }
-            response_json.check(doc, at)?
-            reduce(t, mut progress, doc, at, mut out)?
-        }
-        Ok(false)
-    })
+            Ok(false)
+        },
+    )
 }
 
 pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
@@ -374,8 +419,12 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     commit(mut d.state, mut out)
 }
 
-pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
-    llm.Error] {
+pub fn whole(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if list.len(body) > b.response_bytes {
         return Error(TooLarge(ResponseBytes))
     }

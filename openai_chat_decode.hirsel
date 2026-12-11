@@ -25,8 +25,18 @@ pub opaque type Decoder: send {
 }
 
 fn state(b: llm.Bounds) -> State {
-    State(b, calls: list.new(), count: 0, text_bytes: 0, text_slot: None, refusal_slot: None,
-        thinking_slot: None, counts: llm.usage(), stop: None, terminal: false)
+    State(
+        b,
+        calls: list.new(),
+        count: 0,
+        text_bytes: 0,
+        text_slot: None,
+        refusal_slot: None,
+        thinking_slot: None,
+        counts: llm.usage(),
+        stop: None,
+        terminal: false,
+    )
 }
 
 pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
@@ -59,8 +69,13 @@ fn reserve_text(mut progress: State, n: u64) -> Result[(), llm.Error] {
 
 type Content: key = Text | Reasoning | Refusal
 
-fn text_part(mut progress: State, kind: Content, part: String, at: u64, mut out: List[llm.Event]) ->
-    Result[(), llm.Error] {
+fn text_part(
+    mut progress: State,
+    kind: Content,
+    part: String,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     let previous = match kind {
         Text => progress.text_slot,
         Reasoning => progress.thinking_slot,
@@ -102,8 +117,12 @@ fn text_part(mut progress: State, kind: Content, part: String, at: u64, mut out:
     Ok(())
 }
 
-fn call_part(mut progress: State, doc: std.json.Json, wire_index: u64, at: u64) -> Result[(),
-    llm.Error] {
+fn call_part(
+    mut progress: State,
+    doc: std.json.Json,
+    wire_index: u64,
+    at: u64,
+) -> Result[(), llm.Error] {
     if let Some(kind) = response_json.optional_text(doc, "type", at)? {
         if kind != "function" {
             return Error(Parse(at))
@@ -132,8 +151,8 @@ fn call_part(mut progress: State, doc: std.json.Json, wire_index: u64, at: u64) 
             string.push(mut progress.calls[slot].name, name)
         }
         if let Some(args) = response_json.optional_text(details, "arguments", at)? {
-            if string.byte_len(args) > progress.b.args_bytes - string.byte_len(
-                progress.calls[slot].args) {
+            if string.byte_len(args)
+                > progress.b.args_bytes - string.byte_len(progress.calls[slot].args) {
                 return Error(TooLarge(ArgsBytes))
             }
             string.push(mut progress.calls[slot].args, args)
@@ -142,8 +161,14 @@ fn call_part(mut progress: State, doc: std.json.Json, wire_index: u64, at: u64) 
     Ok(())
 }
 
-fn message(dialect: llm.ChatDialect, mut progress: State, doc: std.json.Json, full_body: bool,
-    at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn message(
+    dialect: llm.ChatDialect,
+    mut progress: State,
+    doc: std.json.Json,
+    full_body: bool,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if let Some(role) = response_json.optional_text(doc, "role", at)? {
         if role != "assistant" {
             return Error(Parse(at))
@@ -184,14 +209,20 @@ fn message(dialect: llm.ChatDialect, mut progress: State, doc: std.json.Json, fu
     Ok(())
 }
 
-fn reduce(dialect: llm.ChatDialect, mut progress: State, doc: std.json.Json, full_body: bool,
-    at: u64, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+fn reduce(
+    dialect: llm.ChatDialect,
+    mut progress: State,
+    doc: std.json.Json,
+    full_body: bool,
+    at: u64,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if let Some(_) = response_json.field(doc, "error") {
         return Error(response_json.openai_error(doc, 200, None))
     }
     if let Some(snapshot) = response_json.field(doc, "usage") {
-        progress.counts = llm.merge_usage(progress.counts,
-            response_json.openai_usage(snapshot, true))
+        progress
+            .counts = llm.merge_usage(progress.counts, response_json.openai_usage(snapshot, true))
     }
     let Some(Arr(choices)) = response_json.field(doc, "choices") else {
         return Error(Parse(at))
@@ -268,23 +299,31 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
     Ok(())
 }
 
-fn accept(dialect: llm.ChatDialect, mut parser: framing.Decoder, mut progress: State, input: Bytes,
-    mut out: List[llm.Event]) -> Result[(), llm.Error] {
-    framing.drive(mut parser, input, scoped fn(frame: framing.Frame, at: u64) -> Result[bool,
-        llm.Error] {
-        if frame.data == "[DONE]" {
-            commit(mut progress, at, mut out)?
-            return Ok(true)
-        }
-        region arena {
-            let Ok(doc) = std.json.parse(arena, frame.data) else {
-                return Error(Parse(at))
+fn accept(
+    dialect: llm.ChatDialect,
+    mut parser: framing.Decoder,
+    mut progress: State,
+    input: Bytes,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    framing.drive(
+        mut parser,
+        input,
+        scoped fn(frame: framing.Frame, at: u64) -> Result[bool, llm.Error] {
+            if frame.data == "[DONE]" {
+                commit(mut progress, at, mut out)?
+                return Ok(true)
             }
-            response_json.check(doc, at)?
-            reduce(dialect, mut progress, doc, false, at, mut out)?
-        }
-        Ok(false)
-    })
+            region arena {
+                let Ok(doc) = std.json.parse(arena, frame.data) else {
+                    return Error(Parse(at))
+                }
+                response_json.check(doc, at)?
+                reduce(dialect, mut progress, doc, false, at, mut out)?
+            }
+            Ok(false)
+        },
+    )
 }
 
 pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
@@ -305,8 +344,12 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     commit(mut d.state, 0, mut out)
 }
 
-pub fn whole(t: llm.Target, body: Bytes, b: llm.Bounds, mut out: List[llm.Event]) -> Result[(),
-    llm.Error] {
+pub fn whole(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
     if list.len(body) > b.response_bytes {
         return Error(TooLarge(ResponseBytes))
     }

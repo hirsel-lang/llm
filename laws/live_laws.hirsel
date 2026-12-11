@@ -6,8 +6,11 @@ fn serve_net(take work: (Tasks, Net, Clock, Served[NetOp])) waits {
     let mut answers: List[Ip] = list.with_capacity(1)
     list.push(mut answers, V4(127, 0, 0, 1))
     std.sim.net.resolve_as(mut network, "llm.test", take answers)
-    std.sim.net.handshake_as(mut network, "llm.test", Ok(Handshake(protocol: Some(0), peer: (0, 0,
-        0, 0))))
+    std.sim.net.handshake_as(
+        mut network,
+        "llm.test",
+        Ok(Handshake(protocol: Some(0), peer: (0, 0, 0, 0))),
+    )
     let _ = std.sim.net.serve(tasks, net, network, mut deterministic, clock, take port)
 }
 
@@ -24,8 +27,8 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
         if let Complete = std.http1.request(request, mut head) {
             break
         }
-        let count = result.unwrap(
-            host.recv_bounded(mut reader, mut request, 4096 - list.len(request), Never))
+        let count = result
+            .unwrap(host.recv_bounded(mut reader, mut request, 4096 - list.len(request), Never))
         if count == 0 {
             return list.len(request) == 0
         }
@@ -33,15 +36,27 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
     let mut body_length = 0u64
     for i in 0u64 .. head.count {
         let field = head.fields[i]
-        if std.http1.equal_ascii(list.slice(request, field.name.start, field.name.end),
-            b"content-length") {
-            body_length = result.unwrap(
-                std.int.parse_decimal_span(request, field.value.start, field.value.end, 4096))
+        if std.http1.equal_ascii(
+            list.slice(request, field.name.start, field.name.end),
+            b"content-length",
+        ) {
+            body_length = result
+                .unwrap(std.int.parse_decimal_span(
+                request,
+                field.value.start,
+                field.value.end,
+                4096,
+            ))
         }
     }
     while list.len(request) < head.end + body_length {
-        let count = result.unwrap(host.recv_bounded(mut reader, mut request, head.end +
-            body_length - list.len(request), Never))
+        let count = result
+            .unwrap(host.recv_bounded(
+            mut reader,
+            mut request,
+            head.end + body_length - list.len(request),
+            Never,
+        ))
         if count == 0 {
             return list.len(request) == 0
         }
@@ -66,14 +81,27 @@ fn text_event() -> Bytes {
     b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"before close\"}}]}\n\n"
 }
 
-fn fixture(net: Net, clock: Clock, tasks: Tasks, pool: std.http_client.Pool, head: Bytes,
-    body: Bytes, hold: bool) -> (std.http_client.Endpoint, Task[bool]) waits {
-    let (take listener, address) = result.unwrap(
-        host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+fn fixture(
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    pool: std.http_client.Pool,
+    head: Bytes,
+    body: Bytes,
+    hold: bool,
+) -> (std.http_client.Endpoint, Task[bool]) waits {
+    let (
+        take listener,
+        address,
+    ) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
     let reply_head: Bytes = clone(head)
     let reply_body: Bytes = clone(body)
-    let server = task.spawn(tasks, bytes 4194304, (take listener, clock, take reply_head,
-        take reply_body, hold), send_reply)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        (take listener, clock, take reply_head, take reply_body, hold),
+        send_reply,
+    )
     let mut origin = string.from("http://127.0.0.1:")
     string.push_u64(mut origin, int.widen(address.port))
     let endpoint = result.unwrap(std.http_client.endpoint(std.http_client.handle(pool), origin))
@@ -107,16 +135,25 @@ fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let owner = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
-    let (take endpoint, take server) = fixture(net, clock, tasks, owner, stream_head(),
-        text_event(), false)
+    let (
+        take endpoint,
+        take server,
+    ) = fixture(net, clock, tasks, owner, stream_head(), text_event(), false)
     let mut exposed = string.new()
-    let attempt = live.stream(endpoint, None, route(), prompt(), llm.bounds(), 5000000000,
+    let attempt = live.stream(
+        endpoint,
+        None,
+        route(),
+        prompt(),
+        llm.bounds(),
+        5000000000,
         scoped fn(event: llm.Event) -> live.Control {
-        if let TextDelta(_, content) = event {
-            string.push(mut exposed, content)
-        }
-        Continue
-    })
+            if let TextDelta(_, content) = event {
+                string.push(mut exposed, content)
+            }
+            Continue
+        },
+    )
     match attempt {
         Error(Truncated) => (),
         Error(Transport(Http(BodyFraming))) => return Error("HTTP framing failed before clean EOF"),
@@ -142,12 +179,21 @@ fn stop_closes_connection(tasks: Tasks) -> Result[(), String] waits {
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
-    let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
-        true)
-    let outcome = live.stream(endpoint, None, route(), prompt(), llm.bounds(), 5000000000,
+    let (
+        take endpoint,
+        take server,
+    ) = fixture(net, clock, tasks, pool, stream_head(), text_event(), true)
+    let outcome = live.stream(
+        endpoint,
+        None,
+        route(),
+        prompt(),
+        llm.bounds(),
+        5000000000,
         scoped fn(_event: llm.Event) -> live.Control {
-        Stop
-    })
+            Stop
+        },
+    )
     if let Ok(Stopped) = outcome {} else {
         return Error("callback stop was not honored")
     }
@@ -164,12 +210,20 @@ fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] 
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
-    let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
-        false)
+    let (
+        take endpoint,
+        take server,
+    ) = fixture(net, clock, tasks, pool, stream_head(), text_event(), false)
     let key = result.unwrap(secret.seal(b"fixture-value", "tls_send(127.0.0.1)"))
     let target = llm.chat_target("fixture", "/v1")
-    let outcome = live.complete(endpoint, Some(take key), target, prompt(), llm.bounds(),
-        5000000000)
+    let outcome = live.complete(
+        endpoint,
+        Some(take key),
+        target,
+        prompt(),
+        llm.bounds(),
+        5000000000,
+    )
     if let Error(Transport(Uncertain(Write(_)))) = outcome {} else {
         return Error("plaintext credential was not refused by TLS")
     }
@@ -199,12 +253,29 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     let unavailable =
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     let (take first, take first_server) = fixture(net, clock, tasks, pool, unavailable, b"", false)
-    let (take backup, take backup_server) = fixture(net, clock, tasks, pool, stream_head(),
+    let (
+        take backup,
+        take backup_server,
+    ) = fixture(
+        net,
+        clock,
+        tasks,
+        pool,
+        stream_head(),
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-        false)
+        false,
+    )
     let mut rng = std.rand.new(4038, 8)
-    let Ok((reply, failures)) = policy.complete(clock, plan(take first, take backup), mut rng,
-        prompt(), llm.bounds(), 5000000000) else {
+    let Ok(
+        (reply, failures),
+    ) = policy.complete(
+        clock,
+        plan(take first, take backup),
+        mut rng,
+        prompt(),
+        llm.bounds(),
+        5000000000,
+    ) else {
         return Error("backup route failed")
     }
     if list.len(failures) != 1 || failures[0].route != 0 {
@@ -231,21 +302,46 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
-    let (take first, take first_server) = fixture(net, clock, tasks, pool, stream_head(),
+    let (
+        take first,
+        take first_server,
+    ) = fixture(
+        net,
+        clock,
+        tasks,
+        pool,
+        stream_head(),
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"delivered\"}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
-        false)
-    let (take backup, take backup_server) = fixture(net, clock, tasks, pool, stream_head(),
+        false,
+    )
+    let (
+        take backup,
+        take backup_server,
+    ) = fixture(
+        net,
+        clock,
+        tasks,
+        pool,
+        stream_head(),
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"wrong backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-        false)
+        false,
+    )
     let mut rng = std.rand.new(4038, 8)
     let mut text = string.new()
-    let attempt = policy.stream(clock, plan(take first, take backup), mut rng, prompt(),
-        llm.bounds(), 5000000000, scoped fn(event: llm.Event) -> live.Control {
-        if let TextDelta(_, part) = event {
-            string.push(mut text, part)
-        }
-        Continue
-    })
+    let attempt = policy.stream(
+        clock,
+        plan(take first, take backup),
+        mut rng,
+        prompt(),
+        llm.bounds(),
+        5000000000,
+        scoped fn(event: llm.Event) -> live.Control {
+            if let TextDelta(_, part) = event {
+                string.push(mut text, part)
+            }
+            Continue
+        },
+    )
     let Error(failed) = attempt else {
         return Error("post-delivery failure became a backup reply")
     }
@@ -268,13 +364,22 @@ fn deadline_during_read_is_typed(tasks: Tasks) -> Result[(), String] waits {
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
-    let (take endpoint, take server) = fixture(net, time, tasks, pool, stream_head(), text_event(),
-        true)
-    let outcome = live.stream(endpoint, None, route(), prompt(), llm.bounds(), 5000000000,
+    let (
+        take endpoint,
+        take server,
+    ) = fixture(net, time, tasks, pool, stream_head(), text_event(), true)
+    let outcome = live.stream(
+        endpoint,
+        None,
+        route(),
+        prompt(),
+        llm.bounds(),
+        5000000000,
         scoped fn(_event: llm.Event) -> live.Control {
-        clock.advance_to(mut manual, 5000000000)
-        Continue
-    })
+            clock.advance_to(mut manual, 5000000000)
+            Continue
+        },
+    )
     if let Error(Deadline) = outcome {} else {
         return Error("deadline during stream did not survive transport mapping")
     }
@@ -291,11 +396,18 @@ type Job: send {
 }
 
 fn run_cancellable(take job: Job) -> Result[live.End, llm.Error] waits {
-    live.stream(job.endpoint, None, route(), prompt(), llm.bounds(), 5000000000, scoped fn(
-        _event: llm.Event) -> live.Control waits {
-        let _ = channel.send(job.arrived, ())
-        Continue
-    })
+    live.stream(
+        job.endpoint,
+        None,
+        route(),
+        prompt(),
+        llm.bounds(),
+        5000000000,
+        scoped fn(_event: llm.Event) -> live.Control waits {
+            let _ = channel.send(job.arrived, ())
+            Continue
+        },
+    )
 }
 
 @test
@@ -304,11 +416,17 @@ fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] wait
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
-    let (take endpoint, take server) = fixture(net, clock, tasks, pool, stream_head(), text_event(),
-        true)
+    let (
+        take endpoint,
+        take server,
+    ) = fixture(net, clock, tasks, pool, stream_head(), text_event(), true)
     let (take arrived, take exposed): (Sender[()], Receiver[()]) = channel.new(1)
-    let running = task.spawn(tasks, bytes 4194304,
-        Job(endpoint: take endpoint, arrived: take arrived), run_cancellable)
+    let running = task.spawn(
+        tasks,
+        bytes 4194304,
+        Job(endpoint: take endpoint, arrived: take arrived),
+        run_cancellable,
+    )
     if let Error(_) = channel.receive(exposed) {
         return Error("reader did not expose data before cancel")
     }
@@ -331,16 +449,28 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
     let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
-    let (take listener, address) = result.unwrap(
-        host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
-    let server = task.spawn(tasks, bytes 4194304, (take listener, time, stream_head(), text_event(),
-        false), send_reply)
+    let (
+        take listener,
+        address,
+    ) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        (take listener, time, stream_head(), text_event(), false),
+        send_reply,
+    )
     let mut origin = string.from("https://llm.test:")
     string.push_u64(mut origin, int.widen(address.port))
     let endpoint = result.unwrap(std.http_client.endpoint(std.http_client.handle(pool), origin))
     let key = result.unwrap(secret.seal(b"fixture-wrong-destination", "tls_send(other.test)"))
-    let outcome = live.complete(endpoint, Some(take key), llm.chat_target("fixture", "/v1"),
-        prompt(), llm.bounds(), 5000000000)
+    let outcome = live.complete(
+        endpoint,
+        Some(take key),
+        llm.chat_target("fixture", "/v1"),
+        prompt(),
+        llm.bounds(),
+        5000000000,
+    )
     if let Error(Transport(Uncertain(Write(Denied)))) = outcome {} else {
         return Error("wrong TLS destination was not denied")
     }

@@ -77,8 +77,14 @@ fn matches_path(actual: String, path: Option[String]) -> bool {
     true
 }
 
-fn check[T](witness: std.codec.Codec[T], raw: String, mode: sap.Mode, kind: Expected,
-    values: String, path: Option[String]) -> Result[(), String] {
+fn check[T](
+    witness: std.codec.Codec[T],
+    raw: String,
+    mode: sap.Mode,
+    kind: Expected,
+    values: String,
+    path: Option[String],
+) -> Result[(), String] {
     let Ok(t) = sap.target(witness) else {
         return Error("schema refused")
     }
@@ -136,8 +142,16 @@ fn check[T](witness: std.codec.Codec[T], raw: String, mode: sap.Mode, kind: Expe
     }
 }
 
-fn record[T](witness: std.codec.Codec[T], name: String, raw: String, mode: sap.Mode, kind: Expected,
-    values: String, path: Option[String], mut failures: String) {
+fn record[T](
+    witness: std.codec.Codec[T],
+    name: String,
+    raw: String,
+    mode: sap.Mode,
+    kind: Expected,
+    values: String,
+    path: Option[String],
+    mut failures: String,
+) {
     if let Error(message) = check(witness, raw, mode, kind, values, path) {
         string.push(mut failures, name)
         string.push(mut failures, ": ")

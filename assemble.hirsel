@@ -1,3 +1,5 @@
+//! Provider-agnostic LLM request, response, content block, and stream assembler types.
+
 type Slot: send {
     block: Block,
     ended: bool
@@ -40,8 +42,12 @@ fn thought() -> Thought {
 
 type TextKind: key = Plain | Deliberation | RefusalText
 
-fn append_text(mut a: Assembler, index: u64, fragment: String, kind: TextKind) -> Result[(),
-    Error] {
+fn append_text(
+    mut a: Assembler,
+    index: u64,
+    fragment: String,
+    kind: TextKind,
+) -> Result[(), Error] {
     if index == list.len(a.slots) {
         let block: Block = match kind {
             Plain => Text(""),
@@ -131,8 +137,12 @@ fn attach_seal(mut a: Assembler, index: u64, signature: Seal) -> Result[(), Erro
     Ok(())
 }
 
-fn remember_item(mut a: Assembler, index: u64, id: String, parts: List[String]) -> Result[(),
-    Error] {
+fn remember_item(
+    mut a: Assembler,
+    index: u64,
+    id: String,
+    parts: List[String],
+) -> Result[(), Error] {
     if index >= list.len(a.slots) {
         return Error(Parse(index))
     }
@@ -173,10 +183,13 @@ fn last(current: Option[u64], new_value: Option[u64]) -> Option[u64] {
 }
 
 pub fn merge_usage(current: Usage, update: Usage) -> Usage {
-    Usage(input: last(current.input, update.input), output: last(current.output, update.output),
+    Usage(
+        input: last(current.input, update.input),
+        output: last(current.output, update.output),
         cache_read: last(current.cache_read, update.cache_read),
         cache_write: last(current.cache_write, update.cache_write),
-        reasoning: last(current.reasoning, update.reasoning))
+        reasoning: last(current.reasoning, update.reasoning),
+    )
 }
 
 fn discard_incomplete(reason: StopReason) -> bool {
@@ -216,8 +229,18 @@ pub fn push(mut a: Assembler, e: Event) -> Result[(), Error] {
                 }
             }
             charge_text(mut a, int.saturating_add(string.byte_len(id), string.byte_len(name)))?
-            append_slot(mut a, index, ToolCall(Call(id: string.from(id), name: string.from(name),
-                args: "", seal: None, synthetic: false)), false)
+            append_slot(
+                mut a,
+                index,
+                ToolCall(Call(
+                    id: string.from(id),
+                    name: string.from(name),
+                    args: "",
+                    seal: None,
+                    synthetic: false,
+                )),
+                false,
+            )
         },
         ToolCallDelta(index, part) => {
             if index >= list.len(a.slots) {

@@ -1,3 +1,5 @@
+//! Live streaming LLM turn driver with stop controls and error normalization.
+
 pub type Control: key = Continue | Stop
 
 pub type End: key = Finished | Stopped
@@ -27,9 +29,12 @@ fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm
     let name = protected_name(w.auth)
     let mut headers: List[std.http_client.Header] = list.new()
     for (header, content) in w.headers {
-        if same_header(header, "authorization") || same_header(header, "proxy-authorization") ||
-            same_header(header, "cookie") || same_header(header, "x-api-key") || same_header(header,
-            "x-goog-api-key") || same_header(header, name) {
+        if same_header(header, "authorization")
+            || same_header(header, "proxy-authorization")
+            || same_header(header, "cookie")
+            || same_header(header, "x-api-key")
+            || same_header(header, "x-goog-api-key")
+            || same_header(header, name) {
             return Error(Invalid("credential header must be protected"))
         }
         if same_header(header, "accept-encoding") {
@@ -38,11 +43,18 @@ fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm
         if !std.http1.valid_field(string.as_bytes(header), string.as_bytes(content)) {
             return Error(Invalid("invalid HTTP field"))
         }
-        list.push(mut headers, std.http_client.Header(name: string.from(header),
-            value: Public(clone(string.as_bytes(content)))))
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: string.from(header),
+                value: Public(clone(string.as_bytes(content))),
+            ),
+        )
     }
-    list.push(mut headers,
-        std.http_client.Header(name: "accept-encoding", value: Public(b"identity")))
+    list.push(
+        mut headers,
+        std.http_client.Header(name: "accept-encoding", value: Public(b"identity")),
+    )
     if let NoAuth = w.auth {
         if let Some(_) = key {
             return Error(Invalid("credential supplied for an unauthenticated request"))
@@ -61,13 +73,22 @@ fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm
         }
         // std sends a protected field only through a TLS output with a matching
         // destination grant. The opaque Endpoint carries the origin.
-        list.push(mut headers, std.http_client.Header(name: string.from(name),
-            value: Protected(take prefix, secret.share(credential))))
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: string.from(name),
+                value: Protected(take prefix, secret.share(credential)),
+            ),
+        )
     }
     let mut body: List[std.http_client.Segment] = list.with_capacity(1)
     list.push(mut body, Plain(clone(w.body)))
-    Ok(std.http_client.Call(method: string.from(w.method), target: string.from(w.target),
-        headers: take headers, body: take body))
+    Ok(std.http_client.Call(
+        method: string.from(w.method),
+        target: string.from(w.target),
+        headers: take headers,
+        body: take body,
+    ))
 }
 
 fn media(value: Bytes, expected: Bytes) -> bool {
@@ -138,8 +159,14 @@ fn window(mut scratch: Bytes, permitted: u64) -> u64 {
     padding
 }
 
-fn error_response(mut response: std.http_client.Response, mut scratch: Bytes, b: llm.Bounds,
-    api: Option[llm.Api], status: u16, wall_ms: Option[u64]) -> llm.Error waits {
+fn error_response(
+    mut response: std.http_client.Response,
+    mut scratch: Bytes,
+    b: llm.Bounds,
+    api: Option[llm.Api],
+    status: u16,
+    wall_ms: Option[u64],
+) -> llm.Error waits {
     let headers = retry_headers(std.http_client.fetch_head(response))
     let mut body: Bytes = list.new()
     while list.len(body) < b.error_bytes {
@@ -160,8 +187,12 @@ fn error_response(mut response: std.http_client.Response, mut scratch: Bytes, b:
     response_json.error(status, "", retry_hint.from_headers(headers, wall_ms))
 }
 
-fn read_response(mut response: std.http_client.Response, mut scratch: Bytes, b: llm.Bounds,
-    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits) -> Result[End, llm.Error] waits {
+fn read_response(
+    mut response: std.http_client.Response,
+    mut scratch: Bytes,
+    b: llm.Bounds,
+    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
+) -> Result[End, llm.Error] waits {
     let mut seen = 0u64
     loop {
         let remaining = b.response_bytes - seen
@@ -180,9 +211,17 @@ fn read_response(mut response: std.http_client.Response, mut scratch: Bytes, b: 
     }
 }
 
-fn exchange_attempt(e: std.http_client.Endpoint, key: Option[Secret], w: llm.Wire, b: llm.Bounds,
-    api: Option[llm.Api], mode: llm.Mode, deadline_ns: u64, wall_ms: Option[u64], on: scoped fn(
-    Bytes) -> Result[Control, llm.Error] waits) -> Result[End, llm.Error] waits {
+fn exchange_attempt(
+    e: std.http_client.Endpoint,
+    key: Option[Secret],
+    w: llm.Wire,
+    b: llm.Bounds,
+    api: Option[llm.Api],
+    mode: llm.Mode,
+    deadline_ns: u64,
+    wall_ms: Option[u64],
+    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
+) -> Result[End, llm.Error] waits {
     if b.chunk_bytes == 0 {
         return Error(Invalid("chunk capacity must be positive"))
     }
@@ -197,9 +236,14 @@ fn exchange_attempt(e: std.http_client.Endpoint, key: Option[Secret], w: llm.Wir
     read_response(mut response, mut scratch, b, on)
 }
 
-pub fn exchange(e: std.http_client.Endpoint, key: Option[Secret], w: llm.Wire, b: llm.Bounds,
-    deadline_ns: u64, on: scoped fn(Bytes) -> Result[Control, llm.Error] waits) -> Result[End,
-    llm.Error] waits {
+pub fn exchange(
+    e: std.http_client.Endpoint,
+    key: Option[Secret],
+    w: llm.Wire,
+    b: llm.Bounds,
+    deadline_ns: u64,
+    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
+) -> Result[End, llm.Error] waits {
     let mut mode: llm.Mode = Whole
     for (name, value) in w.headers {
         if same_header(name, "accept") && same_header(value, "text/event-stream") {
@@ -209,8 +253,12 @@ pub fn exchange(e: std.http_client.Endpoint, key: Option[Secret], w: llm.Wire, b
     exchange_attempt(e, key, w, b, None, mode, deadline_ns, None, on)
 }
 
-fn deliver(mut batch: List[llm.Event], mut terminal: bool, mut stopped: bool, on: scoped fn(
-    llm.Event) -> Control waits) -> Control waits {
+fn deliver(
+    mut batch: List[llm.Event],
+    mut terminal: bool,
+    mut stopped: bool,
+    on: scoped fn(llm.Event) -> Control waits,
+) -> Control waits {
     for event in batch {
         if let Done(_) = event {
             terminal = true
@@ -228,21 +276,37 @@ fn deliver(mut batch: List[llm.Event], mut terminal: bool, mut stopped: bool, on
     }
 }
 
-pub fn stream_at(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target, r: llm.Request,
-    b: llm.Bounds, deadline_ns: u64, wall_ms: Option[u64], on: scoped fn(llm.Event) ->
-    Control waits) -> Result[End, llm.Error] waits {
+pub fn stream_at(
+    e: std.http_client.Endpoint,
+    key: Option[Secret],
+    t: llm.Target,
+    r: llm.Request,
+    b: llm.Bounds,
+    deadline_ns: u64,
+    wall_ms: Option[u64],
+    on: scoped fn(llm.Event) -> Control waits,
+) -> Result[End, llm.Error] waits {
     let w = wire.build(t, r, Stream)?
     let mut decoder = wire.decoder(t, b)
     let mut batch: List[llm.Event] = list.new()
     let mut terminal = false
     let mut stopped = false
-    let _ = exchange_attempt(e, key, w, b, Some(t.api), Stream, deadline_ns, wall_ms, scoped fn(
-        chunk: Bytes) -> Result[Control, llm.Error] waits {
-        let fed = wire.feed(mut decoder, chunk, mut batch)
-        let next = deliver(mut batch, mut terminal, mut stopped, on)
-        fed?
-        Ok(next)
-    })?
+    let _ = exchange_attempt(
+        e,
+        key,
+        w,
+        b,
+        Some(t.api),
+        Stream,
+        deadline_ns,
+        wall_ms,
+        scoped fn(chunk: Bytes) -> Result[Control, llm.Error] waits {
+            let fed = wire.feed(mut decoder, chunk, mut batch)
+            let next = deliver(mut batch, mut terminal, mut stopped, on)
+            fed?
+            Ok(next)
+        },
+    )?
     if stopped {
         return Ok(Stopped)
     }
@@ -257,23 +321,43 @@ pub fn stream_at(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target
     }
 }
 
-pub fn stream(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target, r: llm.Request,
-    b: llm.Bounds, deadline_ns: u64, on: scoped fn(llm.Event) -> Control waits) -> Result[End,
-    llm.Error] waits {
+pub fn stream(
+    e: std.http_client.Endpoint,
+    key: Option[Secret],
+    t: llm.Target,
+    r: llm.Request,
+    b: llm.Bounds,
+    deadline_ns: u64,
+    on: scoped fn(llm.Event) -> Control waits,
+) -> Result[End, llm.Error] waits {
     stream_at(e, key, t, r, b, deadline_ns, None, on)
 }
 
-pub fn complete(e: std.http_client.Endpoint, key: Option[Secret], t: llm.Target, r: llm.Request,
-    b: llm.Bounds, deadline_ns: u64) -> Result[llm.Reply, llm.Error] waits {
+pub fn complete(
+    e: std.http_client.Endpoint,
+    key: Option[Secret],
+    t: llm.Target,
+    r: llm.Request,
+    b: llm.Bounds,
+    deadline_ns: u64,
+) -> Result[llm.Reply, llm.Error] waits {
     let mut assembled = llm.assembler(b)
     let mut failure: Option[llm.Error] = None
-    let _ = stream(e, key, t, r, b, deadline_ns, scoped fn(event: llm.Event) -> Control {
-        if let Error(take issue) = llm.push(mut assembled, event) {
-            failure = Some(take issue)
-            return Stop
-        }
-        Continue
-    })?
+    let _ = stream(
+        e,
+        key,
+        t,
+        r,
+        b,
+        deadline_ns,
+        scoped fn(event: llm.Event) -> Control {
+            if let Error(take issue) = llm.push(mut assembled, event) {
+                failure = Some(take issue)
+                return Stop
+            }
+            Continue
+        },
+    )?
     if let Some(take issue) = take failure {
         return Error(take issue)
     }

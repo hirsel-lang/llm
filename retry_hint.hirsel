@@ -9,10 +9,12 @@ fn decimal(raw: Bytes) -> Option[u64] {
             return None
         }
     }
-    Some(match std.int.parse_decimal_span(raw, 0, list.len(raw), MAX) {
-        Ok(n) => n,
-        Error(_) => MAX,
-    })
+    Some(
+        match std.int.parse_decimal_span(raw, 0, list.len(raw), MAX) {
+            Ok(n) => n,
+            Error(_) => MAX,
+        },
+    )
 }
 
 // Without a clock sample a valid HTTP-date still means "wait", but not for how

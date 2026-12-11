@@ -1,3 +1,5 @@
+//! Schema-Aligned Parsing (SAP) for resilient structured extraction from LLM text.
+
 pub type Limits: key {
     input_bytes: u64,
     nodes: u64,
@@ -101,8 +103,13 @@ pub fn schema[T](t: Target[T], annotations: List[(String, String)]) -> Result[St
     Ok(take written)
 }
 
-pub fn align[T](t: Target[T], input: String, l: Limits, mode: Mode, mut out: String) -> Result[
-    Aligned, Refusal] {
+pub fn align[T](
+    t: Target[T],
+    input: String,
+    l: Limits,
+    mode: Mode,
+    mut out: String,
+) -> Result[Aligned, Refusal] {
     aligned(t.plan, input, l, mode, mut out)
 }
 

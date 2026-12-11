@@ -1,16 +1,33 @@
+//! Anthropic Messages API request encoding and SSE response decoding.
+
 fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
     if t.api != Anthropic {
         return Error(Invalid("wrong API for Anthropic"))
     }
-    request_json.validate(t, r, scoped fn(name: String) -> bool {
-        for key in ["model", "max_tokens", "stream", "system", "messages", "tools", "tool_choice",
-            "temperature", "thinking", "output_config", "stop_sequences"] {
-            if key == name {
-                return true
+    request_json.validate(
+        t,
+        r,
+        scoped fn(name: String) -> bool {
+            for key in [
+                "model",
+                "max_tokens",
+                "stream",
+                "system",
+                "messages",
+                "tools",
+                "tool_choice",
+                "temperature",
+                "thinking",
+                "output_config",
+                "stop_sequences",
+            ] {
+                if key == name {
+                    return true
+                }
             }
-        }
-        false
-    })?
+            false
+        },
+    )?
     if list.len(r.cache.marks) > 4 {
         return Error(Unsupported(CacheMarks))
     }
@@ -91,31 +108,49 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
     Ok(())
 }
 
-fn cache_control(w: std.json.Writer, mut w_text: String, mut row: std.json.Items,
-    ttl: llm.CacheTtl) {
-    request_json.member_object(w, mut w_text, mut row, "cache_control", scoped fn(
-        out: std.json.Writer, mut out_text: String, mut item: std.json.Items) {
-        request_json.text(out, mut out_text, mut item, "type", "ephemeral")
-        if ttl == Long {
-            request_json.text(out, mut out_text, mut item, "ttl", "1h")
-        }
-    })
+fn cache_control(
+    w: std.json.Writer,
+    mut w_text: String,
+    mut row: std.json.Items,
+    ttl: llm.CacheTtl,
+) {
+    request_json.member_object(
+        w,
+        mut w_text,
+        mut row,
+        "cache_control",
+        scoped fn(out: std.json.Writer, mut out_text: String, mut item: std.json.Items) {
+            request_json.text(out, mut out_text, mut item, "type", "ephemeral")
+            if ttl == Long {
+                request_json.text(out, mut out_text, mut item, "ttl", "1h")
+            }
+        },
+    )
 }
 
 fn image(w: std.json.Writer, mut w_text: String, mut fields: std.json.Items, media: llm.Media) {
     request_json.text(w, mut w_text, mut fields, "type", "image")
-    request_json.member_object(w, mut w_text, mut fields, "source", scoped fn(out: std.json.Writer,
-        mut out_text: String, mut src: std.json.Items) {
-        request_json.text(out, mut out_text, mut src, "type", "base64")
-        request_json.text(out, mut out_text, mut src, "media_type", media.mime)
-        let mut data = string.new()
-        std.base64.encode(mut data, media.data)
-        request_json.text(out, mut out_text, mut src, "data", data)
-    })
+    request_json.member_object(
+        w,
+        mut w_text,
+        mut fields,
+        "source",
+        scoped fn(out: std.json.Writer, mut out_text: String, mut src: std.json.Items) {
+            request_json.text(out, mut out_text, mut src, "type", "base64")
+            request_json.text(out, mut out_text, mut src, "media_type", media.mime)
+            let mut data = string.new()
+            std.base64.encode(mut data, media.data)
+            request_json.text(out, mut out_text, mut src, "data", data)
+        },
+    )
 }
 
-fn write_block(w: std.json.Writer, mut w_text: String, mut fields: std.json.Items,
-    piece: llm.Block) {
+fn write_block(
+    w: std.json.Writer,
+    mut w_text: String,
+    mut fields: std.json.Items,
+    piece: llm.Block,
+) {
     match piece {
         Text(value) => {
             request_json.text(w, mut w_text, mut fields, "type", "text")
@@ -148,22 +183,47 @@ fn write_block(w: std.json.Writer, mut w_text: String, mut fields: std.json.Item
             if list.len(value.images) == 0 {
                 request_json.text(w, mut w_text, mut fields, "content", value.text)
             } else {
-                request_json.member_array(w, mut w_text, mut fields, "content", scoped fn(
-                    out: std.json.Writer, mut out_text: String, mut parts: std.json.Items) {
-                    std.json.element(out, mut out_text, mut parts)
-                    std.json.object(out, mut out_text, parts.depth, scoped fn(obj: std.json.Writer,
-                        mut obj_text: String, mut row: std.json.Items) {
-                        request_json.text(obj, mut obj_text, mut row, "type", "text")
-                        request_json.text(obj, mut obj_text, mut row, "text", value.text)
-                    })
-                    for media in value.images {
+                request_json.member_array(
+                    w,
+                    mut w_text,
+                    mut fields,
+                    "content",
+                    scoped fn(
+                        out: std.json.Writer,
+                        mut out_text: String,
+                        mut parts: std.json.Items,
+                    ) {
                         std.json.element(out, mut out_text, mut parts)
-                        std.json.object(out, mut out_text, parts.depth, scoped fn(
-                            obj: std.json.Writer, mut obj_text: String, mut row: std.json.Items) {
-                            image(obj, mut obj_text, mut row, media)
-                        })
-                    }
-                })
+                        std.json.object(
+                            out,
+                            mut out_text,
+                            parts.depth,
+                            scoped fn(
+                                obj: std.json.Writer,
+                                mut obj_text: String,
+                                mut row: std.json.Items,
+                            ) {
+                                request_json.text(obj, mut obj_text, mut row, "type", "text")
+                                request_json.text(obj, mut obj_text, mut row, "text", value.text)
+                            },
+                        )
+                        for media in value.images {
+                            std.json.element(out, mut out_text, mut parts)
+                            std.json.object(
+                                out,
+                                mut out_text,
+                                parts.depth,
+                                scoped fn(
+                                    obj: std.json.Writer,
+                                    mut obj_text: String,
+                                    mut row: std.json.Items,
+                                ) {
+                                    image(obj, mut obj_text, mut row, media)
+                                },
+                            )
+                        }
+                    },
+                )
             }
         },
         _ => fail("Anthropic block validated"),
@@ -171,67 +231,135 @@ fn write_block(w: std.json.Writer, mut w_text: String, mut fields: std.json.Item
 }
 
 fn messages(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r: llm.Request) {
-    request_json.member_array(w, mut w_text, mut items, "messages", scoped fn(out: std.json.Writer,
-        mut out_text: String, mut turns: std.json.Items) {
-        for i in 0u64 .. list.len(r.messages) {
-            let turn = view r.messages[i]
-            std.json.element(out, mut out_text, mut turns)
-            std.json.object(out, mut out_text, turns.depth, scoped fn(obj: std.json.Writer,
-                mut obj_text: String, mut fields: std.json.Items) {
-                request_json.text(obj, mut obj_text, mut fields, "role",
-                    request_json.role(turn.role))
-                request_json.member_array(obj, mut obj_text, mut fields, "content", scoped fn(
-                    body: std.json.Writer, mut body_text: String, mut parts: std.json.Items) {
-                    for j in 0u64 .. list.len(turn.blocks) {
-                        std.json.element(body, mut body_text, mut parts)
-                        std.json.object(body, mut body_text, parts.depth, scoped fn(
-                            part: std.json.Writer, mut part_text: String,
-                            mut props: std.json.Items) {
-                            write_block(part, mut part_text, mut props, turn.blocks[j])
-                            if j + 1 == list.len(turn.blocks) && request_json.marked(r.cache,
-                                AfterMessage(i)) {
-                                cache_control(part, mut part_text, mut props, r.cache.ttl)
-                            }
-                        })
-                    }
-                })
-            })
-        }
-    })
+    request_json.member_array(
+        w,
+        mut w_text,
+        mut items,
+        "messages",
+        scoped fn(out: std.json.Writer, mut out_text: String, mut turns: std.json.Items) {
+            for i in 0u64 .. list.len(r.messages) {
+                let turn = view r.messages[i]
+                std.json.element(out, mut out_text, mut turns)
+                std.json.object(
+                    out,
+                    mut out_text,
+                    turns.depth,
+                    scoped fn(
+                        obj: std.json.Writer,
+                        mut obj_text: String,
+                        mut fields: std.json.Items,
+                    ) {
+                        request_json.text(
+                            obj,
+                            mut obj_text,
+                            mut fields,
+                            "role",
+                            request_json.role(turn.role),
+                        )
+                        request_json.member_array(
+                            obj,
+                            mut obj_text,
+                            mut fields,
+                            "content",
+                            scoped fn(
+                                body: std.json.Writer,
+                                mut body_text: String,
+                                mut parts: std.json.Items,
+                            ) {
+                                for j in 0u64 .. list.len(turn.blocks) {
+                                    std.json.element(body, mut body_text, mut parts)
+                                    std.json.object(
+                                        body,
+                                        mut body_text,
+                                        parts.depth,
+                                        scoped fn(
+                                            part: std.json.Writer,
+                                            mut part_text: String,
+                                            mut props: std.json.Items,
+                                        ) {
+                                            write_block(
+                                                part,
+                                                mut part_text,
+                                                mut props,
+                                                turn.blocks[j],
+                                            )
+                                            if j + 1 == list.len(turn.blocks)
+                                                && request_json.marked(r.cache, AfterMessage(i)) {
+                                                cache_control(
+                                                    part,
+                                                    mut part_text,
+                                                    mut props,
+                                                    r.cache.ttl,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    },
+                )
+            }
+        },
+    )
 }
 
 fn tools(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r: llm.Request) {
     if list.len(r.tools) == 0 {
         return
     }
-    request_json.member_array(w, mut w_text, mut items, "tools", scoped fn(out: std.json.Writer,
-        mut out_text: String, mut array: std.json.Items) {
-        for i in 0u64 .. list.len(r.tools) {
-            let tool = view r.tools[i]
-            std.json.element(out, mut out_text, mut array)
-            std.json.object(out, mut out_text, array.depth, scoped fn(obj: std.json.Writer,
-                mut obj_text: String, mut fields: std.json.Items) {
-                request_json.text(obj, mut obj_text, mut fields, "name", tool.name)
-                request_json.text(obj, mut obj_text, mut fields, "description", tool.description)
-                request_json.raw(obj, mut obj_text, mut fields, "input_schema", tool.schema)
-                if i + 1 == list.len(r.tools) && request_json.marked(r.cache, AfterTools) {
-                    cache_control(obj, mut obj_text, mut fields, r.cache.ttl)
-                }
-            })
-        }
-    })
-    request_json.member_object(w, mut w_text, mut items, "tool_choice", scoped fn(
-        obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
-        match r.choice {
-            Auto => request_json.text(obj, mut obj_text, mut fields, "type", "auto"),
-            Required => request_json.text(obj, mut obj_text, mut fields, "type", "any"),
-            Forbidden => request_json.text(obj, mut obj_text, mut fields, "type", "none"),
-            Named(name) => {
-                request_json.text(obj, mut obj_text, mut fields, "type", "tool")
-                request_json.text(obj, mut obj_text, mut fields, "name", name)
-            },
-        }
-    })
+    request_json.member_array(
+        w,
+        mut w_text,
+        mut items,
+        "tools",
+        scoped fn(out: std.json.Writer, mut out_text: String, mut array: std.json.Items) {
+            for i in 0u64 .. list.len(r.tools) {
+                let tool = view r.tools[i]
+                std.json.element(out, mut out_text, mut array)
+                std.json.object(
+                    out,
+                    mut out_text,
+                    array.depth,
+                    scoped fn(
+                        obj: std.json.Writer,
+                        mut obj_text: String,
+                        mut fields: std.json.Items,
+                    ) {
+                        request_json.text(obj, mut obj_text, mut fields, "name", tool.name)
+                        request_json.text(
+                            obj,
+                            mut obj_text,
+                            mut fields,
+                            "description",
+                            tool.description,
+                        )
+                        request_json.raw(obj, mut obj_text, mut fields, "input_schema", tool.schema)
+                        if i + 1 == list.len(r.tools) && request_json.marked(r.cache, AfterTools) {
+                            cache_control(obj, mut obj_text, mut fields, r.cache.ttl)
+                        }
+                    },
+                )
+            }
+        },
+    )
+    request_json.member_object(
+        w,
+        mut w_text,
+        mut items,
+        "tool_choice",
+        scoped fn(obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
+            match r.choice {
+                Auto => request_json.text(obj, mut obj_text, mut fields, "type", "auto"),
+                Required => request_json.text(obj, mut obj_text, mut fields, "type", "any"),
+                Forbidden => request_json.text(obj, mut obj_text, mut fields, "type", "none"),
+                Named(name) => {
+                    request_json.text(obj, mut obj_text, mut fields, "type", "tool")
+                    request_json.text(obj, mut obj_text, mut fields, "name", name)
+                },
+            }
+        },
+    )
 }
 
 fn settings(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r: llm.Request) {
@@ -244,18 +372,35 @@ fn settings(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r
     }
     match r.reasoning {
         Off => (),
-        Budget(value) => request_json.member_object(w, mut w_text, mut items, "thinking", scoped fn(
-            obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
-            request_json.text(obj, mut obj_text, mut fields, "type", "enabled")
-            request_json.natural(obj, mut obj_text, mut fields, "budget_tokens", value)
-        }),
+        Budget(
+            value,
+        ) => request_json.member_object(
+            w,
+            mut w_text,
+            mut items,
+            "thinking",
+            scoped fn(obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
+                request_json.text(obj, mut obj_text, mut fields, "type", "enabled")
+                request_json.natural(obj, mut obj_text, mut fields, "budget_tokens", value)
+            },
+        ),
         Effort(value) => {
             request_json.raw(w, mut w_text, mut items, "thinking", "{\"type\":\"adaptive\"}")
-            request_json.member_object(w, mut w_text, mut items, "output_config", scoped fn(
-                obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
-                request_json.text(obj, mut obj_text, mut fields, "effort",
-                    request_json.effort(value))
-            })
+            request_json.member_object(
+                w,
+                mut w_text,
+                mut items,
+                "output_config",
+                scoped fn(obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
+                    request_json.text(
+                        obj,
+                        mut obj_text,
+                        mut fields,
+                        "effort",
+                        request_json.effort(value),
+                    )
+                },
+            )
         },
     }
 }
@@ -263,33 +408,70 @@ fn settings(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r
 pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
     admit(t, r)?
     let mut body = string.new()
-    std.json.write(mut body, false, scoped fn(w: std.json.Writer, mut w_text: String) {
-        std.json.object(w, mut w_text, 0, scoped fn(out: std.json.Writer, mut out_text: String,
-            mut items: std.json.Items) {
-            request_json.text(out, mut out_text, mut items, "model", t.model)
-            request_json.natural(out, mut out_text, mut items, "max_tokens", r.max_output)
-            request_json.flag(out, mut out_text, mut items, "stream", mode == Stream)
-            if request_json.marked(r.cache, AfterSystem) {
-                request_json.member_array(out, mut out_text, mut items, "system", scoped fn(
-                    system: std.json.Writer, mut system_text: String, mut array: std.json.Items) {
-                    std.json.element(system, mut system_text, mut array)
-                    std.json.object(system, mut system_text, array.depth, scoped fn(
-                        obj: std.json.Writer, mut obj_text: String, mut fields: std.json.Items) {
-                        request_json.text(obj, mut obj_text, mut fields, "type", "text")
-                        request_json.text(obj, mut obj_text, mut fields, "text", r.system)
-                        cache_control(obj, mut obj_text, mut fields, r.cache.ttl)
-                    })
-                })
-            } else if r.system != "" {
-                request_json.text(out, mut out_text, mut items, "system", r.system)
-            }
-            messages(out, mut out_text, mut items, r)
-            tools(out, mut out_text, mut items, r)
-            settings(out, mut out_text, mut items, r)
-            for (name, value) in t.extra {
-                request_json.raw(out, mut out_text, mut items, name, value)
-            }
-        })
-    })
+    std.json.write(
+        mut body,
+        false,
+        scoped fn(w: std.json.Writer, mut w_text: String) {
+            std.json.object(
+                w,
+                mut w_text,
+                0,
+                scoped fn(out: std.json.Writer, mut out_text: String, mut items: std.json.Items) {
+                    request_json.text(out, mut out_text, mut items, "model", t.model)
+                    request_json.natural(out, mut out_text, mut items, "max_tokens", r.max_output)
+                    request_json.flag(out, mut out_text, mut items, "stream", mode == Stream)
+                    if request_json.marked(r.cache, AfterSystem) {
+                        request_json.member_array(
+                            out,
+                            mut out_text,
+                            mut items,
+                            "system",
+                            scoped fn(
+                                system: std.json.Writer,
+                                mut system_text: String,
+                                mut array: std.json.Items,
+                            ) {
+                                std.json.element(system, mut system_text, mut array)
+                                std.json.object(
+                                    system,
+                                    mut system_text,
+                                    array.depth,
+                                    scoped fn(
+                                        obj: std.json.Writer,
+                                        mut obj_text: String,
+                                        mut fields: std.json.Items,
+                                    ) {
+                                        request_json.text(
+                                            obj,
+                                            mut obj_text,
+                                            mut fields,
+                                            "type",
+                                            "text",
+                                        )
+                                        request_json.text(
+                                            obj,
+                                            mut obj_text,
+                                            mut fields,
+                                            "text",
+                                            r.system,
+                                        )
+                                        cache_control(obj, mut obj_text, mut fields, r.cache.ttl)
+                                    },
+                                )
+                            },
+                        )
+                    } else if r.system != "" {
+                        request_json.text(out, mut out_text, mut items, "system", r.system)
+                    }
+                    messages(out, mut out_text, mut items, r)
+                    tools(out, mut out_text, mut items, r)
+                    settings(out, mut out_text, mut items, r)
+                    for (name, value) in t.extra {
+                        request_json.raw(out, mut out_text, mut items, name, value)
+                    }
+                },
+            )
+        },
+    )
     request_json.wire(t, "/messages", mode, take body)
 }

@@ -38,20 +38,39 @@ fn piece(mut fit: Fitter, take item: Piece) -> Result[u64, Refusal] {
     Ok(id)
 }
 
-fn leaf(mut fit: Fitter, n: Node, take item: Piece, extra: u64, notes: u64) -> Result[Fit,
-    Refusal] {
-    Ok(Fit(piece: piece(mut fit, take item)?, cost: n.cost + extra, notes: n.notes | notes,
-        closed: n.closed || fit.mode == Final && n.token != Quoted, tied: false))
+fn leaf(
+    mut fit: Fitter,
+    n: Node,
+    take item: Piece,
+    extra: u64,
+    notes: u64,
+) -> Result[Fit, Refusal] {
+    Ok(Fit(
+        piece: piece(mut fit, take item)?,
+        cost: n.cost + extra,
+        notes: n.notes | notes,
+        closed: n.closed || fit.mode == Final && n.token != Quoted,
+        tied: false,
+    ))
 }
 
 fn joined(total: Fit, child: Fit) -> Fit {
-    Fit(piece: total.piece, cost: total.cost + child.cost, notes: total.notes | child.notes,
-        closed: total.closed && child.closed, tied: total.tied || child.tied)
+    Fit(
+        piece: total.piece,
+        cost: total.cost + child.cost,
+        notes: total.notes | child.notes,
+        closed: total.closed && child.closed,
+        tied: total.tied || child.tied,
+    )
 }
 
 fn seed(fit: Fitter, n: Node) -> Fit {
-    if n.closed || fit.mode == Partial || n.token == Bare || n.token == NumberNode || n.token ==
-        BooleanNode || n.token == NullNode {
+    if n.closed
+        || fit.mode == Partial
+        || n.token == Bare
+        || n.token == NumberNode
+        || n.token == BooleanNode
+        || n.token == NullNode {
         Fit(piece: 0, cost: n.cost, notes: n.notes, closed: n.closed, tied: false)
     } else {
         Fit(piece: 0, cost: n.cost + 1, notes: n.notes | EOF, closed: false, tied: false)
@@ -82,8 +101,12 @@ fn ascii_alnum(c: u8) -> bool {
     std.int.is_ascii_alpha(c) || std.int.is_ascii_digit(c)
 }
 
-fn name_rank(mut fit: Fitter, left: String, right: String, punctuation: u64) -> Result[Option[u64],
-    Refusal] {
+fn name_rank(
+    mut fit: Fitter,
+    left: String,
+    right: String,
+    punctuation: u64,
+) -> Result[Option[u64], Refusal] {
     use_work(mut fit, int.saturating_add(string.byte_len(left), string.byte_len(right)))?
     if left == right {
         return Ok(Some(0))
@@ -103,11 +126,13 @@ fn name_rank(mut fit: Fitter, left: String, right: String, punctuation: u64) -> 
             j += 1
         }
         if i == list.len(a) || j == list.len(b) {
-            return Ok(if i == list.len(a) && j == list.len(b) {
-                Some(punctuation)
-            } else {
-                None
-            })
+            return Ok(
+                if i == list.len(a) && j == list.len(b) {
+                    Some(punctuation)
+                } else {
+                    None
+                },
+            )
         }
         if std.int.to_ascii_lower(a[i]) != std.int.to_ascii_lower(b[j]) {
             return Ok(None)
@@ -246,15 +271,21 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
             }
         }
         let identity = n.token == Quoted || n.token == RawText
-        let mut outcome = leaf(mut fit, n, QuotedText(string.from(string_value)), if identity {
-            0
-        } else {
-            2
-        }, if identity {
-            0
-        } else {
-            COERCE
-        })?
+        let mut outcome = leaf(
+            mut fit,
+            n,
+            QuotedText(string.from(string_value)),
+            if identity {
+                0
+            } else {
+                2
+            },
+            if identity {
+                0
+            } else {
+                COERCE
+            },
+        )?
         if !n.closed && n.token == Quoted && fit.mode == Final {
             outcome.cost += 1
             outcome.notes |= EOF
@@ -282,15 +313,21 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
             return Error(expected(Boolean))
         }
         let identity = n.token == BooleanNode
-        return leaf(mut fit, n, Literal(string.from(value)), if identity {
-            0
-        } else {
-            1
-        }, if identity {
-            0
-        } else {
-            COERCE
-        })
+        return leaf(
+            mut fit,
+            n,
+            Literal(string.from(value)),
+            if identity {
+                0
+            } else {
+                1
+            },
+            if identity {
+                0
+            } else {
+                COERCE
+            },
+        )
     }
     if op == 11 || op == 12 {
         if !number(text) {
@@ -303,15 +340,21 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
             return Error(expected(Number))
         }
         let identity = n.token == NumberNode
-        return leaf(mut fit, n, Literal(string.from(text)), if identity {
-            0
-        } else {
-            1
-        }, if identity {
-            0
-        } else {
-            COERCE
-        })
+        return leaf(
+            mut fit,
+            n,
+            Literal(string.from(text)),
+            if identity {
+                0
+            } else {
+                1
+            },
+            if identity {
+                0
+            } else {
+                COERCE
+            },
+        )
     }
     if !number(text) {
         return Error(expected(Number))
@@ -321,15 +364,21 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
         return Error(expected(Number))
     }
     let identity = n.token == NumberNode && text == integral
-    leaf(mut fit, n, Literal(take integral), if identity {
-        0
-    } else {
-        1
-    }, if identity {
-        0
-    } else {
-        COERCE
-    })
+    leaf(
+        mut fit,
+        n,
+        Literal(take integral),
+        if identity {
+            0
+        } else {
+            1
+        },
+        if identity {
+            0
+        } else {
+            COERCE
+        },
+    )
 }
 
 fn index_name(index: u64) -> String {
@@ -338,14 +387,20 @@ fn index_name(index: u64) -> String {
     take out
 }
 
-fn array_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, item_shape: u64,
-    mut fit: Fitter) -> Result[Fit, Refusal] {
+fn array_fit(
+    plan: std.json.JsonPlan,
+    source: String,
+    arena: Arena,
+    id: u64,
+    item_shape: u64,
+    mut fit: Fitter,
+) -> Result[Fit, Refusal] {
     let n = view arena.nodes[id]
     let mut parts: List[u64] = list.new()
     let mut total = seed(fit, n)
     if n.token != ArrayNode {
-        let child = visit(plan, source, arena, id, item_shape, mut fit) ?=> |take e| at_path(take e,
-            "0")
+        let child = visit(plan, source, arena, id, item_shape, mut fit)
+            ?=> |take e| at_path(take e, "0")
         total = child
         total.cost += 1
         total.notes |= COERCE
@@ -376,8 +431,14 @@ fn array_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, ite
     Ok(total)
 }
 
-fn object_map(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, value_shape: u64,
-    mut fit: Fitter) -> Result[Fit, Refusal] {
+fn object_map(
+    plan: std.json.JsonPlan,
+    source: String,
+    arena: Arena,
+    id: u64,
+    value_shape: u64,
+    mut fit: Fitter,
+) -> Result[Fit, Refusal] {
     let n = view arena.nodes[id]
     if n.token != ObjectNode {
         return Error(expected(Object))
@@ -444,8 +505,13 @@ fn omit(mut total: Fit) {
     total.notes |= OMIT
 }
 
-fn omit_field(mut total: Fit, mut fields: List[(String, u64)], name: String, has_default: bool,
-    mut fit: Fitter) -> Result[(), Refusal] {
+fn omit_field(
+    mut total: Fit,
+    mut fields: List[(String, u64)],
+    name: String,
+    has_default: bool,
+    mut fit: Fitter,
+) -> Result[(), Refusal] {
     omit(mut total)
     if !has_default {
         let absent = piece(mut fit, Literal("null"))?
@@ -454,8 +520,13 @@ fn omit_field(mut total: Fit, mut fields: List[(String, u64)], name: String, has
     Ok(())
 }
 
-fn select_field(arena: Arena, start: Option[u64], key: String, skip: Option[u64],
-    mut fit: Fitter) -> Result[(Option[u64], u64), Refusal] {
+fn select_field(
+    arena: Arena,
+    start: Option[u64],
+    key: String,
+    skip: Option[u64],
+    mut fit: Fitter,
+) -> Result[(Option[u64], u64), Refusal] {
     let mut selected: Option[u64] = None
     let mut best = 2u64
     let mut entry = start
@@ -479,9 +550,17 @@ fn select_field(arena: Arena, start: Option[u64], key: String, skip: Option[u64]
     Ok((selected, best))
 }
 
-fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, definition: u64,
-    declared: List[std.json.Field], skip: Option[u64], implied: bool, mut fit: Fitter) -> Result[
-    Fit, Refusal] {
+fn record_fit(
+    plan: std.json.JsonPlan,
+    source: String,
+    arena: Arena,
+    id: u64,
+    definition: u64,
+    declared: List[std.json.Field],
+    skip: Option[u64],
+    implied: bool,
+    mut fit: Fitter,
+) -> Result[Fit, Refusal] {
     let n = view arena.nodes[id]
     let object = n.token == ObjectNode && !implied
     let mut fields: List[(String, u64)] = list.new()
@@ -502,8 +581,10 @@ fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, de
             return Error(expected(Object))
         }
         if implied {
-            let (explicit, _) = select_field(arena, n.first, declared[required].name, skip,
-                mut fit)?
+            let (
+                explicit,
+                _,
+            ) = select_field(arena, n.first, declared[required].name, skip, mut fit)?
             if explicit != None {
                 return Error(expected(Object))
             }
@@ -566,12 +647,22 @@ fn record_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, de
     Ok(total)
 }
 
-fn tagged(mut fit: Fitter, name: String, child: Fit, overhead: u64, notes: u64) -> Result[Fit,
-    Refusal] {
+fn tagged(
+    mut fit: Fitter,
+    name: String,
+    child: Fit,
+    overhead: u64,
+    notes: u64,
+) -> Result[Fit, Refusal] {
     let mut fields: List[(String, u64)] = list.with_capacity(1)
     list.push(mut fields, (string.from(name), child.piece))
-    Ok(Fit(piece: piece(mut fit, Fields(take fields))?, cost: child.cost + overhead,
-        notes: child.notes | notes, closed: child.closed, tied: child.tied))
+    Ok(Fit(
+        piece: piece(mut fit, Fields(take fields))?,
+        cost: child.cost + overhead,
+        notes: child.notes | notes,
+        closed: child.closed,
+        tied: child.tied,
+    ))
 }
 
 fn prose_name(mut fit: Fitter, source: String, name: String) -> Result[bool, Refusal] {
@@ -582,9 +673,11 @@ fn prose_name(mut fit: Fitter, source: String, name: String) -> Result[bool, Ref
     }
     for i in 0u64 .. list.len(raw) - size + 1 {
         use_work(mut fit, size)?
-        if (i == 0 || !ascii_alnum(raw[i - 1])) && (i + size == list.len(raw) || !ascii_alnum(
-            raw[i + size])) && string.is_boundary(source, i) && string.is_boundary(source, i +
-            size) && std.string.eq_ignore_case(string.slice(source, i, i + size), name) {
+        if (i == 0 || !ascii_alnum(raw[i - 1]))
+            && (i + size == list.len(raw) || !ascii_alnum(raw[i + size]))
+            && string.is_boundary(source, i)
+            && string.is_boundary(source, i + size)
+            && std.string.eq_ignore_case(string.slice(source, i, i + size), name) {
             return Ok(true)
         }
     }
@@ -606,8 +699,14 @@ fn consider(mut best: Option[Fit], result: Fit) {
     best = Some(result)
 }
 
-fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, variants: List[
-    std.json.Variant], mut fit: Fitter) -> Result[Fit, Refusal] {
+fn sum_fit(
+    plan: std.json.JsonPlan,
+    source: String,
+    arena: Arena,
+    id: u64,
+    variants: List[std.json.Variant],
+    mut fit: Fitter,
+) -> Result[Fit, Refusal] {
     let n = view arena.nodes[id]
     let mut selected: Option[Fit] = None
     let mut pending: Option[String] = None
@@ -642,14 +741,19 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
                         return Error(expected(Enum))
                     }
                     let variant = view variants[index]
-                    let value = visit(plan, source, arena, first, variant.fields[0],
-                        mut fit) ?=> |take e| at_path(take e, variant.name)
-                    let wrapped = tagged(mut fit, variant.name, value, best_rank, if best_rank ==
-                        0 {
-                        0
-                    } else {
-                        NAME
-                    })?
+                    let value = visit(plan, source, arena, first, variant.fields[0], mut fit)
+                        ?=> |take e| at_path(take e, variant.name)
+                    let wrapped = tagged(
+                        mut fit,
+                        variant.name,
+                        value,
+                        best_rank,
+                        if best_rank == 0 {
+                            0
+                        } else {
+                            NAME
+                        },
+                    )?
                     return Ok(joined(wrapped, seed(fit, n)))
                 }
             }
@@ -682,8 +786,8 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
             if n.token != Quoted && n.token != Bare && n.token != RawText {
                 continue
             }
-            if fit.mode == Partial && (!n.closed || n.token == Bare && n.hi == string.byte_len(
-                source)) {
+            if fit.mode == Partial
+                && (!n.closed || n.token == Bare && n.hi == string.byte_len(source)) {
                 return Error(Pending(""))
             }
             let rank = name_rank(mut fit, n.value, variant.name, 2)?
@@ -693,15 +797,25 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
                 } else {
                     cost
                 }
-                consider(mut selected, leaf(mut fit, n, QuotedText(string.from(variant.name)),
-                    score, if score == 0 {
-                    0
-                } else {
-                    NAME
-                })?)
+                consider(
+                    mut selected,
+                    leaf(
+                        mut fit,
+                        n,
+                        QuotedText(string.from(variant.name)),
+                        score,
+                        if score == 0 {
+                            0
+                        } else {
+                            NAME
+                        },
+                    )?,
+                )
             } else if prose_name(mut fit, n.value, variant.name)? {
-                consider(mut selected,
-                    leaf(mut fit, n, QuotedText(string.from(variant.name)), 3, NAME)?)
+                consider(
+                    mut selected,
+                    leaf(mut fit, n, QuotedText(string.from(variant.name)), 3, NAME)?,
+                )
             }
             continue
         }
@@ -711,11 +825,24 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
             if let Some(rank) = name_rank(mut fit, item.value, variant.name, 2)? {
                 let record = plan.facts[definition].form
                 if let Record(fields) = plan.shapes[record] {
-                    let trial = record_fit(plan, source, arena, id, record, fields, Some(tag),
-                        false, mut fit)
+                    let trial = record_fit(
+                        plan,
+                        source,
+                        arena,
+                        id,
+                        record,
+                        fields,
+                        Some(tag),
+                        false,
+                        mut fit,
+                    )
                     match take trial {
-                        Ok(value) => consider(mut selected, tagged(mut fit, variant.name, value, 1 +
-                            rank, COERCE | NAME)?),
+                        Ok(
+                            value,
+                        ) => consider(
+                            mut selected,
+                            tagged(mut fit, variant.name, value, 1 + rank, COERCE | NAME)?,
+                        ),
                         Error(Limit(kind)) => return Error(Limit(kind)),
                         Error(Pending(take path)) => {
                             pending = Some(take path)
@@ -743,8 +870,14 @@ fn sum_fit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, varia
     Error(expected(Enum))
 }
 
-fn match_shape(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, shape: u64,
-    mut fit: Fitter) -> Result[Fit, Refusal] {
+fn match_shape(
+    plan: std.json.JsonPlan,
+    source: String,
+    arena: Arena,
+    id: u64,
+    shape: u64,
+    mut fit: Fitter,
+) -> Result[Fit, Refusal] {
     let entry = view arena.nodes[id]
     match plan.shapes[shape] {
         Atom(op) => match_atom(source, entry, op, mut fit),
@@ -786,8 +919,14 @@ fn match_shape(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, s
     }
 }
 
-fn visit(plan: std.json.JsonPlan, source: String, arena: Arena, id: u64, requested: u64,
-    mut fit: Fitter) -> Result[Fit, Refusal] {
+fn visit(
+    plan: std.json.JsonPlan,
+    source: String,
+    arena: Arena,
+    id: u64,
+    requested: u64,
+    mut fit: Fitter,
+) -> Result[Fit, Refusal] {
     use_work(mut fit, 1)?
     let shape = plan.facts[requested].form
     let key = (shape, id)
