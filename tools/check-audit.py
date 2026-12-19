@@ -2,9 +2,9 @@ import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as source:
-    card = json.load(source)
+    report = json.load(source)
 
-packages = card["packages"]
+packages = report["result"]["packages"]
 if len(packages) != 1 or packages[0]["id"] != "hirsel.ai/llm@1":
     raise SystemExit("expected one packed llm binding")
 package = packages[0]["card"]
