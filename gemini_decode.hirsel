@@ -94,7 +94,7 @@ fn decode_call(
         let mut id = string.from("gemini:")
         string.push(mut id, progress.response_id)
         string.push(mut id, ":")
-        string.push_u64(mut id, index)
+        string.push_uint(mut id, index, 10, 0, '0')
         take id
     } else {
         let Some(id) = existing else {

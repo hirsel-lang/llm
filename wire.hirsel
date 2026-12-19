@@ -80,7 +80,7 @@ pub fn classify_at(
         return classify(api, status, headers, body)
     }
     let mut canonical = string.new()
-    string.push_u64(mut canonical, delay)
+    string.push_uint(mut canonical, delay, 10, 0, '0')
     let mut hint: List[(String, String)] = list.with_capacity(1)
     list.push(mut hint, ("retry-after-ms", take canonical))
     classify(api, status, hint, body)

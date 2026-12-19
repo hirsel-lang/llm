@@ -257,7 +257,7 @@ fn put_none(mut text: String, key: String, nulls: bool) -> Field {
 
 fn layout(item: Args, nulls: bool) -> Layout {
     let mut text = string.from("{\"n\":")
-    string.push_u64(mut text, int.widen(item.n))
+    string.push_uint(mut text, int.widen(item.n), 10, 0, '0')
     let n_end = string.byte_len(text)
     string.push(mut text, ",\"hue\":\"")
     string.push(mut text, hue_name(item.hue))
@@ -276,7 +276,7 @@ fn layout(item: Args, nulls: bool) -> Layout {
                 if i > 0 {
                     string.push(mut text, ",")
                 }
-                string.push_u64(mut text, int.widen(values[i]))
+                string.push_uint(mut text, int.widen(values[i]), 10, 0, '0')
                 list.push(mut ends, string.byte_len(text))
             }
             string.push(mut text, "]")
@@ -464,7 +464,7 @@ fn check_notes(notes: sap.Notes, omitted: bool, prefix: String) -> Result[(), St
         let want = kinds[i] == Omitted && omitted
         if sap.has(notes, kinds[i]) != want {
             let mut what = string.from("repair note ")
-            string.push_u64(mut what, i)
+            string.push_uint(mut what, i, 10, 0, '0')
             string.push(
                 mut what,
                 if want {
@@ -486,7 +486,7 @@ fn refusal_name(r: sap.Refusal) -> String {
         Empty => string.push(mut out, "empty"),
         Syntax(at) => {
             string.push(mut out, "syntax ")
-            string.push_u64(mut out, at)
+            string.push_uint(mut out, at, 10, 0, '0')
         },
         Mismatch(path, _) => {
             string.push(mut out, "mismatch ")

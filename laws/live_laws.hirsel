@@ -103,7 +103,7 @@ fn fixture(
         send_reply,
     )
     let mut origin = string.from("http://127.0.0.1:")
-    string.push_u64(mut origin, int.widen(address.port))
+    string.push_uint(mut origin, int.widen(address.port), 10, 0, '0')
     let endpoint = result.unwrap(std.http_client.endpoint(std.http_client.handle(pool), origin))
     (take endpoint, take server)
 }
@@ -460,7 +460,7 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
         send_reply,
     )
     let mut origin = string.from("https://llm.test:")
-    string.push_u64(mut origin, int.widen(address.port))
+    string.push_uint(mut origin, int.widen(address.port), 10, 0, '0')
     let endpoint = result.unwrap(std.http_client.endpoint(std.http_client.handle(pool), origin))
     let key = result.unwrap(secret.seal(b"fixture-wrong-destination", "tls_send(other.test)"))
     let outcome = live.complete(
