@@ -309,6 +309,43 @@ fn can_close(raw: Bytes, after: u64, end: u64, is_key: bool) -> bool {
     false
 }
 
+fn hex(c: u8) -> bool {
+    std.int.is_ascii_digit(c) || c >= b'a' && c <= b'f' || c >= b'A' && c <= b'F'
+}
+
+// Whether the input ends inside the escape at pos, including between the halves of an
+// escaped surrogate pair. The string is then unfinished, not malformed.
+fn cut_escape(raw: Bytes, pos: u64, end: u64) -> bool {
+    if pos + 1 == end {
+        return true
+    }
+    if raw[pos + 1] != b'u' {
+        return false
+    }
+    if pos + 6 > end {
+        return true
+    }
+    let c = raw[pos + 3]
+    let high = (raw[pos + 2] == b'd' || raw[pos + 2] == b'D')
+        && (c == b'8' || c == b'9' || c == b'a' || c == b'b' || c == b'A' || c == b'B')
+    if !high || pos + 12 <= end {
+        return false
+    }
+    for i in pos + 6 .. end {
+        let ok = if i == pos + 6 {
+            raw[i] == b'\\'
+        } else if i == pos + 7 {
+            raw[i] == b'u'
+        } else {
+            hex(raw[i])
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 fn read_quoted(
     source: String,
     raw: Bytes,
@@ -334,8 +371,9 @@ fn read_quoted(
             break
         }
         if c == b'\\' {
-            if pos + 1 == end {
-                return Error(Syntax(pos))
+            if cut_escape(raw, pos, end) {
+                pos = end
+                break
             }
             let next = raw[pos + 1]
             if next == b'\'' && quote == b'\'' {
@@ -485,6 +523,7 @@ fn candidate(
     mut pos: u64,
     end: u64,
     l: Limits,
+    mode: Mode,
     mut arena: Arena,
 ) -> Result[u64, Refusal] {
     let mut stack: List[Frame] = list.new()
@@ -574,7 +613,8 @@ fn candidate(
     }
     for frame in stack {
         arena.nodes[frame.node].hi = pos
-        if frame.stage == Value || frame.stage == Colon {
+        // A key still waiting for its value is a repair only when the input is final.
+        if mode == Final && (frame.stage == Value || frame.stage == Colon) {
             mark(mut arena.nodes[frame.node], EOF)
         }
     }
@@ -639,7 +679,13 @@ fn skip_array(raw: Bytes, start: u64, end: u64, mut arena: Arena) -> Result[u64,
     Ok(pos)
 }
 
-fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[Arena, Refusal] {
+fn scan(
+    source: String,
+    l: Limits,
+    mode: Mode,
+    raw_root: bool,
+    array_root: bool,
+) -> Result[Arena, Refusal] {
     let input = string.as_bytes(source)
     let n = list.len(input)
     if n > l.input_bytes {
@@ -667,7 +713,7 @@ fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[A
         || string.slice(source, first, end) == "null"
     if primitive || b == b'{' || b == b'[' {
         let start = list.len(arena.nodes)
-        match candidate(source, input, mut pos, n, l, mut arena) {
+        match candidate(source, input, mut pos, n, l, mode, mut arena) {
             Ok(root) => {
                 let cost = if end <= pos {
                     0u64
@@ -710,7 +756,7 @@ fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[A
                 }
                 if pos < close {
                     let start = list.len(arena.nodes)
-                    match candidate(source, input, mut pos, close, l, mut arena) {
+                    match candidate(source, input, mut pos, close, l, mode, mut arena) {
                         Ok(root) => choose(mut arena, l, root, 1)?,
                         Error(Limit(kind)) => return Error(Limit(kind)),
                         Error(_) => list.truncate(mut arena.nodes, start),
@@ -724,7 +770,7 @@ fn scan(source: String, l: Limits, raw_root: bool, array_root: bool) -> Result[A
         } else if c == b'{' || c == b'[' {
             let start = list.len(arena.nodes)
             let from = pos
-            match candidate(source, input, mut pos, end, l, mut arena) {
+            match candidate(source, input, mut pos, end, l, mode, mut arena) {
                 Ok(root) => choose(mut arena, l, root, 1)?,
                 Error(Limit(kind)) => return Error(Limit(kind)),
                 Error(_) => {

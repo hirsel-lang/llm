@@ -167,3 +167,613 @@ fn adversarial_is_bounded() -> Result[(), String] {
         Error("recursive arm changed result")
     }
 }
+
+// Streamed tool arguments. Each generated object is written by `layout`, which records
+// where every value ends, so the expected preview at each byte comes from the text's
+// construction and the partial-mode rules, never from SAP.
+
+pub type Hue: key + codec = Red | Green | Blue
+
+pub type Args: codec {
+    n: u8,
+    hue: Hue,
+    name: String,
+    tags: Option[List[u16]],
+    note: Option[String]
+}
+
+type Quoted {
+    open: u64,
+    ends: List[u64],
+    scalars: List[String]
+}
+
+type Field = Absent | Null(u64) | Text(Quoted) | Numbers(u64, List[u64])
+
+type Layout {
+    text: String,
+    n_end: u64,
+    hue_end: u64,
+    name: Quoted,
+    tags: Field,
+    note: Field
+}
+
+type Expect = Nothing | Waiting(String) | Shown(Args, bool)
+
+fn hue_name(hue: Hue) -> String {
+    match hue {
+        Red => "Red",
+        Green => "Green",
+        Blue => "Blue",
+    }
+}
+
+fn put_quoted(mut text: String, value: String) -> Quoted {
+    let open = string.byte_len(text)
+    string.push(mut text, "\"")
+    let mut ends: List[u64] = list.new()
+    let mut scalars: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(value, at) {
+        let code = char.to_u32(c)
+        if c == '"' {
+            string.push(mut text, "\\\"")
+        } else if c == '\\' {
+            string.push(mut text, "\\\\")
+        } else if code < 32 {
+            let digits = "0123456789ABCDEF"
+            string.push(mut text, "\\u00")
+            string.push(
+                mut text,
+                string.slice(digits, int.widen(code / 16), int.widen(code / 16) + 1),
+            )
+            string.push(
+                mut text,
+                string.slice(digits, int.widen(code % 16), int.widen(code % 16) + 1),
+            )
+        } else {
+            string.push(mut text, string.slice(value, at, next))
+        }
+        list.push(mut ends, string.byte_len(text))
+        list.push(mut scalars, string.from(string.slice(value, at, next)))
+        at = next
+    }
+    string.push(mut text, "\"")
+    Quoted(open, ends, scalars)
+}
+
+// The std writer omits a None field. `nulls` writes it as an explicit null instead,
+// which is equally valid JSON and common in model output.
+fn put_none(mut text: String, key: String, nulls: bool) -> Field {
+    if !nulls {
+        return Absent
+    }
+    string.push(mut text, key)
+    let at = string.byte_len(text)
+    string.push(mut text, "null")
+    Null(at)
+}
+
+fn layout(item: Args, nulls: bool) -> Layout {
+    let mut text = string.from("{\"n\":")
+    string.push_u64(mut text, int.widen(item.n))
+    let n_end = string.byte_len(text)
+    string.push(mut text, ",\"hue\":\"")
+    string.push(mut text, hue_name(item.hue))
+    string.push(mut text, "\"")
+    let hue_end = string.byte_len(text)
+    string.push(mut text, ",\"name\":")
+    let name = put_quoted(mut text, item.name)
+    let tags = match item.tags {
+        None => put_none(mut text, ",\"tags\":", nulls),
+        Some(values) => {
+            string.push(mut text, ",\"tags\":")
+            let open = string.byte_len(text)
+            string.push(mut text, "[")
+            let mut ends: List[u64] = list.new()
+            for i in 0u64 .. list.len(values) {
+                if i > 0 {
+                    string.push(mut text, ",")
+                }
+                string.push_u64(mut text, int.widen(values[i]))
+                list.push(mut ends, string.byte_len(text))
+            }
+            string.push(mut text, "]")
+            Numbers(open, take ends)
+        },
+    }
+    let note = match item.note {
+        None => put_none(mut text, ",\"note\":", nulls),
+        Some(value) => {
+            string.push(mut text, ",\"note\":")
+            Text(put_quoted(mut text, value))
+        },
+    }
+    string.push(mut text, "}")
+    Layout(text: take text, n_end, hue_end, name: take name, tags: take tags, note: take note)
+}
+
+// The scalars whose whole encoding precedes byte k, once the opening quote has arrived.
+fn provisional(q: Quoted, k: u64) -> Option[String] {
+    if k <= q.open {
+        return None
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(q.ends) {
+        if q.ends[i] > k {
+            break
+        }
+        string.push(mut out, q.scalars[i])
+    }
+    Some(take out)
+}
+
+// A null counts once its delimiter arrives; until then the optional field is omitted.
+fn optional_text(f: Field, k: u64) -> (Option[String], bool) {
+    match f {
+        Absent => (None, true),
+        Null(at) => (None, k < at + 5),
+        Text(q) => if let Some(value) = provisional(q, k) {
+            (Some(value), false)
+        } else {
+            (None, true)
+        },
+        Numbers(_, _) => fail("text layout"),
+    }
+}
+
+// Array elements count once their delimiter arrives; an unfinished final element is dropped.
+fn optional_numbers(f: Field, k: u64, values: Option[List[u16]]) -> (Option[List[u16]], bool) {
+    match f {
+        Absent => (None, true),
+        Null(at) => (None, k < at + 5),
+        Numbers(open, ends) => {
+            if k <= open {
+                return (None, true)
+            }
+            let Some(all) = values else {
+                fail("numbers layout")
+            }
+            let mut kept: List[u16] = list.new()
+            for i in 0u64 .. list.len(ends) {
+                if ends[i] < k {
+                    list.push(mut kept, all[i])
+                }
+            }
+            (Some(take kept), false)
+        },
+        Text(_) => fail("numbers layout"),
+    }
+}
+
+fn expect(item: Args, lay: Layout, k: u64) -> Expect {
+    if k == 0 {
+        return Nothing
+    }
+    if k <= lay.n_end {
+        return Waiting("/n")
+    }
+    if k < lay.hue_end {
+        return Waiting("/hue")
+    }
+    let Some(name) = provisional(lay.name, k) else {
+        return Waiting("/name")
+    }
+    let (tags, tags_omitted) = optional_numbers(lay.tags, k, item.tags)
+    let (note, note_omitted) = optional_text(lay.note, k)
+    Shown(Args(n: item.n, hue: item.hue, name, tags, note), tags_omitted || note_omitted)
+}
+
+fn expect_final(item: Args, lay: Layout) -> (Args, bool) {
+    let Shown(value, omitted) = expect(item, lay, string.byte_len(lay.text)) else {
+        fail("closed layout")
+    }
+    (take value, omitted)
+}
+
+pub fn same(a: Args, b: Args) -> bool {
+    a.n == b.n && a.hue == b.hue && a.name == b.name && a.tags == b.tags && a.note == b.note
+}
+
+fn generated() -> List[Args] {
+    let hues: List[Hue] = [Red, Blue]
+    let names = ["", "x", "\u{e9}\"", "\u{65e5}\u{1f642}\n\u{1}\\"]
+    let mut out: List[Args] = list.new()
+    for n in [0u8, 7u8, 255u8] {
+        for hue in hues {
+            for name in names {
+                for tags_case in 0u64 .. 3 {
+                    for note_case in 0u64 .. 2 {
+                        let tags: Option[List[u16]] = if tags_case == 0 {
+                            None
+                        } else if tags_case == 1 {
+                            Some(list.new())
+                        } else {
+                            Some([1u16, 200u16])
+                        }
+                        let note: Option[String] = if note_case == 0 {
+                            None
+                        } else {
+                            Some(string.from("\u{fc}\\"))
+                        }
+                        list.push(
+                            mut out,
+                            Args(n, hue, name: string.from(name), tags: take tags, note: take note),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    take out
+}
+
+// Bytes of b that form whole UTF-8 scalars; the rest is an unfinished tail to carry.
+pub fn complete_len(b: Bytes) -> u64 {
+    let n = list.len(b)
+    let mut i = n
+    while i > 0 && n - i < 4 {
+        i -= 1
+        let c = b[i]
+        if c & 0xC0 != 0x80 {
+            let width = if c < 0x80 {
+                1u64
+            } else if c >= 0xF0 {
+                4u64
+            } else if c >= 0xE0 {
+                3u64
+            } else {
+                2u64
+            }
+            return if i + width > n {
+                i
+            } else {
+                n
+            }
+        }
+    }
+    n
+}
+
+fn at_prefix(what: String, prefix: String) -> String {
+    let mut message = string.from(what)
+    string.push(mut message, " at ")
+    std.json.push_quoted(mut message, prefix)
+    take message
+}
+
+fn check_notes(notes: sap.Notes, omitted: bool, prefix: String) -> Result[(), String] {
+    let kinds: List[
+        sap.Kind,
+    ] = [
+        TrailingComma,
+        MissingComma,
+        BareKey,
+        SingleQuote,
+        RawControl,
+        RepairedQuote,
+        Comment,
+        ClosedAtEof,
+        Extracted,
+        Coerced,
+        NameMatched,
+        Omitted,
+    ]
+    for i in 0u64 .. list.len(kinds) {
+        let want = kinds[i] == Omitted && omitted
+        if sap.has(notes, kinds[i]) != want {
+            let mut what = string.from("repair note ")
+            string.push_u64(mut what, i)
+            string.push(
+                mut what,
+                if want {
+                    " missing"
+                } else {
+                    " added"
+                },
+            )
+            return Error(at_prefix(what, prefix))
+        }
+    }
+    Ok(())
+}
+
+fn refusal_name(r: sap.Refusal) -> String {
+    let mut out = string.new()
+    match r {
+        Schema => string.push(mut out, "schema"),
+        Empty => string.push(mut out, "empty"),
+        Syntax(at) => {
+            string.push(mut out, "syntax ")
+            string.push_u64(mut out, at)
+        },
+        Mismatch(path, _) => {
+            string.push(mut out, "mismatch ")
+            string.push(mut out, path)
+        },
+        Ambiguous(path) => {
+            string.push(mut out, "ambiguous ")
+            string.push(mut out, path)
+        },
+        Pending(path) => {
+            string.push(mut out, "pending ")
+            string.push(mut out, path)
+        },
+        Limit(_) => string.push(mut out, "limit"),
+        Decode(_) => string.push(mut out, "decode"),
+        Codec(_) => string.push(mut out, "codec"),
+    }
+    take out
+}
+
+fn check_prefix(
+    t: sap.Target[Args],
+    item: Args,
+    lay: Layout,
+    prefix: String,
+) -> Result[(), String] {
+    let k = string.byte_len(prefix)
+    let mut out = string.new()
+    let aligned = sap.align(t, prefix, sap.limits(), Partial, mut out)
+    match expect(item, lay, k) {
+        Nothing => if let Error(Empty) = aligned {} else {
+            return Error(at_prefix("empty prefix not refused as empty", prefix))
+        },
+        Waiting(path) => {
+            let Error(Pending(actual)) = aligned else {
+                return Error(at_prefix("unfinished required value surfaced", prefix))
+            }
+            if actual != path {
+                let mut what = string.from("pending path ")
+                string.push(mut what, actual)
+                string.push(mut what, " instead of ")
+                string.push(mut what, path)
+                return Error(at_prefix(what, prefix))
+            }
+        },
+        Shown(want, omitted) => {
+            let done = match aligned {
+                Ok(done) => done,
+                Error(refusal) => {
+                    let mut what = string.from("provisional value refused: ")
+                    string.push(mut what, refusal_name(refusal))
+                    return Error(at_prefix(what, prefix))
+                },
+            }
+            check_notes(done.notes, omitted, prefix)?
+            if done.complete != (k == string.byte_len(lay.text)) {
+                return Error(at_prefix("completion changed", prefix))
+            }
+            let Ok(preview) = sap.partial(t, prefix, sap.limits()) else {
+                return Error(at_prefix("aligned preview did not decode", prefix))
+            }
+            if !same(preview.value, want) {
+                return Error(at_prefix("provisional value changed", prefix))
+            }
+        },
+    }
+    if k > 0 {
+        let mut tight = sap.limits()
+        tight.input_bytes = k
+        let mut scratch = string.new()
+        if let Error(Limit(_)) = sap.align(t, prefix, tight, Partial, mut scratch) {
+            return Error(at_prefix("exact input budget refused", prefix))
+        }
+        tight.input_bytes = k - 1
+        if let Error(
+            Limit(InputBytes),
+        ) = sap.align(t, prefix, tight, Partial, mut scratch) {} else {
+            return Error(at_prefix("input budget not enforced", prefix))
+        }
+    }
+    Ok(())
+}
+
+// Feed the canonical text one transport byte at a time and hand SAP only whole scalars.
+fn check_stream(t: sap.Target[Args], item: Args, lay: Layout) -> Result[(), String] {
+    let raw = string.as_bytes(lay.text)
+    let mut carried: Bytes = list.new()
+    let mut seen = string.new()
+    check_prefix(t, item, lay, seen)?
+    for at in 0u64 .. list.len(raw) {
+        list.push(mut carried, raw[at])
+        let ready = complete_len(carried)
+        if ready == list.len(carried) {
+            let Ok(text) = string.from_utf8(replace(mut carried, list.new())) else {
+                return Error("carried bytes were not text")
+            }
+            string.push(mut seen, text)
+        } else if ready != 0 {
+            return Error("carry kept a whole scalar")
+        }
+        check_prefix(t, item, lay, seen)?
+    }
+    if seen != lay.text || list.len(carried) != 0 {
+        return Error("carry lost bytes")
+    }
+    Ok(())
+}
+
+fn anthropic_body(args: String) -> Bytes {
+    let mut s = string.from(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"pick\",\"input\":{}}}\n\n",
+    )
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_scalar(args, at) {
+        string.push(
+            mut s,
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":",
+        )
+        std.json.push_quoted(mut s, string.slice(args, at, next))
+        string.push(mut s, "}}\n\n")
+        at = next
+    }
+    string.push(
+        mut s,
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    string.into_bytes(take s)
+}
+
+fn assembled(events: List[llm.Event]) -> Result[llm.Assembler, String] {
+    let mut a = llm.assembler(llm.bounds())
+    for event in events {
+        if let Error(_) = llm.push(mut a, event) {
+            return Error("assembly refused a provider event")
+        }
+    }
+    Ok(take a)
+}
+
+/// Stream `args` as a provider tool call, one transport byte at a time, and require that
+/// no prefix yields a dispatchable reply before the provider terminal. Returns how many
+/// event prefixes already held a closed value and how many held one repaired at EOF.
+pub fn dispatch_waits_for_terminal[T](
+    t: sap.Target[T],
+    args: String,
+) -> Result[(u64, u64), String] {
+    let target = llm.anthropic_target("fixture")
+    let body = anthropic_body(args)
+    let mut d = wire.decoder(target, llm.bounds())
+    let mut events: List[llm.Event] = list.new()
+    let mut early = 0u64
+    let mut repaired = 0u64
+    let mut seen = 0u64
+    for at in 0u64 .. list.len(body) {
+        if let Error(_) = wire.feed(mut d, list.slice(body, at, at + 1), mut events) {
+            return Error("provider byte refused")
+        }
+        let count = list.len(events)
+        if count == seen {
+            continue
+        }
+        seen = count
+        let done = if let Done(_) = events[count - 1] {
+            true
+        } else {
+            false
+        }
+        match llm.finish(assembled(events)?) {
+            Error(Truncated) => if done {
+                return Error("terminal turn refused")
+            },
+            Ok(reply) => {
+                if !done {
+                    return Error("tool call dispatchable before provider completion")
+                }
+                if list.len(reply.message.blocks) != 1 {
+                    return Error("finished turn changed its blocks")
+                }
+                let ToolCall(call) = reply.message.blocks[0] else {
+                    return Error("finished turn lost the tool call")
+                }
+                if call.args != args {
+                    return Error("finished tool arguments changed")
+                }
+            },
+            Error(_) => return Error("assembly refused"),
+        }
+        if done {
+            continue
+        }
+        let shown = llm.partial(assembled(events)?)
+        for block in shown.blocks {
+            if let ToolCall(call) = block {
+                if let Ok(value) = sap.parse(t, call.args, sap.limits()) {
+                    if value.complete {
+                        early += 1
+                    } else {
+                        repaired += 1
+                    }
+                }
+            }
+        }
+    }
+    if let Error(_) = wire.finish(mut d, mut events) {
+        return Error("provider terminal refused")
+    }
+    Ok((early, repaired))
+}
+
+@test
+fn streamed_arguments_agree_at_every_byte() -> Result[(), String] {
+    let codec: std.codec.Codec[Args] = std.codec.of()
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    let Ok(
+        format,
+    ) = (
+        std.json.interop(
+            std.json.IgnoreUnknown,
+        ) : Result[std.json.Format[Args], std.json.TypedError]
+    ) else {
+        return Error("std format refused")
+    }
+    for item in generated() {
+        let mut written = string.new()
+        let mut scratch: Bytes = list.new()
+        if let Error(_) = std.json.push_typed(mut written, format, item, mut scratch) {
+            return Error("std writer refused")
+        }
+        for nulls in [false, true] {
+            let lay = layout(item, nulls)
+            if !nulls && written != lay.text {
+                return Error(at_prefix("canonical layout differs from std writer", written))
+            }
+            let Ok(typed) = std.json.from_string(format, lay.text, 1048576) else {
+                return Error(at_prefix("typed decoding refused", lay.text))
+            }
+            let Ok(final) = sap.parse(t, lay.text, sap.limits()) else {
+                return Error(at_prefix("closed canonical value refused", lay.text))
+            }
+            let (_, absent) = expect_final(item, lay)
+            if !same(typed, item) || !same(final.value, typed) || !final.complete {
+                return Error(at_prefix("final value differs from typed decoding", lay.text))
+            }
+            check_notes(final.notes, absent, lay.text)?
+            check_stream(t, item, lay)?
+            let (early, repaired) = dispatch_waits_for_terminal(t, lay.text)?
+            if early == 0 || repaired == 0 {
+                return Error(at_prefix("stream never held an early or repaired value", lay.text))
+            }
+        }
+    }
+    Ok(())
+}
+
+// A split inside an escape, including between UTF-16 surrogate halves, shows only the
+// scalars already finished.
+@test
+fn split_escapes_stay_provisional() -> Result[(), String] {
+    let codec: std.codec.Codec[String] = std.codec.of()
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    let raw = "\"\\ud83d\\ude42\\u00e9\\\"x"
+    let steps = [
+        (13u64, "\u{1f642}"),
+        (19u64, "\u{1f642}\u{e9}"),
+        (21u64, "\u{1f642}\u{e9}\""),
+        (22u64, "\u{1f642}\u{e9}\"x"),
+    ]
+    for k in 1u64 .. string.byte_len(raw) + 1 {
+        let mut want = string.new()
+        for step in steps {
+            if step.0 <= k {
+                want = string.from(step.1)
+            }
+        }
+        let Ok(preview) = sap.partial(t, string.slice(raw, 0, k), sap.limits()) else {
+            return Error(at_prefix("split escape refused", string.slice(raw, 0, k)))
+        }
+        if preview.value != want {
+            return Error(at_prefix(
+                "split escape changed the provisional text",
+                string.slice(raw, 0, k),
+            ))
+        }
+    }
+    Ok(())
+}

@@ -167,3 +167,149 @@ fn finish(take failures: String) -> Result[(), String] {
         Error(take failures)
     }
 }
+
+// Malformed or repaired tool arguments, kept apart from the canonical streamed set in
+// sap_laws. Prefixes of these inputs need not be monotone: a prefix may be refused or
+// show a different value than the settled input. Each prefix must still end in a
+// value or an ordinary refusal, and the settled input must give the value and repair
+// notes derived by hand.
+type Repair {
+    raw: String,
+    value: Option[sap_laws.Args],
+    notes: List[sap.Kind]
+}
+
+fn tool_args(
+    n: u8,
+    hue: sap_laws.Hue,
+    name: String,
+    take tags: Option[List[u16]],
+) -> sap_laws.Args {
+    sap_laws.Args(n, hue, name: string.from(name), tags: take tags, note: None)
+}
+
+fn repairs() -> List[Repair] {
+    [
+        Repair(
+            raw: "{n: 7, hue: 'Red', name: 'caf\u{e9}', tags: [1, 2,], note: null}",
+            value: Some(tool_args(7, Red, "caf\u{e9}", Some([1u16, 2u16]))),
+            notes: [BareKey, SingleQuote, TrailingComma],
+        ),
+        Repair(
+            raw: "Sure:\n```json\n{\"n\":7,\"hue\":\"Red\",\"name\":\"x\"}\n```\nDone.",
+            value: Some(tool_args(7, Red, "x", None)),
+            notes: [Extracted, Omitted],
+        ),
+        Repair(
+            raw: "{\"n\":\"7\",\"hue\":\"blue\",\"name\":\"x\"}",
+            value: Some(tool_args(7, Blue, "x", None)),
+            notes: [Coerced, NameMatched, Omitted],
+        ),
+        Repair(
+            raw: "{\"n\":7 \"hue\":\"Red\" \"name\":\"x\"}",
+            value: Some(tool_args(7, Red, "x", None)),
+            notes: [MissingComma, Omitted],
+        ),
+        Repair(
+            raw: "{\"n\":7,\"hue\":\"Red\",/* why */\"name\":\"x\"}",
+            value: Some(tool_args(7, Red, "x", None)),
+            notes: [Comment, Omitted],
+        ),
+        Repair(
+            raw: "{\"n\":7,\"hue\":\"Red\",\"name\":\"a\u{1}b\"}",
+            value: Some(tool_args(7, Red, "a\u{1}b", None)),
+            notes: [RawControl, Omitted],
+        ),
+        Repair(
+            raw: "{\"n\":7,\"hue\":\"Red\",\"name\":\"\u{e9}",
+            value: Some(tool_args(7, Red, "\u{e9}", None)),
+            notes: [ClosedAtEof, Omitted],
+        ),
+        Repair(
+            raw: "{\"n\":7,\"hue\":\"Red\",\"name\":\"x\\",
+            value: Some(tool_args(7, Red, "x", None)),
+            notes: [ClosedAtEof, Omitted],
+        ),
+        Repair(raw: "{\"n\":256,\"hue\":\"Red\",\"name\":\"x\"}", value: None, notes: []),
+    ]
+}
+
+fn repair_failure(what: String, raw: String) -> String {
+    let mut message = string.from(what)
+    string.push(mut message, " for ")
+    std.json.push_quoted(mut message, raw)
+    take message
+}
+
+@test
+fn streamed_repairs_settle_without_dispatch() -> Result[(), String] {
+    let codec: std.codec.Codec[sap_laws.Args] = std.codec.of()
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    let kinds: List[
+        sap.Kind,
+    ] = [
+        TrailingComma,
+        MissingComma,
+        BareKey,
+        SingleQuote,
+        RawControl,
+        RepairedQuote,
+        Comment,
+        ClosedAtEof,
+        Extracted,
+        Coerced,
+        NameMatched,
+        Omitted,
+    ]
+    for case in repairs() {
+        let raw = string.as_bytes(case.raw)
+        let mut carried: Bytes = list.new()
+        let mut seen = string.new()
+        for at in 0u64 .. list.len(raw) {
+            list.push(mut carried, raw[at])
+            if sap_laws.complete_len(carried) == list.len(carried) {
+                let Ok(text) = string.from_utf8(replace(mut carried, list.new())) else {
+                    return Error(repair_failure("carried bytes were not text", case.raw))
+                }
+                string.push(mut seen, text)
+            }
+            match sap.partial(t, seen, sap.limits()) {
+                Ok(_) => (),
+                Error(Pending(_)) => (),
+                Error(Mismatch(_, _)) => (),
+                Error(Syntax(_)) => (),
+                Error(Empty) => (),
+                Error(Ambiguous(_)) => (),
+                Error(
+                    _,
+                ) => return Error(repair_failure(
+                    "prefix hit a limit or decoder refusal",
+                    case.raw,
+                )),
+            }
+        }
+        match (sap.parse(t, case.raw, sap.limits()), case.value) {
+            (Ok(settled), Some(want)) => {
+                if !sap_laws.same(settled.value, want) {
+                    return Error(repair_failure("repair changed the value", case.raw))
+                }
+                for kind in kinds {
+                    if sap.has(settled.notes, kind) != list.contains(case.notes, kind) {
+                        return Error(repair_failure("repair notes changed", case.raw))
+                    }
+                }
+            },
+            (Error(Mismatch(_, _)), None) => (),
+            _ => return Error(repair_failure("repair outcome changed", case.raw)),
+        }
+        let (_, repaired) = sap_laws.dispatch_waits_for_terminal(t, case.raw)?
+        if let Some(_) = case.value {
+            if repaired == 0 {
+                return Error(repair_failure("no repaired prefix reached dispatch", case.raw))
+            }
+        }
+    }
+    Ok(())
+}

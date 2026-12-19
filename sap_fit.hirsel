@@ -256,6 +256,14 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
     use_work(mut fit, string.byte_len(text))?
     if op == 13 || op == 2 {
         let composite = n.token == ObjectNode || n.token == ArrayNode
+        // An unfinished unquoted token may still become null, a boolean or a number.
+        if fit.mode == Partial
+            && !n.closed
+            && !composite
+            && n.token != Quoted
+            && n.token != RawText {
+            return Error(Pending(""))
+        }
         let string_value = if composite {
             use_work(mut fit, n.hi - n.lo)?
             string.slice(source, n.lo, n.hi)

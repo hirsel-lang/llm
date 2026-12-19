@@ -183,7 +183,7 @@ fn aligned(
     } else {
         false
     }
-    let mut arena = scan(input, l, is_raw_root(plan, plan.root), array_root)?
+    let mut arena = scan(input, l, mode, is_raw_root(plan, plan.root), array_root)?
     add_spans(plan, mut arena, l)?
     let mut fit = Fitter(
         pieces: list.new(),
