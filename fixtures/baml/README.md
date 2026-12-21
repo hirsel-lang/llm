@@ -54,8 +54,7 @@ that SAP returns a semantic refusal or a decodable value.
 | `untranslatable(recursive BAML type alias)` | 21 |
 | `untranslatable(string literal outside Hirsel variant syntax)` | 22 |
 
-With the pinned Hirsel toolchain on PATH, regenerate with
-`tools/harvest /tmp/ref-baml`. The fixture inputs and upstream assertions
+The cases are restated from the pinned revision below. The fixture inputs and upstream assertions
 retain the accompanying Apache-2.0 license.
 
 [Upstream corpus](https://github.com/BoundaryML/baml/tree/dd7bc974eee07b442d1b0b3061d7990d0e0adc81/baml_language/crates/bex_sap/src/tests)

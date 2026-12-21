@@ -18,7 +18,42 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      allow: '{".":"Net,Clock,Secret"}'
-      checks: tools/check-packed
+      tests: |
+        . --grant Tasks
+      required: |
+        hirsel.ai/llm@1/live_laws/plaintext_protected_header_sends_nothing
+        hirsel.ai/llm@1/live_laws/protected_header_cannot_cross_its_destination
+      floors: '{". --grant Tasks": 38}'
+
+  consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: e5cdc5b55c300f0ea3665cba276db0fedf40c428
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@a64703b894fa2256282d081223bb9d1bc986735d
+      - name: Build the consumer check tool
+        working-directory: ci-testing/tools/consumer
+        run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
+      - name: Pack llm
+        run: hirsel pack . --frozen -o examples/consumer/llm.hpkg > examples/consumer/LLM.pack
+      - name: Stage the consumer
+        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "${{ github.workspace }}/examples/consumer" -- stage LLM
+      - name: Lock, build, run and audit the consumer
+        working-directory: examples/consumer
+        run: |
+          hirsel lock .
+          hirsel build . --frozen -o check-consumer
+          ./check-consumer
+          hirsel audit . --frozen --json > audit.json
+      - name: Check the audit
+        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "${{ github.workspace }}/examples/consumer" -- audit llm

@@ -40,15 +40,12 @@ provider omits an ID. Replay omits those synthetic IDs on the Gemini wire.
 
 ## Verification
 
-Use a Hirsel toolchain with package content v5 support.
-
 ```sh
-hirsel check . --locked
-hirsel test . --locked --rerun --test-timeout 300 -j 2
-tools/check-packed
+hirsel check . --frozen
+hirsel test . --all --frozen --grant Tasks --test-timeout 300 -j 2
 ```
 
-The check packs this package, stages and runs the downstream example, and
+The `consumer` CI job, using `hirsel-lang/testing` `tools/consumer`, packs this package, stages and runs the downstream example, and
 inspects the exact reached authority for every exported definition. The
 example constructs its own witnesses for a record, default, enum and
 validating via type. It runs with zero host grants. The compiler checks the

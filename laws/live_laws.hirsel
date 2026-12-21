@@ -134,7 +134,8 @@ fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
-    let owner = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
+    let owner = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
     let (
         take endpoint,
         take server,
@@ -178,7 +179,8 @@ fn stop_closes_connection(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
     let (
         take endpoint,
         take server,
@@ -209,7 +211,8 @@ fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] 
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
     let (
         take endpoint,
         take server,
@@ -224,7 +227,7 @@ fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] 
         llm.bounds(),
         5000000000,
     )
-    if let Error(Transport(Uncertain(Write(_)))) = outcome {} else {
+    if let Error(Transport(Http(Write(_)))) = outcome {} else {
         return Error("plaintext credential was not refused by TLS")
     }
     if let Ok(true) = task.join(take server) {} else {
@@ -249,7 +252,8 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
     let unavailable =
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     let (take first, take first_server) = fixture(net, clock, tasks, pool, unavailable, b"", false)
@@ -301,7 +305,8 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
     let (
         take first,
         take first_server,
@@ -363,7 +368,7 @@ fn deadline_during_read_is_typed(tasks: Tasks) -> Result[(), String] waits {
     let mut manual = take hand
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
+    let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, PublicWeb1, settings()))
     let (
         take endpoint,
         take server,
@@ -415,7 +420,8 @@ fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] wait
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, settings()))
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
     let (
         take endpoint,
         take server,
@@ -448,7 +454,7 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
     let (time, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
-    let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, settings()))
+    let pool = result.unwrap(std.http_client.pool(net, time, tasks, System, PublicWeb1, settings()))
     let (
         take listener,
         address,
@@ -471,7 +477,7 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
         llm.bounds(),
         5000000000,
     )
-    if let Error(Transport(Uncertain(Write(Denied)))) = outcome {} else {
+    if let Error(Transport(Http(Write(Denied)))) = outcome {} else {
         return Error("wrong TLS destination was not denied")
     }
     if let Ok(true) = task.join(take server) {} else {

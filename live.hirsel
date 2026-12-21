@@ -25,7 +25,7 @@ fn protected_name(auth: llm.Auth) -> String {
     }
 }
 
-fn request(w: llm.Wire, key: Option[Secret]) -> Result[std.http_client.Call, llm.Error] {
+fn request(w: llm.Wire, key: Option[Secret[Bytes]]) -> Result[std.http_client.Call, llm.Error] {
     let name = protected_name(w.auth)
     let mut headers: List[std.http_client.Header] = list.new()
     for (header, content) in w.headers {
@@ -213,7 +213,7 @@ fn read_response(
 
 fn exchange_attempt(
     e: std.http_client.Endpoint,
-    key: Option[Secret],
+    key: Option[Secret[Bytes]],
     w: llm.Wire,
     b: llm.Bounds,
     api: Option[llm.Api],
@@ -238,7 +238,7 @@ fn exchange_attempt(
 
 pub fn exchange(
     e: std.http_client.Endpoint,
-    key: Option[Secret],
+    key: Option[Secret[Bytes]],
     w: llm.Wire,
     b: llm.Bounds,
     deadline_ns: u64,
@@ -278,7 +278,7 @@ fn deliver(
 
 pub fn stream_at(
     e: std.http_client.Endpoint,
-    key: Option[Secret],
+    key: Option[Secret[Bytes]],
     t: llm.Target,
     r: llm.Request,
     b: llm.Bounds,
@@ -323,7 +323,7 @@ pub fn stream_at(
 
 pub fn stream(
     e: std.http_client.Endpoint,
-    key: Option[Secret],
+    key: Option[Secret[Bytes]],
     t: llm.Target,
     r: llm.Request,
     b: llm.Bounds,
@@ -335,7 +335,7 @@ pub fn stream(
 
 pub fn complete(
     e: std.http_client.Endpoint,
-    key: Option[Secret],
+    key: Option[Secret[Bytes]],
     t: llm.Target,
     r: llm.Request,
     b: llm.Bounds,

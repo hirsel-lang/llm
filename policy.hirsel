@@ -66,7 +66,7 @@ fn backoff_delay(b: Backoff, attempt: u64, mut rng: std.rand.Pcg) -> u64 {
 
 pub type Route: send {
     endpoint: std.http_client.Endpoint,
-    key: Option[Secret],
+    key: Option[Secret[Bytes]],
     target: llm.Target
 }
 

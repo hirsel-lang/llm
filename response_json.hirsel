@@ -174,10 +174,13 @@ pub fn without_cache(raw: llm.Usage, at: u64) -> Result[llm.Usage, llm.Error] {
 }
 
 pub fn openai_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
-    let envelope = match field(doc, "error") {
-        Some(detail) => detail,
-        None => view doc,
+    match field(doc, "error") {
+        Some(detail) => envelope_error(detail, status, retry),
+        None => envelope_error(doc, status, retry),
     }
+}
+
+fn envelope_error(envelope: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
     if let Some(code) = value(envelope, "code") {
         return error(status, code, retry)
     }
