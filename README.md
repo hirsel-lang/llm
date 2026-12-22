@@ -17,8 +17,8 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   Calls request identity encoding and reject unsupported response encodings.
 - `policy` adds retry and ordered routing. Bound its `Backoff` (from `fixed_backoff` or
   `exponential_backoff`) with `max_attempts` or `deadline_ms`.
-  Any output received ends retry eligibility, including a tool call held
-  back until its provider completes it. Unknown POST delivery ends the
+  A delivered event ends retry eligibility. A failed stream first delivers
+  any tool call still held back. Unknown POST delivery ends the
   attempt. An HTTP-date retry requires the caller's wall-time sample.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
   Generate a tool's schema with `schema`, repair tool arguments with `parse`,
@@ -56,7 +56,7 @@ binding ceiling for the entire package.
 
 | Reached exports | Authority |
 |---|---|
-| `live/{attempt,complete,exchange,stream,stream_at}` | Net, Clock, Secret |
+| `live/{complete,exchange,stream,stream_at}` | Net, Clock, Secret |
 | `policy/{complete,stream}` | Net, Clock, Secret |
 | All other exports, including policy decisions | Pure |
 

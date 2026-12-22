@@ -309,6 +309,9 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
         if !allow_partial && (call.id == "" || call.name == "") {
             return Error(Parse(at))
         }
+        if !allow_partial && call.args == "" && progress.b.args_bytes < 2 {
+            return Error(TooLarge(ArgsBytes))
+        }
         if call.id != "" {
             if map.get(ids, call.id) != None {
                 return Error(Parse(at))
@@ -323,9 +326,6 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
             if call.args != "" {
                 list.push(mut out, ToolCallDelta(index, string.from(call.args)))
             } else if !allow_partial {
-                if progress.b.args_bytes < 2 {
-                    return Error(TooLarge(ArgsBytes))
-                }
                 list.push(mut out, ToolCallDelta(index, "{}"))
             }
             if !allow_partial || llm.whole_object(call.args) {
@@ -371,9 +371,27 @@ pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[()
     accept(d.dialect, mut d.framing, mut d.state, input, mut out)
 }
 
-/// Whether the model has started a call that no event shows yet.
-pub fn holds_call(d: Decoder) -> bool {
-    !d.state.terminal && list.len(d.state.calls) != 0
+/// Emits the calls held for a turn that will not finish, without ending them.
+pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
+    if d.state.terminal || list.is_empty(d.state.calls) {
+        return
+    }
+    let mut index = d.state.count
+    for call in d.state.calls {
+        if call.id != "" && call.name != "" {
+            list.push(mut out, ToolCallStart(index, string.from(call.id), string.from(call.name)))
+            if call.args != "" {
+                list.push(mut out, ToolCallDelta(index, string.from(call.args)))
+            }
+            index += 1
+        }
+    }
+    if let Ok(counts) = response_json.without_cache(d.state.counts, 0) {
+        list.push(mut out, Usage(counts))
+    } else {
+        list.push(mut out, Usage(llm.usage()))
+    }
+    list.clear(mut d.state.calls)
 }
 
 pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {

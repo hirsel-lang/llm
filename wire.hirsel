@@ -40,12 +40,11 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     }
 }
 
-/// Whether the model has produced output that no event shows yet: Chat names a call in full only
-/// once the turn ends.
-pub fn holds_output(d: Decoder) -> bool {
-    match d {
-        ChatDecoder(state) => openai_chat.holds_call(state),
-        _ => false,
+/// Emits output held back for a turn that has failed: Chat names its calls only once the turn
+/// ends. Call it after an error from `feed` or `finish`, or when the transport drops the stream.
+pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
+    if let ChatDecoder(mut state) = d {
+        openai_chat.release(mut state, mut out)
     }
 }
 
