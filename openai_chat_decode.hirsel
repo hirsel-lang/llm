@@ -84,6 +84,9 @@ fn text_part(
     let index = if let Some(index) = previous {
         index
     } else {
+        if part == "" {
+            return Ok(())
+        }
         // Chat messages encode content before calls. Leaving a new content slot after a
         // buffered call would move it ahead of the call in the replay message.
         if list.len(progress.calls) != 0 {
@@ -141,14 +144,19 @@ fn call_part(
         }
         list.push(mut progress.calls, CallFragment(index: wire_index, id: "", name: "", args: ""))
     }
+    // Some servers repeat the whole id and name on every fragment.
     if let Some(id) = response_json.optional_text(doc, "id", at)? {
-        reserve_text(mut progress, string.byte_len(id))?
-        string.push(mut progress.calls[slot].id, id)
+        if id != progress.calls[slot].id {
+            reserve_text(mut progress, string.byte_len(id))?
+            string.push(mut progress.calls[slot].id, id)
+        }
     }
     if let Some(details) = response_json.field(doc, "function") {
         if let Some(name) = response_json.optional_text(details, "name", at)? {
-            reserve_text(mut progress, string.byte_len(name))?
-            string.push(mut progress.calls[slot].name, name)
+            if name != progress.calls[slot].name {
+                reserve_text(mut progress, string.byte_len(name))?
+                string.push(mut progress.calls[slot].name, name)
+            }
         }
         if let Some(args) = response_json.optional_text(details, "arguments", at)? {
             if string.byte_len(args)
@@ -209,6 +217,25 @@ fn message(
     Ok(())
 }
 
+fn is_empty(dialect: llm.ChatDialect, doc: std.json.Json, at: u64) -> Result[bool, llm.Error] {
+    if let Some(field) = dialect.reasoning_field {
+        if response_json.zero_length(doc, field, at)? == false {
+            return Ok(false)
+        }
+    }
+    if !response_json.zero_length(doc, "content", at)?
+        || !response_json.zero_length(doc, "refusal", at)? {
+        return Ok(false)
+    }
+    Ok(
+        match response_json.field(doc, "tool_calls") {
+            None => true,
+            Some(Arr(calls)) => seq.len(calls) == 0,
+            Some(_) => return Error(Parse(at)),
+        },
+    )
+}
+
 fn reduce(
     dialect: llm.ChatDialect,
     mut progress: State,
@@ -237,13 +264,18 @@ fn reduce(
         if response_json.number(choice, "index") != Some(0) {
             return Error(Parse(at))
         }
-        if let Some(_) = progress.stop {
-            return Error(Parse(at))
-        }
         let field = if full_body {
             "message"
         } else {
             "delta"
+        }
+        if let Some(_) = progress.stop {
+            if let Some(late) = response_json.field(choice, field) {
+                if !is_empty(dialect, late, at)? {
+                    return Error(Parse(at))
+                }
+            }
+            continue
         }
         if let Some(content) = response_json.field(choice, field) {
             message(dialect, mut progress, content, full_body, at, mut out)?
@@ -274,7 +306,7 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
     }
     let counts = response_json.without_cache(progress.counts, at)?
     for call in progress.calls {
-        if !allow_partial && (call.id == "" || call.name == "" || call.args == "") {
+        if !allow_partial && (call.id == "" || call.name == "") {
             return Error(Parse(at))
         }
         if call.id != "" {
@@ -286,10 +318,19 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
     }
     let mut index = progress.count
     for call in progress.calls {
-        if call.id != "" && call.name != "" && call.args != "" {
+        if call.id != "" && call.name != "" {
             list.push(mut out, ToolCallStart(index, string.from(call.id), string.from(call.name)))
-            list.push(mut out, ToolCallDelta(index, string.from(call.args)))
-            list.push(mut out, ToolCallEnd(index))
+            if call.args != "" {
+                list.push(mut out, ToolCallDelta(index, string.from(call.args)))
+            } else if !allow_partial {
+                if progress.b.args_bytes < 2 {
+                    return Error(TooLarge(ArgsBytes))
+                }
+                list.push(mut out, ToolCallDelta(index, "{}"))
+            }
+            if !allow_partial || llm.whole_object(call.args) {
+                list.push(mut out, ToolCallEnd(index))
+            }
             index += 1
         }
     }
@@ -328,6 +369,11 @@ fn accept(
 
 pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
     accept(d.dialect, mut d.framing, mut d.state, input, mut out)
+}
+
+/// Whether the model has started a call that no event shows yet.
+pub fn holds_call(d: Decoder) -> bool {
+    !d.state.terminal && list.len(d.state.calls) != 0
 }
 
 pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {

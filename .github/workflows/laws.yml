@@ -55,13 +55,16 @@ jobs:
         hirsel.ai/llm@1/wire_laws/assembler_keeps_signed_empty_thinking_and_usage_snapshots
         hirsel.ai/llm@1/wire_laws/chat_parallel_calls_stay_apart_and_reads_late_usage
         hirsel.ai/llm@1/wire_laws/chat_request_matches_reference
+        hirsel.ai/llm@1/wire_laws/cut_calls_stay_out_of_the_reply
+        hirsel.ai/llm@1/wire_laws/finished_calls_read_in_every_spelling
         hirsel.ai/llm@1/wire_laws/gemini_request_matches_reference
         hirsel.ai/llm@1/wire_laws/gemini_signed_parts_survive_terminal_chunk
         hirsel.ai/llm@1/wire_laws/hostile_wire_is_bounded_and_errors_classify
         hirsel.ai/llm@1/wire_laws/responses_item_done_reconciles_arguments_and_keeps_reasoning
         hirsel.ai/llm@1/wire_laws/responses_request_matches_reference
+        hirsel.ai/llm@1/wire_laws/stream_errors_carry_their_documented_status
         hirsel.ai/llm@1/wire_laws/terminal_contracts_and_whole_stream_parity
-      floors: '{". --grant Tasks": 38}'
+      floors: '{". --grant Tasks": 41}'
 
   consumer:
     runs-on: ubuntu-24.04

@@ -363,7 +363,10 @@ fn snapshot(
         args_snapshot(mut progress, item, args, at, mut out)?
         if finish_item && !partial_item && !provider_partial && !progress.items[item].ended {
             if args == "" {
-                return Error(Parse(at))
+                if progress.b.args_bytes < 2 {
+                    return Error(TooLarge(ArgsBytes))
+                }
+                list.push(mut out, ToolCallDelta(progress.items[item].block, "{}"))
             }
             list.push(mut out, ToolCallEnd(progress.items[item].block))
             progress.items[item].ended = true

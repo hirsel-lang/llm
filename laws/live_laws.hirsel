@@ -300,8 +300,8 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     Ok(())
 }
 
-@test
-fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
+/// The text of a stream whose first route fails after output, once the backup stays unused.
+fn failed_once(tasks: Tasks, body: Bytes) -> Result[String, String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -310,15 +310,7 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let (
         take first,
         take first_server,
-    ) = fixture(
-        net,
-        clock,
-        tasks,
-        pool,
-        stream_head(),
-        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"delivered\"}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
-        false,
-    )
+    ) = fixture(net, clock, tasks, pool, stream_head(), body, false)
     let (
         take backup,
         take backup_server,
@@ -350,7 +342,7 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let Error(failed) = attempt else {
         return Error("post-delivery failure became a backup reply")
     }
-    if list.len(failed.attempts) != 1 || text != "delivered" {
+    if list.len(failed.attempts) != 1 {
         return Error("post-delivery retry or lost partial text")
     }
     if let Overloaded(None) = failed.attempts[0].error {} else {
@@ -359,6 +351,23 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let _ = task.join(take first_server)
     let _ = std.task.cancel_join(take backup_server)
     let _ = std.task.cancel_join(take sim)
+    Ok(take text)
+}
+
+@test
+fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
+    let shown = failed_once(
+        tasks,
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"delivered\"}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
+    )?
+    if shown != "delivered" {
+        return Error("lost partial text")
+    }
+    // Chat names a call in full only at the end, so this output has shown no event.
+    let _ = failed_once(
+        tasks,
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":\",\"name\":\"a\"},\"id\":\"t0\"}]}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
+    )?
     Ok(())
 }
 

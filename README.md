@@ -17,7 +17,8 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   Calls request identity encoding and reject unsupported response encodings.
 - `policy` adds retry and ordered routing. Bound its `Backoff` (from `fixed_backoff` or
   `exponential_backoff`) with `max_attempts` or `deadline_ms`.
-  A delivered event ends retry eligibility. Unknown POST delivery ends the
+  Any output received ends retry eligibility, including a tool call held
+  back until its provider completes it. Unknown POST delivery ends the
   attempt. An HTTP-date retry requires the caller's wall-time sample.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
   Generate a tool's schema with `schema`, repair tool arguments with `parse`,
@@ -28,7 +29,9 @@ The pure wire layer returns errors through `Result`. For incremental
 delivery, push each received event into an assembler. On an error,
 `llm.partial` takes the assembler and returns the blocks received so far.
 A successful `llm.finish` requires a provider terminal. Only a successful
-turn should be replayed or used to call a tool. Usage fields are optional
+turn should be replayed or used to call a tool. A turn that ends at a length
+limit, a filter or a refusal omits tool calls whose arguments were cut off;
+`llm.partial` keeps them as unfinished blocks. Usage fields are optional
 snapshots. Input excludes cached tokens, and output includes reasoning
 tokens where the provider reports them.
 
@@ -53,7 +56,7 @@ binding ceiling for the entire package.
 
 | Reached exports | Authority |
 |---|---|
-| `live/{complete,exchange,stream,stream_at}` | Net, Clock, Secret |
+| `live/{attempt,complete,exchange,stream,stream_at}` | Net, Clock, Secret |
 | `policy/{complete,stream}` | Net, Clock, Secret |
 | All other exports, including policy decisions | Pure |
 

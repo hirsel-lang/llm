@@ -69,13 +69,13 @@ fn decode_call(
     at: u64,
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
-    let Some(args) = response_json.field(doc, "args") else {
-        return Error(Parse(at))
+    let serialized = match response_json.field(doc, "args") {
+        None => string.from("{}"),
+        Some(args) => match args {
+            Obj(_) => response_json.compact(args),
+            _ => return Error(Parse(at)),
+        },
     }
-    let Obj(_) = args else {
-        return Error(Parse(at))
-    }
-    let serialized = response_json.compact(args)
     if string.byte_len(serialized) > progress.b.args_bytes {
         return Error(TooLarge(ArgsBytes))
     }
@@ -265,10 +265,11 @@ fn retry_info(problem: std.json.Json) -> Option[u64] {
     chosen
 }
 
-fn provider_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
+fn provider_error(doc: std.json.Json, sent: u16, retry: Option[u64]) -> llm.Error {
     let Some(problem) = response_json.field(doc, "error") else {
-        return response_json.error(status, "", retry)
+        return response_json.error(sent, "", retry)
     }
+    let status = response_json.problem_status(sent, problem)
     let delay = if let Some(_) = retry {
         retry
     } else {
@@ -335,8 +336,12 @@ fn reduce(
         return Error(Parse(at))
     }
     for candidate in candidates {
-        if let Some(_) = progress.stop {
-            return Error(Parse(at))
+        // Some models repeat finishReason STOP on every chunk; the last one counts.
+        match progress.stop {
+            None => (),
+            Some(Stop) => (),
+            Some(ToolUse) => (),
+            Some(_) => return Error(Parse(at)),
         }
         if let Some(index) = response_json.number(candidate, "index") {
             if index != 0 {
@@ -370,7 +375,8 @@ fn commit(mut progress: State, mut out: List[llm.Event]) -> Result[(), llm.Error
         return Error(Truncated)
     }
     let mut raw = progress.counts
-    if let Some(n) = raw.output {
+    if raw.output != None || raw.reasoning != None {
+        let n = response_json.zero_default(raw.output)
         let thought = response_json.zero_default(raw.reasoning)
         if thought > 18446744073709551615u64 - n {
             return Error(Parse(0))

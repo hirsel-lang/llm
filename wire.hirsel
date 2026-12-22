@@ -40,6 +40,15 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     }
 }
 
+/// Whether the model has produced output that no event shows yet: Chat names a call in full only
+/// once the turn ends.
+pub fn holds_output(d: Decoder) -> bool {
+    match d {
+        ChatDecoder(state) => openai_chat.holds_call(state),
+        _ => false,
+    }
+}
+
 pub fn whole(
     t: llm.Target,
     body: Bytes,

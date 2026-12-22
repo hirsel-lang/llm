@@ -286,6 +286,23 @@ pub fn stream_at(
     wall_ms: Option[u64],
     on: scoped fn(llm.Event) -> Control waits,
 ) -> Result[End, llm.Error] waits {
+    let mut produced = false
+    attempt(e, key, t, r, b, deadline_ns, wall_ms, mut produced, on)
+}
+
+/// `stream_at`, setting `produced` once the model has output anything, whether or not an event
+/// showed it. Repeating the request after that generates, and bills, the output again.
+pub fn attempt(
+    e: std.http_client.Endpoint,
+    key: Option[Secret[Bytes]],
+    t: llm.Target,
+    r: llm.Request,
+    b: llm.Bounds,
+    deadline_ns: u64,
+    wall_ms: Option[u64],
+    mut produced: bool,
+    on: scoped fn(llm.Event) -> Control waits,
+) -> Result[End, llm.Error] waits {
     let w = wire.build(t, r, Stream)?
     let mut decoder = wire.decoder(t, b)
     let mut batch: List[llm.Event] = list.new()
@@ -302,6 +319,9 @@ pub fn stream_at(
         wall_ms,
         scoped fn(chunk: Bytes) -> Result[Control, llm.Error] waits {
             let fed = wire.feed(mut decoder, chunk, mut batch)
+            if list.len(batch) != 0 || wire.holds_output(decoder) {
+                produced = true
+            }
             let next = deliver(mut batch, mut terminal, mut stopped, on)
             fed?
             Ok(next)

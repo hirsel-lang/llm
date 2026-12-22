@@ -207,9 +207,9 @@ pub fn stream(
             return Error(exhausted(take attempts, Some(Deadline)))
         }
         let current = view plan.routes[route]
-        let mut delivered = false
+        let mut produced = false
         started += 1
-        let outcome = live.stream_at(
+        let outcome = live.attempt(
             current.endpoint,
             current.key,
             current.target,
@@ -217,17 +217,15 @@ pub fn stream(
             bounds,
             deadline_ns,
             plan.wall_ms,
-            scoped fn(event: llm.Event) -> live.Control waits {
-                delivered = true
-                on(event)
-            },
+            mut produced,
+            on,
         )
         let issue = match take outcome {
             Ok(end) => return Ok((end, take attempts)),
             Error(take error) => take error,
         }
         let now = host.mono_ns(clock)
-        if delivered || !falls_through(issue) {
+        if produced || !falls_through(issue) {
             list.push(mut attempts, Attempt(route, error: take issue))
             return Error(exhausted(take attempts, None))
         }

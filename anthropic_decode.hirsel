@@ -15,6 +15,9 @@ type Progress: send {
     ids: Map[String, bool],
     text_bytes: u64,
     counts: llm.Usage,
+    /// A closed call with no argument text: a call without parameters, or one cut off before
+    /// them. The next block or the stop reason tells which.
+    bare: Option[u64],
     stop: Option[llm.StopReason],
     started: bool,
     terminal: bool
@@ -27,6 +30,7 @@ fn progress(b: llm.Bounds) -> Progress {
         ids: map.new(),
         text_bytes: 0,
         counts: llm.usage(),
+        bare: None,
         stop: None,
         started: false,
         terminal: false,
@@ -114,6 +118,7 @@ fn begin(
     if index >= state.b.blocks {
         return Error(TooLarge(Blocks))
     }
+    end_bare(mut state, mut events)
     let kind_name = response_json.text_required(doc, "type", at)?
     let mut slot = Content(
         kind: PlainText,
@@ -273,12 +278,21 @@ fn close(
             if state.b.args_bytes < 2 {
                 return Error(TooLarge(ArgsBytes))
             }
-            list.push(mut events, ToolCallDelta(index, "{}"))
+            state.bare = Some(index)
+            state.blocks[index].closed = true
+            return Ok(())
         }
         list.push(mut events, ToolCallEnd(index))
     }
     state.blocks[index].closed = true
     Ok(())
+}
+
+fn end_bare(mut state: Progress, mut events: List[llm.Event]) {
+    if let Some(index) = replace(mut state.bare, None) {
+        list.push(mut events, ToolCallDelta(index, "{}"))
+        list.push(mut events, ToolCallEnd(index))
+    }
 }
 
 fn commit(mut state: Progress, at: u64, mut events: List[llm.Event]) -> Result[(), llm.Error] {
@@ -289,6 +303,11 @@ fn commit(mut state: Progress, at: u64, mut events: List[llm.Event]) -> Result[(
         if !slot.closed {
             return Error(Parse(at))
         }
+    }
+    match stop {
+        Length => (),
+        Refused => (),
+        _ => end_bare(mut state, mut events),
     }
     list.push(mut events, Usage(state.counts))
     list.push(mut events, Done(take stop))

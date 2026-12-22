@@ -493,3 +493,229 @@ fn anthropic_seal_survives_replay() -> Result[(), String] {
         Error("cross-model signed replay was sent")
     }
 }
+
+/// The complete calls a stream's reply holds, as name and arguments, and the call count
+/// `partial` keeps.
+fn settled_calls(t: llm.Target, body: Bytes) -> Result[(String, u64), String] {
+    let mut parser = wire.decoder(t, llm.bounds())
+    let mut events: List[llm.Event] = list.new()
+    for at in 0u64 .. list.len(body) {
+        if let Error(_) = wire.feed(mut parser, list.slice(body, at, at + 1), mut events) {
+            return Error("stream refused")
+        }
+    }
+    if let Error(_) = wire.finish(mut parser, mut events) {
+        return Error("stream did not finish")
+    }
+    let mut half = llm.assembler(llm.bounds())
+    for event in events {
+        if let Error(_) = llm.push(mut half, event) {
+            return Error("assembly refused valid event")
+        }
+    }
+    let mut kept = 0u64
+    let shown = llm.partial(take half)
+    for block in shown.blocks {
+        if let ToolCall(_) = block {
+            kept += 1
+        }
+    }
+    let reply = assemble_events(events)?
+    let mut calls = string.new()
+    for block in reply.message.blocks {
+        if let ToolCall(call) = block {
+            string.push(mut calls, call.name)
+            string.push(mut calls, call.args)
+        }
+    }
+    Ok((take calls, kept))
+}
+
+/// bug: a call whose arguments the token limit, a refusal or a filter cut off is in the
+/// finished reply, so a caller runs it with half its arguments.
+/// oracle: each provider's stop reasons: Anthropic "max_tokens" and "refusal" (the last
+/// block may be incomplete though content_block_stop follows), Chat "length" and
+/// "content_filter". The first call of each stream is whole by hand, the second is not.
+@test
+fn cut_calls_stay_out_of_the_reply() -> Result[(), String] {
+    let cases: List[
+        (llm.Target, Bytes, String),
+    ] = [
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t0\",\"name\":\"a\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"1}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"b\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"y\\\":\\\"ha\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            "{\"x\":1}",
+        ),
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t0\",\"name\":\"a\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"b\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            "{}",
+        ),
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t0\",\"name\":\"a\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"b\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"y\\\"\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            "{\"x\":1}",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":1}\",\"name\":\"a\"},\"id\":\"t0\"},{\"index\":1,\"function\":{\"arguments\":\"{\\\"y\\\":\\\"ha\",\"name\":\"b\"},\"id\":\"t1\"}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            "{\"x\":1}",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":1}\",\"name\":\"a\"},\"id\":\"t0\"},{\"index\":1,\"function\":{\"arguments\":\"\",\"name\":\"b\"},\"id\":\"t1\"}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+            "{\"x\":1}",
+        ),
+    ]
+    for (t, body, args) in cases {
+        let (calls, kept) = settled_calls(t, body)?
+        let mut whole = string.from("a")
+        string.push(mut whole, args)
+        assert(calls == whole, calls)?
+        assert(kept == 2, "partial lost a call")?
+    }
+    Ok(())
+}
+
+/// bug: a documented spelling of a finished call is refused or read as another call: null
+/// members, empty text beside a call, a repeated id and name, a chunk after the finish
+/// reason, arguments left out, a finish reason on every chunk.
+/// oracle: the Chat chunk object's nullable fields, Gemini's optional functionCall.args and
+/// GenerateContentResponse stream, and the Responses object's nullable error.
+@test
+fn finished_calls_read_in_every_spelling() -> Result[(), String] {
+    let cases: List[
+        (llm.Target, Bytes, String),
+    ] = [
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"refusal\":null,\"tool_calls\":null}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":\",\"name\":\"a\"},\"id\":\"t0\"}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\",\"name\":\"a\"},\"id\":\"t0\"}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+            "{\"x\":1}",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\",\"name\":\"a\"},\"id\":\"t0\"}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "{}",
+        ),
+        (
+            llm.gemini_target("gemini-2.5-flash"),
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true}]},\"finishReason\":\"STOP\"}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"t0\",\"name\":\"a\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"thoughtsTokenCount\":7}}\n\n",
+            "{}",
+        ),
+        (
+            llm.openai_target("gpt-5"),
+            b"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f\",\"call_id\":\"t0\",\"name\":\"a\",\"arguments\":\"\"}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f\",\"call_id\":\"t0\",\"name\":\"a\",\"arguments\":\"\",\"status\":\"completed\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"output\":[{\"type\":\"function_call\",\"id\":\"f\",\"call_id\":\"t0\",\"name\":\"a\",\"arguments\":\"\",\"status\":\"completed\"}],\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}}\n\n",
+            "{}",
+        ),
+    ]
+    for (t, body, args) in cases {
+        let (calls, _) = settled_calls(t, body)?
+        let mut whole = string.from("a")
+        string.push(mut whole, args)
+        assert(calls == whole, calls)?
+    }
+    let thought = stream_reply(
+        llm.gemini_target("gemini-2.5-flash"),
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true}]},\"finishReason\":\"STOP\"}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"t0\",\"name\":\"a\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"thoughtsTokenCount\":7}}\n\n",
+    )?
+    assert(
+        thought.usage.output == Some(7) && thought.usage.reasoning == Some(7),
+        "thinking tokens without answer tokens lost",
+    )?
+    let mut events: List[llm.Event] = list.new()
+    let body =
+        b"{\"status\":\"completed\",\"error\":null,\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}"
+    assert(
+        result.is_ok(wire.whole(llm.openai_target("gpt-5"), body, llm.bounds(), mut events)),
+        "a null error failed the response",
+    )
+}
+
+/// bug: an error inside a 200 stream carries status 200, so an overloaded or failing
+/// provider is not retried and a refused request looks like a provider failure.
+/// oracle: the status each provider documents for its error type, and Gemini's numeric code.
+@test
+fn stream_errors_carry_their_documented_status() -> Result[(), String] {
+    let cases: List[
+        (llm.Target, Bytes, String, bool),
+    ] = [
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"m\"}}\n\n",
+            "Overloaded",
+            true,
+        ),
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"m\"}}\n\n",
+            "500",
+            true,
+        ),
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"m\"}}\n\n",
+            "504",
+            true,
+        ),
+        (
+            llm.anthropic_target("claude-opus-4-6"),
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"request_too_large\",\"message\":\"m\"}}\n\n",
+            "Invalid",
+            false,
+        ),
+        (
+            llm.openai_target("gpt-5"),
+            b"event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"m\",\"param\":null,\"sequence_number\":1}\n\n",
+            "500",
+            true,
+        ),
+        (
+            llm.openai_target("gpt-5"),
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"m\"}}}\n\n",
+            "Rate",
+            true,
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"error\":{\"message\":\"m\",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n\n",
+            "500",
+            true,
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"error\":{\"message\":\"m\",\"code\":502}}\n\n",
+            "502",
+            true,
+        ),
+        (
+            llm.gemini_target("gemini-2.5-flash"),
+            b"data: {\"error\":{\"code\":500,\"message\":\"m\",\"status\":\"INTERNAL\"}}\n\n",
+            "500",
+            true,
+        ),
+        (
+            llm.gemini_target("gemini-2.5-flash"),
+            b"data: {\"error\":{\"code\":400,\"message\":\"m\",\"status\":\"INVALID_ARGUMENT\"}}\n\n",
+            "Invalid",
+            false,
+        ),
+    ]
+    for (t, body, kind, again) in cases {
+        let mut parser = wire.decoder(t, llm.bounds())
+        let mut events: List[llm.Event] = list.new()
+        let Error(issue) = wire.feed(mut parser, body, mut events) else {
+            return Error("a stream error was read as an event")
+        }
+        let mut seen = string.new()
+        match issue {
+            Provider(status, _) => string.push(mut seen, "\(status)"),
+            RateLimited(_) => string.push(mut seen, "Rate"),
+            Overloaded(_) => string.push(mut seen, "Overloaded"),
+            Invalid(_) => string.push(mut seen, "Invalid"),
+            _ => string.push(mut seen, "other"),
+        }
+        assert(seen == kind, seen)?
+        assert(policy.retryable(issue) == again, kind)?
+    }
+    Ok(())
+}

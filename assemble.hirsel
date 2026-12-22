@@ -196,7 +196,18 @@ fn discard_incomplete(reason: StopReason) -> bool {
     match reason {
         Length => true,
         Filtered => true,
+        Refused => true,
         _ => false,
+    }
+}
+
+/// Whether arguments cut off by the stop reason still form the object a call takes.
+pub fn whole_object(args: String) -> bool {
+    region arena {
+        match std.json.parse(arena, args) {
+            Ok(Obj(_)) => true,
+            _ => false,
+        }
     }
 }
 
@@ -273,6 +284,18 @@ pub fn push(mut a: Assembler, e: Event) -> Result[(), Error] {
                 for i in 0u64 .. list.len(a.slots) {
                     if !a.slots[i].ended {
                         return Error(Parse(i))
+                    }
+                }
+            } else {
+                // Anthropic closes a block it cut off, so an ended call may hold half its arguments.
+                for i in 0u64 .. list.len(a.slots) {
+                    let cut = if let ToolCall(call) = a.slots[i].block {
+                        !whole_object(call.args)
+                    } else {
+                        false
+                    }
+                    if cut {
+                        a.slots[i].ended = false
                     }
                 }
             }
