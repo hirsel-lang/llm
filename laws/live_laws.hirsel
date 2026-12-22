@@ -319,17 +319,14 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     Ok(())
 }
 
-/// The text of a stream whose first route fails after output, once the backup stays unused.
-fn failed_once(tasks: Tasks, body: Bytes) -> Result[String, String] waits {
+/// The text shown by a first route that fails after its 200, once the backup stays unused.
+fn failed_once(tasks: Tasks, head: Bytes, body: Bytes) -> Result[String, String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result
         .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
-    let (
-        take first,
-        take first_server,
-    ) = fixture(net, clock, tasks, pool, stream_head(), body, false)
+    let (take first, take first_server) = fixture(net, clock, tasks, pool, head, body, false)
     let (
         take backup,
         take backup_server,
@@ -364,8 +361,10 @@ fn failed_once(tasks: Tasks, body: Bytes) -> Result[String, String] waits {
     if list.len(failed.attempts) != 1 {
         return Error("post-delivery retry or lost partial text")
     }
-    if let Overloaded(Never) = failed.attempts[0].error {} else {
-        return Error("stream error was not overload")
+    match failed.attempts[0].error {
+        Overloaded(Never) => (),
+        Provider(200, _, Never) => (),
+        _ => return Error("a failure after a 200 may be sent again"),
     }
     let _ = task.join(take first_server)
     let _ = std.task.cancel_join(take backup_server)
@@ -377,6 +376,7 @@ fn failed_once(tasks: Tasks, body: Bytes) -> Result[String, String] waits {
 fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     let shown = failed_once(
         tasks,
+        stream_head(),
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"delivered\"}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
     )?
     if shown != "delivered" {
@@ -385,10 +385,28 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
     // Chat holds a call back until its turn ends, so nothing shows this one before the error.
     let _ = failed_once(
         tasks,
+        stream_head(),
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":\",\"name\":\"a\"},\"id\":\"t0\"}]}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
     )?
     // The model may have run even when it showed nothing.
-    let _ = failed_once(tasks, b"data: {\"error\":{\"code\":\"overloaded_error\"}}\n\n")?
+    let _ = failed_once(
+        tasks,
+        stream_head(),
+        b"data: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
+    )?
+    // Nor does a reply this library cannot read prove that it did not.
+    let _ = failed_once(
+        tasks,
+        stream_head(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"a\",\"arguments\":\"{}\"}}}]}\n\n",
+    )?
+    for head in [
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    ] {
+        let _ = failed_once(tasks, head, b"{}")?
+    }
     Ok(())
 }
 

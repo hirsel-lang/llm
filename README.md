@@ -20,9 +20,10 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   Retries follow the official clients: 408, 409, 429 and 5xx (Gemini: 408, 429, 500, 502,
   503, 504 and 529), unless `x-should-retry` says otherwise or the budget is spent.
   `retry-after-ms` and `retry-after` set the shortest wait for all of them. Once a
-  provider has answered 200, an error it reports is never retried. A failed stream first
-  delivers any tool call still held back. Unknown POST delivery ends the
-  attempt. An HTTP-date retry requires the caller's wall-time sample.
+  provider has answered 200, an error it reports is never retried, and a reply that cannot be
+  read (wrong content type or encoding, unknown content) also ends the plan: the model may
+  have run. A failed stream first delivers any tool call still held back. Unknown POST
+  delivery ends the attempt. An HTTP-date retry requires the caller's wall-time sample.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
   Generate a tool's schema with `schema`, repair tool arguments with `parse`,
   or use `partial` with a caller-defined preview type. Final values pass

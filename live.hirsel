@@ -99,7 +99,13 @@ fn media(value: Bytes, expected: Bytes) -> bool {
     std.http1.equal_ascii(std.http1.trim_ows(list.slice(value, 0, end)), expected)
 }
 
+// The provider accepted the request, so the model may have run and nothing may send it again.
+fn unreadable(status: u16, message: String) -> llm.Error {
+    Provider(status, string.from(message), Never)
+}
+
 fn validate_head(head: std.http_client.ResponseHead, mode: llm.Mode) -> Result[(), llm.Error] {
+    let status = std.http_client.status(head)
     let expected = if mode == Stream {
         b"text/event-stream"
     } else {
@@ -111,12 +117,12 @@ fn validate_head(head: std.http_client.ResponseHead, mode: llm.Mode) -> Result[(
         if let Some((name, value)) = std.http_client.field_at(head, index) {
             if std.http1.equal_ascii(name, b"content-type") {
                 if found || !media(value, expected) {
-                    return Error(Invalid("unexpected response content type"))
+                    return Error(unreadable(status, "unexpected response content type"))
                 }
                 found = true
             } else if std.http1.equal_ascii(name, b"content-encoding") {
                 if encoding || !std.http1.equal_ascii(value, b"identity") {
-                    return Error(Invalid("unsupported response content encoding"))
+                    return Error(unreadable(status, "unsupported response content encoding"))
                 }
                 encoding = true
             }
@@ -125,7 +131,7 @@ fn validate_head(head: std.http_client.ResponseHead, mode: llm.Mode) -> Result[(
     if found {
         Ok(())
     } else {
-        Error(Invalid("missing response content type"))
+        Error(unreadable(status, "missing response content type"))
     }
 }
 
@@ -319,6 +325,9 @@ pub fn stream_at(
             wire.release(mut decoder, mut batch)
         }
         let _ = deliver(mut batch, mut terminal, mut stopped, on)
+    }
+    if let Error(Unsupported(_)) = outcome {
+        return Error(unreadable(200, "unsupported response content"))
     }
     let _ = outcome?
     if stopped {
