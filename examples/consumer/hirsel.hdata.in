@@ -7,7 +7,7 @@ pkg_v1.Package(
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("llm", Published(package: "hirsel.ai/llm", major: 1,
+        ("llm", Published(package: "hirsel.ai/llm", major: 2,
             root: "@LLM_ROOT@", locator: Archive("llm.hpkg"), authority: [Net, Clock, Secret])),
     ],
 )

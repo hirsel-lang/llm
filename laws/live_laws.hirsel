@@ -247,16 +247,14 @@ fn plan(take first: std.http_client.Endpoint, take next: std.http_client.Endpoin
     policy.Plan(routes: take routes, start: 0, retry: take retry, wall_ms: None)
 }
 
-@test
-fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
+/// The failed attempt that sent a request on to the second route.
+fn answered_by_backup(tasks: Tasks, refusal: Bytes) -> Result[policy.Attempt, String] waits {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
     let pool = result
         .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
-    let unavailable =
-        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    let (take first, take first_server) = fixture(net, clock, tasks, pool, unavailable, b"", false)
+    let (take first, take first_server) = fixture(net, clock, tasks, pool, refusal, b"", false)
     let (
         take backup,
         take backup_server,
@@ -271,7 +269,7 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     )
     let mut rng = std.rand.new(4038, 8)
     let Ok(
-        (reply, failures),
+        (reply, take failures),
     ) = policy.complete(
         clock,
         plan(take first, take backup),
@@ -285,9 +283,6 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     if list.len(failures) != 1 || failures[0].route != 0 {
         return Error("attempt log lost the first route")
     }
-    if let Overloaded(None) = failures[0].error {} else {
-        return Error("503 was not overload")
-    }
     let Text(answer) = reply.message.blocks[0] else {
         return Error("missing backup text")
     }
@@ -297,6 +292,30 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
     let _ = task.join(take first_server)
     let _ = task.join(take backup_server)
     let _ = std.task.cancel_join(take sim)
+    let mut log = take failures
+    let Some(take first_failure) = list.pop(mut log) else {
+        return Error("empty attempt log")
+    }
+    Ok(take first_failure)
+}
+
+@test
+fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
+    let unavailable = answered_by_backup(
+        tasks,
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )?
+    if let Overloaded(After(0)) = unavailable.error {} else {
+        return Error("503 was not overload")
+    }
+    // Were the refusal lost, the hour's wait would end the plan before the backup.
+    let refused = answered_by_backup(
+        tasks,
+        b"HTTP/1.1 500 Internal Server Error\r\nX-Should-Retry: false\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )?
+    if let Provider(500, _, Elsewhere) = refused.error {} else {
+        return Error("x-should-retry was not obeyed")
+    }
     Ok(())
 }
 
@@ -345,7 +364,7 @@ fn failed_once(tasks: Tasks, body: Bytes) -> Result[String, String] waits {
     if list.len(failed.attempts) != 1 {
         return Error("post-delivery retry or lost partial text")
     }
-    if let Overloaded(None) = failed.attempts[0].error {} else {
+    if let Overloaded(Never) = failed.attempts[0].error {} else {
         return Error("stream error was not overload")
     }
     let _ = task.join(take first_server)
@@ -368,6 +387,8 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
         tasks,
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":\",\"name\":\"a\"},\"id\":\"t0\"}]}}]}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
     )?
+    // The model may have run even when it showed nothing.
+    let _ = failed_once(tasks, b"data: {\"error\":{\"code\":\"overloaded_error\"}}\n\n")?
     Ok(())
 }
 

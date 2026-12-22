@@ -426,7 +426,7 @@ fn hostile_wire_is_bounded_and_errors_classify() -> Result[(), String] {
         return Error("context error misclassified")
     }
     if let RateLimited(
-        Some(1501),
+        After(1501),
     ) = wire.classify(
         Gemini,
         429,
@@ -438,7 +438,7 @@ fn hostile_wire_is_bounded_and_errors_classify() -> Result[(), String] {
     let mut d = wire.decoder(llm.anthropic_target("fixture"), llm.bounds())
     let mut out: List[llm.Event] = list.new()
     if let Error(
-        Overloaded(None),
+        Overloaded(Never),
     ) = wire.feed(
         mut d,
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
@@ -632,75 +632,66 @@ fn finished_calls_read_in_every_spelling() -> Result[(), String] {
 }
 
 /// bug: an error inside a 200 stream carries status 200, so an overloaded or failing
-/// provider is not retried and a refused request looks like a provider failure.
-/// oracle: the status each provider documents for its error type, and Gemini's numeric code.
+/// provider looks like an unknown failure, or a request the model may have run is sent again.
+/// oracle: the status each provider documents for its error type, and Gemini's numeric code. The
+/// official OpenAI, Anthropic and Google clients never retry an error inside a stream.
 @test
 fn stream_errors_carry_their_documented_status() -> Result[(), String] {
     let cases: List[
-        (llm.Target, Bytes, String, bool),
+        (llm.Target, Bytes, String),
     ] = [
         (
             llm.anthropic_target("claude-opus-4-6"),
             b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"m\"}}\n\n",
             "Overloaded",
-            true,
         ),
         (
             llm.anthropic_target("claude-opus-4-6"),
             b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"m\"}}\n\n",
             "500",
-            true,
         ),
         (
             llm.anthropic_target("claude-opus-4-6"),
             b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"m\"}}\n\n",
             "504",
-            true,
         ),
         (
             llm.anthropic_target("claude-opus-4-6"),
             b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"request_too_large\",\"message\":\"m\"}}\n\n",
             "Invalid",
-            false,
         ),
         (
             llm.openai_target("gpt-5"),
             b"event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"m\",\"param\":null,\"sequence_number\":1}\n\n",
             "500",
-            true,
         ),
         (
             llm.openai_target("gpt-5"),
             b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"m\"}}}\n\n",
             "Rate",
-            true,
         ),
         (
             llm.chat_target("gpt-4o", "/v1"),
             b"data: {\"error\":{\"message\":\"m\",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n\n",
             "500",
-            true,
         ),
         (
             llm.chat_target("gpt-4o", "/v1"),
             b"data: {\"error\":{\"message\":\"m\",\"code\":502}}\n\n",
             "502",
-            true,
         ),
         (
             llm.gemini_target("gemini-2.5-flash"),
             b"data: {\"error\":{\"code\":500,\"message\":\"m\",\"status\":\"INTERNAL\"}}\n\n",
             "500",
-            true,
         ),
         (
             llm.gemini_target("gemini-2.5-flash"),
             b"data: {\"error\":{\"code\":400,\"message\":\"m\",\"status\":\"INVALID_ARGUMENT\"}}\n\n",
             "Invalid",
-            false,
         ),
     ]
-    for (t, body, kind, again) in cases {
+    for (t, body, kind) in cases {
         let mut parser = wire.decoder(t, llm.bounds())
         let mut events: List[llm.Event] = list.new()
         let Error(issue) = wire.feed(mut parser, body, mut events) else {
@@ -708,14 +699,14 @@ fn stream_errors_carry_their_documented_status() -> Result[(), String] {
         }
         let mut seen = string.new()
         match issue {
-            Provider(status, _) => string.push(mut seen, "\(status)"),
+            Provider(status, _, _) => string.push(mut seen, "\(status)"),
             RateLimited(_) => string.push(mut seen, "Rate"),
             Overloaded(_) => string.push(mut seen, "Overloaded"),
             Invalid(_) => string.push(mut seen, "Invalid"),
             _ => string.push(mut seen, "other"),
         }
         assert(seen == kind, seen)?
-        assert(policy.retryable(issue) == again, kind)?
+        assert(!policy.retryable(issue), kind)?
     }
     Ok(())
 }

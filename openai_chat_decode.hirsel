@@ -245,7 +245,7 @@ fn reduce(
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
     if let Some(_) = response_json.field(doc, "error") {
-        return Error(response_json.openai_error(doc, 200, None))
+        return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
     }
     if let Some(snapshot) = response_json.field(doc, "usage") {
         progress
@@ -431,6 +431,11 @@ pub fn whole(
     commit(mut progress, 0, mut out)
 }
 
-pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
-    response_json.openai_classify(status, headers, body)
+pub fn classify(
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    wall_ms: Option[u64],
+) -> llm.Error {
+    response_json.openai_classify(status, headers, body, wall_ms)
 }

@@ -315,19 +315,26 @@ fn commit(mut state: Progress, at: u64, mut events: List[llm.Event]) -> Result[(
     Ok(())
 }
 
-fn provider_error(doc: std.json.Json, status: u16, retry: Option[u64]) -> llm.Error {
+fn provider_error(doc: std.json.Json, status: u16, reply: response_json.Reply) -> llm.Error {
     let Some(problem) = response_json.field(doc, "error") else {
-        return response_json.error(status, "", retry)
+        return response_json.error(status, "", reply)
     }
     if let Some(description) = response_json.value(problem, "message") {
         if std.string.starts_with(description, "prompt is too long") {
             return ContextLength
         }
     }
-    if let Some(code) = response_json.value(problem, "type") {
-        return response_json.error(status, code, retry)
+    if let Some(details) = response_json.field(problem, "details") {
+        if let Some(code) = response_json.value(details, "error_code") {
+            if response_json.spent(code) {
+                return response_json.error(status, code, reply)
+            }
+        }
     }
-    response_json.error(status, "", retry)
+    if let Some(code) = response_json.value(problem, "type") {
+        return response_json.error(status, code, reply)
+    }
+    response_json.error(status, "", reply)
 }
 
 fn reduce(
@@ -346,7 +353,7 @@ fn reduce(
         return Ok(())
     }
     if kind == "error" {
-        return Error(provider_error(doc, 200, None))
+        return Error(provider_error(doc, 200, response_json.ACCEPTED))
     }
     if kind == "message_start" {
         if state.started {
@@ -470,7 +477,7 @@ pub fn whole(
         }
         response_json.check(doc, 0)?
         if let Some(_) = response_json.field(doc, "error") {
-            return Error(provider_error(doc, 200, None))
+            return Error(provider_error(doc, 200, response_json.ACCEPTED))
         }
         let Some(Arr(blocks)) = response_json.field(doc, "content") else {
             return Error(Parse(0))
@@ -488,14 +495,19 @@ pub fn whole(
     }
 }
 
-pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
-    let retry = response_json.hint(headers)
+pub fn classify(
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    wall_ms: Option[u64],
+) -> llm.Error {
+    let reply = response_json.refused(headers, wall_ms, false)
     if let Ok(take input) = string.from_utf8(clone(body)) {
         region arena {
             if let Ok(doc) = std.json.parse(arena, input) {
-                return provider_error(doc, status, retry)
+                return provider_error(doc, status, reply)
             }
         }
     }
-    response_json.error(status, "", retry)
+    response_json.error(status, "", reply)
 }

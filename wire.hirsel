@@ -68,12 +68,7 @@ pub fn classify(
     headers: List[(String, String)],
     body: Bytes,
 ) -> llm.Error {
-    match api {
-        Anthropic => anthropic.classify(status, headers, body),
-        OpenAiResponses => openai_responses.classify(status, headers, body),
-        OpenAiChat => openai_chat.classify(status, headers, body),
-        Gemini => gemini.classify(status, headers, body),
-    }
+    classify_at(api, status, headers, body, None)
 }
 
 /// Interpret HTTP-date Retry-After against the caller's wall-time sample.
@@ -84,12 +79,10 @@ pub fn classify_at(
     body: Bytes,
     wall_ms: Option[u64],
 ) -> llm.Error {
-    let Some(delay) = retry_hint.from_headers(headers, wall_ms) else {
-        return classify(api, status, headers, body)
+    match api {
+        Anthropic => anthropic.classify(status, headers, body, wall_ms),
+        OpenAiResponses => openai_responses.classify(status, headers, body, wall_ms),
+        OpenAiChat => openai_chat.classify(status, headers, body, wall_ms),
+        Gemini => gemini.classify(status, headers, body, wall_ms),
     }
-    let mut canonical = string.new()
-    string.push_uint(mut canonical, delay, 10, 0, '0')
-    let mut hint: List[(String, String)] = list.with_capacity(1)
-    list.push(mut hint, ("retry-after-ms", take canonical))
-    classify(api, status, hint, body)
 }

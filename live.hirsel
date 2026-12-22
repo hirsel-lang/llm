@@ -137,6 +137,8 @@ fn retry_headers(head: std.http_client.ResponseHead) -> List[(String, String)] {
                 "retry-after-ms"
             } else if std.http1.equal_ascii(name, b"retry-after") {
                 "retry-after"
+            } else if std.http1.equal_ascii(name, b"x-should-retry") {
+                "x-should-retry"
             } else {
                 continue
             }
@@ -184,7 +186,7 @@ fn error_response(
     if let Some(provider) = api {
         return wire.classify_at(provider, status, headers, body, wall_ms)
     }
-    response_json.error(status, "", retry_hint.from_headers(headers, wall_ms))
+    response_json.error(status, "", response_json.refused(headers, wall_ms, false))
 }
 
 fn read_response(

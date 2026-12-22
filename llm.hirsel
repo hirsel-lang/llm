@@ -134,13 +134,22 @@ pub type Feature: key =
     | CacheHandle
     | Replay
 
+/// Whether the provider lets a failed request be sent again.
+pub type Again: key + send =
+/// Not anywhere: the provider accepted it, so the model may have run.
+    Never
+    /// Not to this provider, which turned it down.
+    | Elsewhere
+    /// After at least this many milliseconds.
+    | After(u64)
+
 pub type Error: send =
-    RateLimited(Option[u64])
-    | Overloaded(Option[u64])
+    RateLimited(Again)
+    | Overloaded(Again)
     | Auth(u16)
     | ContextLength
     | Invalid(String)
-    | Provider(u16, String)
+    | Provider(u16, String, Again)
     | Truncated
     | Parse(u64)
     | TooLarge(Limit)

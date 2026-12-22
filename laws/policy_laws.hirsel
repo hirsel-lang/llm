@@ -50,3 +50,56 @@ fn delay_decision() -> Result[(), String] {
     }
     Ok(())
 }
+
+/// bug: a lock or request timeout gives up at once, a refused or paid-out request is sent
+/// again, or a wait on anything but 429 and 503 is ignored.
+/// oracle: the retry sections of the OpenAI and Anthropic clients and API error pages, and
+/// python-genai's `_RETRY_HTTP_STATUS_CODES`. None: not again; Some: the wait, 0 when unstated.
+@test
+fn refusals_follow_the_official_clients() -> Result[(), String] {
+    let spent_openai =
+        b"{\"error\":{\"type\":\"insufficient_quota\",\"code\":\"credit_balance_exhausted\"}}"
+    let spent_anthropic =
+        b"{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"m\",\"details\":{\"error_code\":\"enforced_spend_limit_reached\"}}}"
+    let locked = b"{\"type\":\"error\",\"error\":{\"type\":\"conflict_error\",\"message\":\"m\"}}"
+    let cases: List[
+        (llm.Api, u16, String, String, Bytes, Option[u64]),
+    ] = [
+        (OpenAiResponses, 408, "", "", b"", Some(0)),
+        (OpenAiChat, 409, "", "", b"", Some(0)),
+        (OpenAiChat, 409, "Retry-After", "2", b"", Some(2000)),
+        (Anthropic, 408, "", "", b"", Some(0)),
+        (Anthropic, 409, "retry-after", "2", locked, Some(2000)),
+        (Gemini, 408, "", "", b"", Some(0)),
+        (Gemini, 409, "", "", b"", None),
+        (Gemini, 501, "", "", b"", None),
+        (Gemini, 504, "", "", b"", Some(0)),
+        (OpenAiChat, 400, "", "", b"", None),
+        (OpenAiChat, 422, "Retry-After", "2", b"", None),
+        (Anthropic, 500, "Retry-After", "3", b"", Some(3000)),
+        (OpenAiChat, 429, "Retry-After", "1.5", b"", Some(1500)),
+        (OpenAiChat, 429, "Retry-After", "0.0001", b"", Some(1)),
+        (OpenAiChat, 429, "retry-after-ms", "20.25", b"", Some(21)),
+        (OpenAiChat, 429, "Retry-After", "1.", b"", Some(0)),
+        (OpenAiChat, 429, "Retry-After", "-5", b"", Some(0)),
+        (OpenAiChat, 503, "x-should-retry", "false", b"", None),
+        (Anthropic, 429, "X-Should-Retry", "false", b"", None),
+        (Anthropic, 400, "x-should-retry", "true", b"", Some(0)),
+        (OpenAiResponses, 429, "", "", spent_openai, None),
+        (Anthropic, 429, "", "", spent_anthropic, None),
+    ]
+    for (api, status, name, value, body, expected) in cases {
+        let issue = wire.classify_at(api, status, header(name, value), body, None)
+        let mut backoff = policy.fixed_backoff(0)
+        backoff.max_attempts = Some(2)
+        let p = policy.Retry(backoff, retry_after_cap_ms: 8000)
+        let mut rng = std.rand.new(4, 9)
+        if policy.delay_ms(p, issue, 1, 0, 10000, mut rng) != expected {
+            return Error("\(status) \(name): \(value)")
+        }
+        if !policy.falls_through(issue) {
+            return Error("\(status) kept the other routes out")
+        }
+    }
+    Ok(())
+}

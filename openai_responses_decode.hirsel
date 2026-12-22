@@ -416,7 +416,7 @@ fn final_response(
 ) -> Result[(), llm.Error] {
     let status = response_json.text_required(doc, "status", at)?
     if status == "failed" {
-        return Error(response_json.openai_error(doc, 200, None))
+        return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
     }
     if status != "completed" && status != "incomplete" {
         return Error(Truncated)
@@ -503,14 +503,14 @@ fn reduce(
         return Error(Parse(at))
     }
     if typ == "error" {
-        return Error(response_json.openai_error(doc, 200, None))
+        return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
     }
     if typ == "response.failed" || typ == "response.completed" || typ == "response.incomplete" {
         let Some(reply) = response_json.field(doc, "response") else {
             return Error(Parse(at))
         }
         if typ == "response.failed" {
-            return Error(response_json.openai_error(reply, 200, None))
+            return Error(response_json.openai_error(reply, 200, response_json.ACCEPTED))
         }
         let expected = if typ == "response.completed" {
             "completed"
@@ -649,12 +649,17 @@ pub fn whole(
         }
         response_json.check(doc, 0)?
         if let Some(_) = response_json.field(doc, "error") {
-            return Error(response_json.openai_error(doc, 200, None))
+            return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
         }
         final_response(t, mut progress, doc, 0, mut out)
     }
 }
 
-pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
-    response_json.openai_classify(status, headers, body)
+pub fn classify(
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    wall_ms: Option[u64],
+) -> llm.Error {
+    response_json.openai_classify(status, headers, body, wall_ms)
 }

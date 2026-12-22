@@ -1,20 +1,37 @@
 const MAX: u64 = 18446744073709551615
 
-fn decimal(raw: Bytes) -> Option[u64] {
-    if list.len(raw) == 0 {
-        return None
-    }
-    for c in raw {
+/// A decimal count of `unit` milliseconds. A fraction rounds up: a shorter wait would be early.
+pub fn decimal_ms(raw: Bytes, unit: u64) -> Option[u64] {
+    let mut whole = 0u64
+    let mut part = 0u64
+    let mut place = unit
+    let mut round = false
+    let mut point: Option[u64] = None
+    for i in 0u64 .. list.len(raw) {
+        let c = raw[i]
+        if c == b'.' && i > 0 && point == None {
+            point = Some(i)
+            continue
+        }
         if !std.int.is_ascii_digit(c) {
             return None
         }
+        let digit: u64 = int.widen(c - b'0')
+        if point == None {
+            whole = int.saturating_add(int.saturating_mul(whole, 10u64), digit)
+        } else {
+            place /= 10
+            part += digit * place
+            round = round || place == 0 && digit != 0
+        }
     }
-    Some(
-        match std.int.parse_decimal_span(raw, 0, list.len(raw), MAX) {
-            Ok(n) => n,
-            Error(_) => MAX,
-        },
-    )
+    if list.len(raw) == 0 || point == Some(list.len(raw) - 1) {
+        return None
+    }
+    if round {
+        part += 1
+    }
+    Some(int.saturating_add(int.saturating_mul(whole, unit), part))
 }
 
 // Without a clock sample a valid HTTP-date still means "wait", but not for how
@@ -46,12 +63,12 @@ pub fn from_headers(headers: List[(String, String)], wall_ms: Option[u64]) -> Op
     for (name, content) in headers {
         let raw = string.as_bytes(std.string.trim_ascii(content))
         if std.string.eq_ignore_case(name, "retry-after-ms") {
-            if let Some(n) = decimal(raw) {
+            if let Some(n) = decimal_ms(raw, 1) {
                 milliseconds = latest(milliseconds, n)
             }
         } else if std.string.eq_ignore_case(name, "retry-after") {
-            if let Some(seconds) = decimal(raw) {
-                delay = latest(delay, int.saturating_mul(seconds, 1000u64))
+            if let Some(n) = decimal_ms(raw, 1000) {
+                delay = latest(delay, n)
             } else if let Some(n) = date_delay(raw, wall_ms) {
                 delay = latest(delay, n)
             }

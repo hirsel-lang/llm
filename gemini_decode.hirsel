@@ -208,42 +208,7 @@ fn stop_reason(value: String, calls: bool) -> llm.StopReason {
 }
 
 fn duration_ms(value: String) -> Option[u64] {
-    let Some(digits) = std.string.strip_suffix(value, "s") else {
-        return None
-    }
-    if let Some((whole_seconds, fractional)) = std.string.split_once(digits, ".") {
-        let Ok(seconds) = (int.parse(whole_seconds) : Result[u64, ParseError]) else {
-            return None
-        }
-        let raw = string.as_bytes(fractional)
-        if list.len(raw) == 0 || list.len(raw) > 9 {
-            return None
-        }
-        let mut ms = 0u64
-        let mut round = false
-        for i in 0u64 .. list.len(raw) {
-            let digit = raw[i]
-            if !std.int.is_ascii_digit(digit) {
-                return None
-            }
-            if i < 3 {
-                ms = ms * 10 + int.widen(digit - b'0')
-            } else if digit != b'0' {
-                round = true
-            }
-        }
-        for _ in list.len(raw) .. order.max(list.len(raw), 3) {
-            ms *= 10
-        }
-        if round {
-            ms += 1
-        }
-        return Some(int.saturating_add(int.saturating_mul(seconds, 1000u64), ms))
-    }
-    let Ok(seconds) = (int.parse(digits) : Result[u64, ParseError]) else {
-        return None
-    }
-    Some(int.saturating_mul(seconds, 1000u64))
+    retry_hint.decimal_ms(string.as_bytes(std.string.strip_suffix(value, "s")?), 1000)
 }
 
 fn retry_info(problem: std.json.Json) -> Option[u64] {
@@ -265,26 +230,25 @@ fn retry_info(problem: std.json.Json) -> Option[u64] {
     chosen
 }
 
-fn provider_error(doc: std.json.Json, sent: u16, retry: Option[u64]) -> llm.Error {
+fn provider_error(doc: std.json.Json, sent: u16, reply: response_json.Reply) -> llm.Error {
     let Some(problem) = response_json.field(doc, "error") else {
-        return response_json.error(sent, "", retry)
+        return response_json.error(sent, "", reply)
     }
     let status = response_json.problem_status(sent, problem)
-    let delay = if let Some(_) = retry {
-        retry
-    } else {
-        retry_info(problem)
+    let mut advised = reply
+    if advised.wait_ms == None {
+        advised.wait_ms = retry_info(problem)
     }
     if let Some(code) = response_json.value(problem, "status") {
         if code == "RESOURCE_EXHAUSTED" {
-            return RateLimited(delay)
+            return RateLimited(response_json.again(429, code, advised))
         }
         if code == "UNAVAILABLE" {
-            return Overloaded(delay)
+            return Overloaded(response_json.again(503, code, advised))
         }
-        return response_json.error(status, code, delay)
+        return response_json.error(status, code, advised)
     }
-    response_json.error(status, "", delay)
+    response_json.error(status, "", advised)
 }
 
 fn reduce(
@@ -295,7 +259,7 @@ fn reduce(
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
     if let Some(_) = response_json.field(doc, "error") {
-        return Error(provider_error(doc, 200, None))
+        return Error(provider_error(doc, 200, response_json.ACCEPTED))
     }
     if let Some(id) = response_json.optional_text(doc, "responseId", at)? {
         if progress.response_id != "" && progress.response_id != id {
@@ -448,14 +412,19 @@ pub fn whole(
     commit(mut progress, mut out)
 }
 
-pub fn classify(status: u16, headers: List[(String, String)], body: Bytes) -> llm.Error {
-    let retry = response_json.hint(headers)
+pub fn classify(
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    wall_ms: Option[u64],
+) -> llm.Error {
+    let reply = response_json.refused(headers, wall_ms, true)
     if let Ok(take input) = string.from_utf8(clone(body)) {
         region arena {
             if let Ok(doc) = std.json.parse(arena, input) {
-                return provider_error(doc, status, retry)
+                return provider_error(doc, status, reply)
             }
         }
     }
-    response_json.error(status, "", retry)
+    response_json.error(status, "", reply)
 }

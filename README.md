@@ -1,6 +1,6 @@
 # Hirsel LLM
 
-`hirsel.ai/llm@1.0.0` builds requests and reads replies for Anthropic
+`hirsel.ai/llm@2.0.0` builds requests and reads replies for Anthropic
 Messages, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini
 GenerateContent. It depends on toolchain `std@1`. The application owns its
 HTTP pool, endpoints, credentials, tools, and conversation history.
@@ -17,8 +17,11 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   Calls request identity encoding and reject unsupported response encodings.
 - `policy` adds retry and ordered routing. Bound its `Backoff` (from `fixed_backoff` or
   `exponential_backoff`) with `max_attempts` or `deadline_ms`.
-  A delivered event ends retry eligibility. A failed stream first delivers
-  any tool call still held back. Unknown POST delivery ends the
+  Retries follow the official clients: 408, 409, 429 and 5xx (Gemini: 408, 429, 500, 502,
+  503, 504 and 529), unless `x-should-retry` says otherwise or the budget is spent.
+  `retry-after-ms` and `retry-after` set the shortest wait for all of them. Once a
+  provider has answered 200, an error it reports is never retried. A failed stream first
+  delivers any tool call still held back. Unknown POST delivery ends the
   attempt. An HTTP-date retry requires the caller's wall-time sample.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
   Generate a tool's schema with `schema`, repair tool arguments with `parse`,
