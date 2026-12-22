@@ -18,13 +18,49 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
       tests: |
         . --grant Tasks
       required: |
         hirsel.ai/llm@1/live_laws/plaintext_protected_header_sends_nothing
         hirsel.ai/llm@1/live_laws/protected_header_cannot_cross_its_destination
+        hirsel.ai/llm@1/live_laws/cancelled_reader_releases_connection
+        hirsel.ai/llm@1/live_laws/clean_close_is_truncated
+        hirsel.ai/llm@1/live_laws/deadline_during_read_is_typed
+        hirsel.ai/llm@1/live_laws/no_retry_after_delivery
+        hirsel.ai/llm@1/live_laws/second_route_answers
+        hirsel.ai/llm@1/live_laws/stop_closes_connection
+        hirsel.ai/llm@1/policy_laws/delay_decision
+        hirsel.ai/llm@1/sap_corpus/baml_basics
+        hirsel.ai/llm@1/sap_corpus/baml_class
+        hirsel.ai/llm@1/sap_corpus/baml_enum
+        hirsel.ai/llm@1/sap_corpus/baml_lists
+        hirsel.ai/llm@1/sap_corpus/baml_literals
+        hirsel.ai/llm@1/sap_corpus/baml_maps
+        hirsel.ai/llm@1/sap_corpus/baml_mod
+        hirsel.ai/llm@1/sap_corpus/baml_partials
+        hirsel.ai/llm@1/sap_corpus/baml_streaming
+        hirsel.ai/llm@1/sap_corpus/baml_unions
+        hirsel.ai/llm@1/sap_corpus/streamed_repairs_settle_without_dispatch
+        hirsel.ai/llm@1/sap_laws/adversarial_is_bounded
+        hirsel.ai/llm@1/sap_laws/mutation_recovers_and_prefix_is_monotone
+        hirsel.ai/llm@1/sap_laws/split_escapes_stay_provisional
+        hirsel.ai/llm@1/sap_laws/streamed_arguments_agree_at_every_byte
+        hirsel.ai/llm@1/sap_laws/strict_json_is_fixed_point
+        hirsel.ai/llm@1/sap_laws/ties_are_refused
+        hirsel.ai/llm@1/wire_laws/anthropic_request_matches_reference
+        hirsel.ai/llm@1/wire_laws/anthropic_seal_survives_replay
+        hirsel.ai/llm@1/wire_laws/anthropic_whole_equals_stream_and_any_split
+        hirsel.ai/llm@1/wire_laws/assembler_keeps_signed_empty_thinking_and_usage_snapshots
+        hirsel.ai/llm@1/wire_laws/chat_parallel_calls_stay_apart_and_reads_late_usage
+        hirsel.ai/llm@1/wire_laws/chat_request_matches_reference
+        hirsel.ai/llm@1/wire_laws/gemini_request_matches_reference
+        hirsel.ai/llm@1/wire_laws/gemini_signed_parts_survive_terminal_chunk
+        hirsel.ai/llm@1/wire_laws/hostile_wire_is_bounded_and_errors_classify
+        hirsel.ai/llm@1/wire_laws/responses_item_done_reconciles_arguments_and_keeps_reasoning
+        hirsel.ai/llm@1/wire_laws/responses_request_matches_reference
+        hirsel.ai/llm@1/wire_laws/terminal_contracts_and_whole_stream_parity
       floors: '{". --grant Tasks": 38}'
 
   consumer:
@@ -40,7 +76,7 @@ jobs:
           ref: e5cdc5b55c300f0ea3665cba276db0fedf40c428
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@bf44d0a19ff846c0a2dfbd813923d78e57371560
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
       - name: Build the consumer check tool
         working-directory: ci-testing/tools/consumer
         run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
