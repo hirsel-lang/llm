@@ -1,0 +1,263 @@
+{
+  "schema": "hirsel.perf.workload/1",
+  "id": "llm",
+  "title": "Decoding streamed replies against the official OpenAI and Anthropic Go SDKs",
+  "requires": [
+    {
+      "name": "Docker",
+      "argv": [
+        "docker",
+        "--version"
+      ],
+      "expect": "Docker"
+    },
+    {
+      "name": "Bubblewrap",
+      "argv": [
+        "bwrap",
+        "--version"
+      ],
+      "expect": "bubblewrap"
+    },
+    {
+      "name": "taskset",
+      "argv": [
+        "taskset",
+        "--version"
+      ],
+      "expect": "taskset"
+    }
+  ],
+  "setup": [
+    [
+      "mkdir",
+      "{setup}/source"
+    ],
+    [
+      "cp",
+      "-r",
+      "{workload}/hirsel",
+      "{workload}/go",
+      "{setup}/source/"
+    ],
+    [
+      "bash",
+      "-c",
+      "cd \"$1\" && exec \"$2\" fetch . --locked",
+      "fetch",
+      "{setup}/source/hirsel",
+      "{toolchain}/hirsel"
+    ],
+    [
+      "bash",
+      "-c",
+      "cd \"$1\" && exec \"$2\" build . --frozen --release --dir in --grant Stdout --grant Clock --grant Args -o \"$3\"",
+      "build",
+      "{setup}/source/hirsel",
+      "{toolchain}/hirsel",
+      "{setup}/bench-hirsel"
+    ],
+    [
+      "bash",
+      "-c",
+      "exec docker run --rm --user \"$(id -u):$(id -g)\" -e HOME=/tmp -e CGO_ENABLED=0 -v \"$1:/src\" -w /src golang@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 go build -trimpath -o bench .",
+      "go",
+      "{setup}/source/go"
+    ],
+    [
+      "mv",
+      "{setup}/source/go/bench",
+      "{setup}/bench-go"
+    ],
+    [
+      "mkdir",
+      "{setup}/in"
+    ],
+    [
+      "bash",
+      "-c",
+      "exec bwrap --unshare-all --die-with-parent --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --ro-bind \"$1/bench-go\" /bench-go --bind \"$1/in\" /in /bench-go gen /in",
+      "gen",
+      "{setup}"
+    ]
+  ],
+  "rows": [
+    {
+      "id": "llm-chat",
+      "samples": 7,
+      "warmup": 1,
+      "timeout_s": 120,
+      "engines": [
+        {
+          "engine": "hirsel",
+          "argv": [
+            "bash",
+            "-c",
+            "cd \"$1\" && exec taskset -c 2 ./bench-hirsel \"$2\" 256 10",
+            "run",
+            "{setup}",
+            "chat"
+          ]
+        },
+        {
+          "engine": "go-sdk",
+          "argv": [
+            "bash",
+            "-c",
+            "exec taskset -c 2 bwrap --unshare-net --unshare-ipc --die-with-parent --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --ro-bind \"$1\" /bench /bench/bench-go \"$2\" /bench/in 256 10",
+            "run",
+            "{setup}",
+            "chat"
+          ]
+        }
+      ],
+      "metrics": [
+        {
+          "name": "case_ns",
+          "unit": "ns",
+          "better": "lower",
+          "from": "output",
+          "path": "/ns"
+        },
+        {
+          "name": "peak_rss",
+          "unit": "bytes",
+          "better": "lower",
+          "from": "peak_rss"
+        }
+      ],
+      "checks": {
+        "expect": {
+          "/case": "chat",
+          "/chunk": 256,
+          "/rounds": 10,
+          "/in": 1200,
+          "/out": 6000
+        },
+        "same": [
+          "/text",
+          "/args",
+          "/check"
+        ]
+      }
+    },
+    {
+      "id": "llm-anthropic",
+      "samples": 7,
+      "warmup": 1,
+      "timeout_s": 120,
+      "engines": [
+        {
+          "engine": "hirsel",
+          "argv": [
+            "bash",
+            "-c",
+            "cd \"$1\" && exec taskset -c 2 ./bench-hirsel \"$2\" 256 10",
+            "run",
+            "{setup}",
+            "anthropic"
+          ]
+        },
+        {
+          "engine": "go-sdk",
+          "argv": [
+            "bash",
+            "-c",
+            "exec taskset -c 2 bwrap --unshare-net --unshare-ipc --die-with-parent --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --ro-bind \"$1\" /bench /bench/bench-go \"$2\" /bench/in 256 10",
+            "run",
+            "{setup}",
+            "anthropic"
+          ]
+        }
+      ],
+      "metrics": [
+        {
+          "name": "case_ns",
+          "unit": "ns",
+          "better": "lower",
+          "from": "output",
+          "path": "/ns"
+        },
+        {
+          "name": "peak_rss",
+          "unit": "bytes",
+          "better": "lower",
+          "from": "peak_rss"
+        }
+      ],
+      "checks": {
+        "expect": {
+          "/case": "anthropic",
+          "/chunk": 256,
+          "/rounds": 10,
+          "/in": 1200,
+          "/out": 6000
+        },
+        "same": [
+          "/text",
+          "/args",
+          "/check"
+        ]
+      }
+    },
+    {
+      "id": "llm-responses",
+      "samples": 7,
+      "warmup": 1,
+      "timeout_s": 120,
+      "engines": [
+        {
+          "engine": "hirsel",
+          "argv": [
+            "bash",
+            "-c",
+            "cd \"$1\" && exec taskset -c 2 ./bench-hirsel \"$2\" 256 10",
+            "run",
+            "{setup}",
+            "responses"
+          ]
+        },
+        {
+          "engine": "go-sdk",
+          "argv": [
+            "bash",
+            "-c",
+            "exec taskset -c 2 bwrap --unshare-net --unshare-ipc --die-with-parent --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --ro-bind \"$1\" /bench /bench/bench-go \"$2\" /bench/in 256 10",
+            "run",
+            "{setup}",
+            "responses"
+          ]
+        }
+      ],
+      "metrics": [
+        {
+          "name": "case_ns",
+          "unit": "ns",
+          "better": "lower",
+          "from": "output",
+          "path": "/ns"
+        },
+        {
+          "name": "peak_rss",
+          "unit": "bytes",
+          "better": "lower",
+          "from": "peak_rss"
+        }
+      ],
+      "checks": {
+        "expect": {
+          "/case": "responses",
+          "/chunk": 256,
+          "/rounds": 10,
+          "/in": 1200,
+          "/out": 6000
+        },
+        "same": [
+          "/text",
+          "/args",
+          "/check"
+        ]
+      }
+    }
+  ]
+}

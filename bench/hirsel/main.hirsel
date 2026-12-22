@@ -1,0 +1,69 @@
+//! The Hirsel side of each case. usage: bench CASE CHUNK ROUNDS, with CASE.sse in the granted
+//! directory. Each round decodes the stream in CHUNK-byte reads and assembles the reply.
+
+fn target(name: String) -> llm.Target {
+    if name == "anthropic" {
+        llm.anthropic_target("model-2026-01-01")
+    } else if name == "responses" {
+        llm.openai_target("model-2026-01-01")
+    } else {
+        llm.chat_target("model-2026-01-01", "/v1")
+    }
+}
+
+fn decode(t: llm.Target, raw: Bytes, chunk: u64) -> Result[llm.Reply, llm.Error] {
+    let b = llm.bounds()
+    let mut decoder = llm.wire.decoder(t, b)
+    let mut reply = llm.assembler(b)
+    let mut events: List[llm.Event] = list.new()
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let end = order.min(at + chunk, list.len(raw))
+        llm.wire.feed(mut decoder, list.slice(raw, at, end), mut events)?
+        for event in events {
+            llm.push(mut reply, event)?
+        }
+        list.clear(mut events)
+        at = end
+    }
+    llm.wire.finish(mut decoder, mut events)?
+    for event in events {
+        llm.push(mut reply, event)?
+    }
+    llm.finish(take reply)
+}
+
+pub fn main(d: Dir, argv: Args, out: Stdout, clock: Clock) -> Result[(), String] waits {
+    let name = string.from(option.unwrap(args.get(argv, 0)))
+    let chunk: u64 = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 1)), 10))
+    let rounds: u64 = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(d, mut raw, "\(name).sse"))
+    let t = target(name)
+    let start = host.mono_ns(clock)
+    for _ in 1u64 .. rounds {
+        let _ = result.unwrap(decode(t, raw, chunk))
+    }
+    let reply = result.unwrap(decode(t, raw, chunk))
+    let ns = host.mono_ns(clock) - start
+    let Text(text) = reply.message.blocks[0] else {
+        return Error("no text")
+    }
+    let ToolCall(call) = reply.message.blocks[1] else {
+        return Error("no call")
+    }
+    let mut check = 0u64
+    for b in string.as_bytes(text) {
+        check = int.wrapping_add(int.wrapping_mul(check, 31), int.widen(b))
+    }
+    for b in string.as_bytes(call.args) {
+        check = int.wrapping_add(int.wrapping_mul(check, 31), int.widen(b))
+    }
+    let input = option.unwrap(reply.usage.input)
+    let output = option.unwrap(reply.usage.output)
+    result
+        .unwrap(stdout.write(
+        out, "{\"case\":\"\(name)\",\"chunk\":\(chunk),\"rounds\":\(rounds),\"ns\":\(ns),\"text\":\(string.byte_len(text)),\"args\":\(string.byte_len(call.args)),\"in\":\(input),\"out\":\(output),\"check\":\"\(check)\"}\n",
+    ))
+    Ok(())
+}

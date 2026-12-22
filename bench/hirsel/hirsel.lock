@@ -1,0 +1,24 @@
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/llm@2", LockRow(
+            kind: Published(
+                version: "2.0.0",
+                root: "sha256:051658e1a1801af7b38c3ba76d4ca2e04baaea1d5f8f61a1a3cf94b3f382fec0",
+                source: Git(url: "https://github.com/hirsel-lang/llm", rev: "ad69ec4006b26e42500fbfc349045002d70fcebd"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("local/bench@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: ".",
+            ),
+            edges: ["hirsel.ai/llm@2", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
