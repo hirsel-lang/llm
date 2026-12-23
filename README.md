@@ -11,6 +11,14 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
 - `wire` dispatches to the four pure provider modules. `build` produces a
   public HTTP request with a credential slot. `whole` and `feed` append
   events to a caller-owned list. Pass `finish` at stream EOF.
+- `route` keeps the endpoint, credential name, protocol, model and allowed features of a
+  conversation in one record without a secret. `needs` reads what a request uses from its
+  settings, tool schemas and whole history. `prepare` refuses, by name and place, what the
+  route does not allow, and otherwise encodes the request unchanged. The application lists the
+  features it has seen the endpoint and model support; the package assumes none. A gateway
+  route names one provider, turns fallback off and refuses members that would choose another
+  model or provider. `continues` refuses to move a conversation to a different endpoint,
+  protocol, model or provider.
 - `live` sends a request on a caller-provided `std.http_client.Endpoint`.
   Pass the absolute monotonic deadline and a `Secret` scoped to the
   endpoint. Set the pool's `decode` to false and `redirects` to `Return`.

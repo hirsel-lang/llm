@@ -35,6 +35,11 @@ jobs:
         hirsel.ai/llm@2/live_laws/stop_closes_connection
         hirsel.ai/llm@2/policy_laws/delay_decision
         hirsel.ai/llm@2/policy_laws/refusals_follow_the_official_clients
+        hirsel.ai/llm@2/route_laws/a_conversation_stays_on_its_route
+        hirsel.ai/llm@2/route_laws/a_gateway_request_is_held_to_one_provider
+        hirsel.ai/llm@2/route_laws/budgets_hold_at_their_edges
+        hirsel.ai/llm@2/route_laws/each_need_is_refused_by_name
+        hirsel.ai/llm@2/route_laws/schema_keywords_are_read_from_schema_positions
         hirsel.ai/llm@2/sap_corpus/baml_basics
         hirsel.ai/llm@2/sap_corpus/baml_class
         hirsel.ai/llm@2/sap_corpus/baml_enum
@@ -67,7 +72,7 @@ jobs:
         hirsel.ai/llm@2/wire_laws/responses_request_matches_reference
         hirsel.ai/llm@2/wire_laws/stream_errors_carry_their_documented_status
         hirsel.ai/llm@2/wire_laws/terminal_contracts_and_whole_stream_parity
-      floors: '{". --grant Tasks": 42}'
+      floors: '{". --grant Tasks": 47}'
 
   consumer:
     runs-on: ubuntu-24.04

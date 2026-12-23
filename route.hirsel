@@ -1,0 +1,343 @@
+//! Routes: which endpoint, credential, protocol, model and features serve a conversation, and
+//! what a request needs from them.
+
+/// Something a request needs from its route. `Schema` is one JSON Schema keyword.
+pub type Need: key + codec + send =
+    Tools
+    | ForcedCall
+    | UserImages
+    | ToolImages
+    | ToolErrors
+    | Replay
+    | ReasoningEffort
+    | ReasoningBudget
+    | Temperature
+    | StopSequences
+    | CacheMarks
+    | CacheKey
+    | CacheHandle
+    | Schema(String)
+
+/// Where a request needs it: its settings, a message by index, or a tool by name with a JSON
+/// Pointer into the tool's schema.
+pub type Place: key + codec + send = Settings | Message(u64) | Tool(String, String)
+
+pub type Needed: key + codec + send {
+    need: Need,
+    at: Place
+}
+
+/// A service that forwards to several providers, held to one of them. `session` groups the
+/// requests of one conversation: a fork takes a new one.
+pub type Gateway: codec + send {
+    provider: String,
+    session: Option[String]
+}
+
+/// `credential` names a grant the host resolves and is never the secret itself, so a route can be
+/// recorded. `allows` is what the application has seen this endpoint and model do: a feature a
+/// gateway advertises for the model is no proof. `context` and `max_output` count tokens.
+pub type Route: codec + send {
+    origin: String,
+    credential: String,
+    target: llm.Target,
+    allows: List[Need],
+    context: u64,
+    max_output: u64,
+    gateway: Option[Gateway]
+}
+
+pub type Part: key + codec + send = Origin | Protocol | Path | Model | Provider | Dialect | Extra
+
+pub type Refused: send =
+/// Every need the route does not allow, each at the first place that has it.
+    Lacks(List[Needed])
+    /// The request asks for more output than the route's limit.
+    | OverOutput(u64)
+    /// Input and output together pass the route's limit.
+    | OverContext(u64)
+    /// This member would let the gateway change the model or provider.
+    | Rerouting(String)
+    /// The conversation belongs to a route that differs in this part.
+    | Moved(Part)
+    /// The protocol cannot express the request.
+    | Rejected(llm.Error)
+
+fn note(mut found: List[Needed], take need: Need, take at: Place) {
+    for entry in found {
+        if entry.need == need {
+            return
+        }
+    }
+    list.push(mut found, Needed(need: take need, at: take at))
+}
+
+fn child(path: String, name: String) -> String {
+    let mut tildes = string.new()
+    string.push_replaced(mut tildes, name, "~", "~0")
+    let mut out = string.from(path)
+    string.push(mut out, "/")
+    string.push_replaced(mut out, tildes, "/", "~1")
+    take out
+}
+
+fn schemas(mut found: List[Needed], tool: String, path: String, values: std.json.Json) {
+    match values {
+        Arr(items) => {
+            let mut at = 0u64
+            for item in items {
+                let mut index = string.new()
+                string.push_uint(mut index, at, 10, 0, '0')
+                schema(mut found, tool, child(path, index), item)
+                at += 1
+            }
+        },
+        Obj(members) => for entry in members {
+            schema(mut found, tool, child(path, text.as_string(entry.key)), entry.value)
+        },
+        _ => (),
+    }
+}
+
+fn schema(mut found: List[Needed], tool: String, path: String, doc: std.json.Json) {
+    let Obj(members) = doc else {
+        return
+    }
+    for entry in members {
+        let at = child(path, text.as_string(entry.key))
+        match string.from(text.as_string(entry.key)) {
+            "type" | "required" | "enum" | "description" => continue,
+            "properties" => {
+                schemas(mut found, tool, at, entry.value)
+                continue
+            },
+            "items" => (),
+            other => note(
+                mut found,
+                Schema(string.from(other)),
+                Tool(string.from(tool), string.from(at)),
+            ),
+        }
+        match string.from(text.as_string(entry.key)) {
+            "items" => if let Arr(_) = entry.value {
+                schemas(mut found, tool, at, entry.value)
+            } else {
+                schema(mut found, tool, at, entry.value)
+            },
+            "additionalProperties"
+                | "additionalItems"
+                | "unevaluatedProperties"
+                | "unevaluatedItems"
+                | "propertyNames"
+                | "contains"
+                | "contentSchema"
+                | "not"
+                | "if"
+                | "then"
+                | "else" => schema(mut found, tool, at, entry.value),
+            "patternProperties"
+                | "$defs"
+                | "definitions"
+                | "dependentSchemas"
+                | "dependencies"
+                | "allOf"
+                | "anyOf"
+                | "oneOf"
+                | "prefixItems" => schemas(mut found, tool, at, entry.value),
+            _ => (),
+        }
+    }
+}
+
+fn settings(mut found: List[Needed], q: llm.Request) {
+    match q.choice {
+        Required => note(mut found, ForcedCall, Settings),
+        Named(_) => note(mut found, ForcedCall, Settings),
+        _ => (),
+    }
+    match q.reasoning {
+        Off => (),
+        Budget(_) => note(mut found, ReasoningBudget, Settings),
+        Effort(_) => note(mut found, ReasoningEffort, Settings),
+    }
+    if let Some(_) = q.temperature {
+        note(mut found, Temperature, Settings)
+    }
+    if list.len(q.stop) != 0 {
+        note(mut found, StopSequences, Settings)
+    }
+    if list.len(q.cache.marks) != 0 {
+        note(mut found, CacheMarks, Settings)
+    }
+    if let Some(_) = q.cache.key {
+        note(mut found, CacheKey, Settings)
+    }
+    if let Some(_) = q.cache.handle {
+        note(mut found, CacheHandle, Settings)
+    }
+}
+
+/// What the request needs, read from its settings, tools and whole history.
+pub fn needs(q: llm.Request) -> Result[List[Needed], llm.Error] {
+    let mut found: List[Needed] = list.new()
+    settings(mut found, q)
+    for tool in q.tools {
+        note(mut found, Tools, Tool(string.from(tool.name), ""))
+        region arena {
+            let Ok(doc) = std.json.parse(arena, tool.schema) else {
+                return Error(Invalid("invalid tool schema"))
+            }
+            schema(mut found, tool.name, "", doc)
+        }
+    }
+    for i in 0u64 .. list.len(q.messages) {
+        for block in q.messages[i].blocks {
+            match block {
+                Image(_) => note(mut found, UserImages, Message(i)),
+                Thinking(_) => note(mut found, Replay, Message(i)),
+                SignedText(_, _) => note(mut found, Replay, Message(i)),
+                ToolCall(call) => {
+                    note(mut found, Tools, Message(i))
+                    if let Some(_) = call.seal {
+                        note(mut found, Replay, Message(i))
+                    }
+                },
+                ToolResult(value) => {
+                    if list.len(value.images) != 0 {
+                        note(mut found, ToolImages, Message(i))
+                    }
+                    if value.failed {
+                        note(mut found, ToolErrors, Message(i))
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    Ok(take found)
+}
+
+/// Refuses a request the route does not allow. `input_tokens` is the caller's count, if it has
+/// one. Nothing is left out of the request, moved or rewritten to make it fit.
+pub fn check(r: Route, q: llm.Request, input_tokens: Option[u64]) -> Result[(), Refused] {
+    let mut lacking: List[Needed] = list.new()
+    let found = needs(q) ?=> Rejected
+    for entry in found {
+        if !list.contains(r.allows, entry.need) {
+            list.push(mut lacking, clone(entry))
+        }
+    }
+    if list.len(lacking) != 0 {
+        return Error(Lacks(take lacking))
+    }
+    if q.max_output > r.max_output {
+        return Error(OverOutput(r.max_output))
+    }
+    let input = option.unwrap_or(input_tokens, 0)
+    if input > r.context || q.max_output > r.context - input {
+        return Error(OverContext(r.context))
+    }
+    Ok(())
+}
+
+fn push_quoted(mut out: String, value: String) {
+    std.json.write(
+        mut out,
+        false,
+        scoped fn(w: std.json.Writer, mut w_text: String) {
+            std.json.write_string_value(w, mut w_text, value)
+        },
+    )
+}
+
+/// The target that requests on this route use. On a gateway it names the one provider, turns
+/// fallback off, and asks for a provider that honours every parameter.
+pub fn target(r: Route) -> Result[llm.Target, Refused] {
+    let mut out = clone(r.target)
+    let Some(gateway) = r.gateway else {
+        return Ok(take out)
+    }
+    if gateway.provider == "" {
+        return Error(Rejected(Invalid("a gateway route names its provider")))
+    }
+    if string.starts_with(out.model, "openrouter/auto") || string.contains(out.model, "@preset/") {
+        return Error(Rerouting("model"))
+    }
+    for (name, _) in out.extra {
+        for owned in [
+            "provider",
+            "models",
+            "fallbacks",
+            "route",
+            "plugins",
+            "preset",
+            "session_id",
+        ] {
+            if name == owned {
+                return Error(Rerouting(string.from(name)))
+            }
+        }
+    }
+    let mut provider = string.from("{\"only\":[")
+    push_quoted(mut provider, gateway.provider)
+    string.push(mut provider, "],\"allow_fallbacks\":false,\"require_parameters\":true}")
+    list.push(mut out.extra, ("provider", take provider))
+    if let Some(session) = gateway.session {
+        if session == "" || list.len(string.as_bytes(session)) > 256 {
+            return Error(Rejected(Invalid("a session has 1 to 256 bytes")))
+        }
+        let mut value = string.new()
+        push_quoted(mut value, session)
+        list.push(mut out.extra, ("session_id", take value))
+    }
+    Ok(take out)
+}
+
+/// Checks the request against the route, then encodes it.
+pub fn prepare(
+    r: Route,
+    q: llm.Request,
+    mode: llm.Mode,
+    input_tokens: Option[u64],
+) -> Result[llm.Wire, Refused] {
+    check(r, q, input_tokens)?
+    let t = target(r)?
+    Ok(wire.build(t, q, mode) ?=> Rejected)
+}
+
+/// Whether a conversation recorded on one route can go on with another. The credential's name,
+/// features, limits and session may change: check the grant and the next request again.
+pub fn continues(recorded: Route, now: Route) -> Result[(), Refused] {
+    if recorded.origin != now.origin {
+        return Error(Moved(Origin))
+    }
+    if recorded.target.api != now.target.api {
+        return Error(Moved(Protocol))
+    }
+    if recorded.target.base_path != now.target.base_path {
+        return Error(Moved(Path))
+    }
+    if recorded.target.model != now.target.model {
+        return Error(Moved(Model))
+    }
+    let same = match (view recorded.gateway, view now.gateway) {
+        (Some(a), Some(b)) => a.provider == b.provider,
+        (None(), None()) => true,
+        _ => false,
+    }
+    if !same {
+        return Error(Moved(Provider))
+    }
+    let a = view recorded.target.chat
+    let b = view now.target.chat
+    if a.done != b.done
+        || a.max_tokens_field != b.max_tokens_field
+        || a.reasoning_field != b.reasoning_field
+        || a.stream_usage != b.stream_usage {
+        return Error(Moved(Dialect))
+    }
+    if recorded.target.extra != now.target.extra {
+        return Error(Moved(Extra))
+    }
+    Ok(())
+}

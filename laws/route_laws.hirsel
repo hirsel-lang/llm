@@ -1,0 +1,360 @@
+fn assert(ok: bool, message: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(string.from(message))
+    }
+}
+
+fn plain() -> llm.Request {
+    let mut q = llm.request("", 64)
+    list.push(mut q.messages, llm.user("Count the bolts."))
+    take q
+}
+
+fn with_tool(schema: String) -> llm.Request {
+    let mut q = plain()
+    list.push(
+        mut q.tools,
+        llm.ToolDef(name: "count", description: "Count parts", schema: string.from(schema)),
+    )
+    take q
+}
+
+fn picture() -> llm.Media {
+    llm.Media(mime: "image/png", data: b"\x89PNG")
+}
+
+fn answered(images: List[llm.Media], failed: bool) -> llm.Request {
+    let mut q = plain()
+    let mut asked: List[llm.Block] = list.new()
+    list.push(
+        mut asked,
+        ToolCall(llm.Call(id: "p1", name: "count", args: "{}", seal: None, synthetic: false)),
+    )
+    list.push(mut q.messages, llm.Message(role: Assistant, blocks: take asked))
+    let mut told: List[llm.Block] = list.new()
+    list.push(
+        mut told,
+        ToolResult(llm.Outcome(
+            call_id: "p1",
+            name: "count",
+            text: "{\"error\":\"empty bin\"}",
+            images: clone(images),
+            failed,
+        )),
+    )
+    list.push(mut q.messages, llm.Message(role: User, blocks: take told))
+    take q
+}
+
+fn gateway(api: llm.Api, allows: List[route.Need]) -> route.Route {
+    let mut t = llm.chat_target("maker/model", "/api/v1")
+    t.api = api
+    route.Route(
+        origin: "https://openrouter.ai",
+        credential: "models",
+        target: take t,
+        allows: clone(allows),
+        context: 1000,
+        max_output: 100,
+        gateway: Some(route.Gateway(provider: "maker", session: Some("job \"7\""))),
+    )
+}
+
+fn everything() -> List[route.Need] {
+    [
+        Tools,
+        ForcedCall,
+        UserImages,
+        ToolImages,
+        ToolErrors,
+        Replay,
+        ReasoningEffort,
+        ReasoningBudget,
+        Temperature,
+        StopSequences,
+        CacheMarks,
+        CacheKey,
+        CacheHandle,
+        Schema("pattern"),
+    ]
+}
+
+/// bug: a feature the request uses is missed, so the provider or gateway drops it silently, or
+/// the refusal names another feature or place.
+/// oracle: one request per need, with its place set by hand.
+@test
+fn each_need_is_refused_by_name() -> Result[(), String] {
+    let mut cases: List[(route.Need, route.Place, llm.Request)] = list.new()
+    let object = "{\"type\":\"object\"}"
+    list.push(mut cases, (Tools, Tool("count", ""), with_tool(object)))
+    list.push(
+        mut cases,
+        (
+            Schema("pattern"),
+            Tool("count", "/properties/bin/pattern"),
+            with_tool(
+                "{\"type\":\"object\",\"properties\":{\"bin\":{\"type\":\"string\",\"pattern\":\"^B\"}}}",
+            ),
+        ),
+    )
+    let mut q = with_tool(object)
+    q.choice = Named("count")
+    list.push(mut cases, (ForcedCall, Settings, take q))
+    q = with_tool(object)
+    q.choice = Required
+    list.push(mut cases, (ForcedCall, Settings, take q))
+    q = plain()
+    list.push(mut q.messages[0].blocks, Image(picture()))
+    list.push(mut cases, (UserImages, Message(0), take q))
+    list.push(mut cases, (ToolImages, Message(2), answered([picture()], false)))
+    list.push(mut cases, (ToolErrors, Message(2), answered(list.new(), true)))
+    list.push(mut cases, (Tools, Message(1), answered(list.new(), false)))
+    q = plain()
+    let token = llm.Seal(api: Anthropic, model: "maker/model", token: "sig")
+    let mut thought: List[llm.Block] = list.new()
+    list.push(
+        mut thought,
+        Thinking(llm.Thought(
+            text: "",
+            seal: Some(clone(token)),
+            item_id: None,
+            summary: list.new(),
+            redacted: true,
+        )),
+    )
+    list.push(mut q.messages, llm.Message(role: Assistant, blocks: take thought))
+    list.push(mut cases, (Replay, Message(1), take q))
+    q = plain()
+    let mut signed: List[llm.Block] = list.new()
+    list.push(mut signed, SignedText("Four.", clone(token)))
+    list.push(mut q.messages, llm.Message(role: Assistant, blocks: take signed))
+    list.push(mut cases, (Replay, Message(1), take q))
+    q = answered(list.new(), false)
+    if let ToolCall(mut call) = q.messages[1].blocks[0] {
+        call.seal = Some(clone(token))
+    }
+    list.push(mut cases, (Replay, Message(1), take q))
+    q = plain()
+    q.reasoning = Effort(Low)
+    list.push(mut cases, (ReasoningEffort, Settings, take q))
+    q = plain()
+    q.reasoning = Budget(1024)
+    list.push(mut cases, (ReasoningBudget, Settings, take q))
+    q = plain()
+    q.temperature = Some(0.5)
+    list.push(mut cases, (Temperature, Settings, take q))
+    q = plain()
+    list.push(mut q.stop, "END")
+    list.push(mut cases, (StopSequences, Settings, take q))
+    q = plain()
+    list.push(mut q.cache.marks, AfterMessage(0))
+    list.push(mut cases, (CacheMarks, Settings, take q))
+    q = plain()
+    q.cache.key = Some("k")
+    list.push(mut cases, (CacheKey, Settings, take q))
+    q = plain()
+    q.cache.handle = Some("h")
+    list.push(mut cases, (CacheHandle, Settings, take q))
+
+    let mut covered: List[route.Need] = list.new()
+    for (need, at, request) in cases {
+        let mut others: List[route.Need] = list.new()
+        for entry in everything() {
+            if entry != need {
+                list.push(mut others, clone(entry))
+            }
+        }
+        let Error(Lacks(missing)) = route.check(gateway(Anthropic, others), request, None) else {
+            return Error("a need was not refused")
+        }
+        assert(
+            list.len(missing) == 1 && missing[0].need == need && missing[0].at == at,
+            "the refusal names something else",
+        )?
+        assert(
+            result.is_ok(route.check(gateway(Anthropic, everything()), request, None)),
+            "a qualified route was refused",
+        )?
+        if !list.contains(covered, need) {
+            list.push(mut covered, clone(need))
+        }
+    }
+    assert(list.len(covered) == list.len(everything()), "a need has no case")
+}
+
+/// bug: a property that is named like a keyword is refused, or a keyword inside a nested schema
+/// is missed.
+/// oracle: the schema positions of JSON Schema 2020-12 and the escapes of RFC 6901.
+@test
+fn schema_keywords_are_read_from_schema_positions() -> Result[(), String] {
+    let q = with_tool(
+        "{\"type\":\"object\",\"required\":[\"pattern\"],\"properties\":{\"pattern\":{\"type\":\"string\"},\"a/b~c\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"null\"},{\"minimum\":1,\"enum\":[{\"format\":\"x\"}]}]}},\"size\":{\"$ref\":\"#/$defs/size\"}},\"$defs\":{\"size\":{\"maxLength\":3,\"default\":{\"not\":{}}}},\"additionalProperties\":{\"minLength\":1}}",
+    )
+    let expected: List[
+        (String, String),
+    ] = [
+        ("anyOf", "/properties/a~1b~0c/items/anyOf"),
+        ("minimum", "/properties/a~1b~0c/items/anyOf/1/minimum"),
+        ("$ref", "/properties/size/$ref"),
+        ("$defs", "/$defs"),
+        ("maxLength", "/$defs/size/maxLength"),
+        ("default", "/$defs/size/default"),
+        ("additionalProperties", "/additionalProperties"),
+        ("minLength", "/additionalProperties/minLength"),
+    ]
+    let Ok(found) = route.needs(q) else {
+        return Error("a valid schema was refused")
+    }
+    assert(list.len(found) == list.len(expected) + 1, "wrong number of needs")?
+    for (keyword, pointer) in expected {
+        let wanted = route.Needed(
+            need: Schema(string.from(keyword)),
+            at: Tool("count", string.from(pointer)),
+        )
+        assert(list.contains(found, wanted), keyword)?
+    }
+    Ok(())
+}
+
+/// bug: a gateway answers from another provider or model than the conversation started with.
+/// oracle: the gateway's documented request members: `provider.only` with `allow_fallbacks`
+/// false holds one provider, and `models`, `fallbacks`, `route`, `plugins`, a preset or the
+/// automatic model choose again.
+@test
+fn a_gateway_request_is_held_to_one_provider() -> Result[(), String] {
+    let routes: List[
+        (llm.Api, String),
+    ] = [(Anthropic, "/api/v1/messages"), (OpenAiChat, "/api/v1/chat/completions")]
+    for (api, path) in routes {
+        let r = gateway(api, everything())
+        let Ok(w) = route.prepare(r, plain(), Whole, None) else {
+            return Error("a plain request was refused")
+        }
+        assert(w.target == path, "wrong path")?
+        let Bearer = w.auth else {
+            return Error("wrong credential header")
+        }
+        region arena {
+            let Some(body) = string.view_utf8(w.body) else {
+                return Error("body is not text")
+            }
+            let Ok(doc) = std.json.parse(arena, body) else {
+                return Error("body is not JSON")
+            }
+            let Some(provider) = std.json.field(doc, "provider") else {
+                return Error("no provider member")
+            }
+            let Some(Arr(only)) = std.json.field(provider, "only") else {
+                return Error("no pinned provider")
+            }
+            let mut names = 0u64
+            for entry in only {
+                assert(std.json.as_text(entry) == Some("maker"), "another provider")?
+                names += 1
+            }
+            assert(names == 1, "not one provider")?
+            let Some(False) = std.json.field(provider, "allow_fallbacks") else {
+                return Error("fallback left on")
+            }
+            let Some(True) = std.json.field(provider, "require_parameters") else {
+                return Error("ignored parameters left on")
+            }
+            let Some(session) = std.json.field(doc, "session_id") else {
+                return Error("no session")
+            }
+            assert(std.json.as_text(session) == Some("job \"7\""), "wrong session")?
+        }
+        for name in [
+            "provider",
+            "models",
+            "fallbacks",
+            "route",
+            "plugins",
+            "preset",
+            "session_id",
+        ] {
+            let mut open = clone(r)
+            list.push(mut open.target.extra, (string.from(name), "null"))
+            let Error(Rerouting(member)) = route.prepare(open, plain(), Whole, None) else {
+                return Error("a rerouting member was sent")
+            }
+            assert(member == name, "wrong member named")?
+        }
+        for model in ["openrouter/auto", "maker/model@preset/cheap"] {
+            let mut open = clone(r)
+            open.target.model = string.from(model)
+            let Error(Rerouting(_)) = route.prepare(open, plain(), Whole, None) else {
+                return Error("a model that chooses again was sent")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// bug: provider-bound history is sent to another endpoint, or a renewed credential or a newly
+/// qualified feature ends a conversation that could go on.
+/// oracle: one changed part per case.
+@test
+fn a_conversation_stays_on_its_route() -> Result[(), String] {
+    let first = gateway(Anthropic, everything())
+    let mut cases: List[(route.Part, route.Route)] = list.new()
+    let mut next = clone(first)
+    next.origin = "https://example.com"
+    list.push(mut cases, (Origin, take next))
+    next = clone(first)
+    next.target.api = OpenAiChat
+    list.push(mut cases, (Protocol, take next))
+    next = clone(first)
+    next.target.base_path = "/v1"
+    list.push(mut cases, (Path, take next))
+    next = clone(first)
+    next.target.model = "maker/other"
+    list.push(mut cases, (Model, take next))
+    next = clone(first)
+    next.gateway = Some(route.Gateway(provider: "other", session: None))
+    list.push(mut cases, (Provider, take next))
+    next = clone(first)
+    next.gateway = None
+    list.push(mut cases, (Provider, take next))
+    next = clone(first)
+    next.target.chat.done = FinishReason
+    list.push(mut cases, (Dialect, take next))
+    next = clone(first)
+    list.push(mut next.target.extra, ("top_k", "3"))
+    list.push(mut cases, (Extra, take next))
+    for (part, now) in cases {
+        let Error(Moved(named)) = route.continues(first, now) else {
+            return Error("a moved conversation went on")
+        }
+        assert(named == part, "wrong part named")?
+        assert(result.is_err(route.continues(now, first)), "the way back was allowed")?
+    }
+    next = clone(first)
+    next.credential = "models-2"
+    next.allows = list.new()
+    next.context = 1
+    next.gateway = Some(route.Gateway(provider: "maker", session: None))
+    assert(result.is_ok(route.continues(first, next)), "a renewed grant ended the conversation")
+}
+
+/// bug: a request one token over the window is sent, or the sum wraps and passes.
+/// oracle: input plus output is at most the window.
+@test
+fn budgets_hold_at_their_edges() -> Result[(), String] {
+    let mut r = gateway(Anthropic, everything())
+    let q = plain()
+    assert(result.is_ok(route.check(r, q, Some(936))), "an exact fit was refused")?
+    let over: List[u64] = [937, 1001, 18446744073709551615]
+    for input in over {
+        let Error(OverContext(1000)) = route.check(r, q, Some(input)) else {
+            return Error("a request over the window was sent")
+        }
+    }
+    r.max_output = 63
+    let Error(OverOutput(63)) = route.check(r, q, None) else {
+        return Error("a request over the output limit was sent")
+    }
+    Ok(())
+}
