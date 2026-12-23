@@ -5,8 +5,23 @@ type CallFragment: send {
     args: String
 }
 
+type DetailKind: key = Prose | Summary | Sealed
+
+/// One entry of `reasoning_details`. `rest` holds the members that need no reading, as JSON.
+type Detail: send {
+    kind: DetailKind,
+    text: String,
+    signature: String,
+    format: String,
+    rest: List[(String, String)]
+}
+
 type State: send {
     b: llm.Bounds,
+    model: String,
+    details: List[Detail],
+    detail_ids: Map[String, bool],
+    detail_bytes: u64,
     calls: List[CallFragment],
     count: u64,
     text_bytes: u64,
@@ -25,9 +40,13 @@ pub opaque type Decoder: send {
     state: State
 }
 
-fn state(b: llm.Bounds) -> State {
+fn state(t: llm.Target, b: llm.Bounds) -> State {
     State(
         b,
+        model: string.from(t.model),
+        details: list.new(),
+        detail_ids: map.new(),
+        detail_bytes: 0,
         calls: list.new(),
         count: 0,
         text_bytes: 0,
@@ -42,7 +61,7 @@ fn state(b: llm.Bounds) -> State {
 }
 
 pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
-    Decoder(dialect: clone(t.chat), framing: framing.decoder(b), state: state(b))
+    Decoder(dialect: clone(t.chat), framing: framing.decoder(b), state: state(t, b))
 }
 
 fn stop_reason(reason: String) -> llm.StopReason {
@@ -116,6 +135,213 @@ fn text_part(
     }
     list.push(mut out, take item)
     Ok(())
+}
+
+fn reserve_detail(mut progress: State, n: u64) -> Result[(), llm.Error] {
+    reserve_text(mut progress, n)?
+    progress.detail_bytes += n
+    Ok(())
+}
+
+/// Keeps one entry of `reasoning_details` for the next request. A stream sends a text or a
+/// summary in pieces that often share one `index`, so a piece goes on with the entry before it
+/// if that has the same type. A signature closes the text it signs.
+fn detail_part(
+    mut progress: State,
+    doc: std.json.Json,
+    full_body: bool,
+    at: u64,
+) -> Result[(), llm.Error] {
+    let name = response_json.text_required(doc, "type", at)?
+    let (kind, key) = if name == "reasoning.text" {
+        (Prose, "text")
+    } else if name == "reasoning.summary" {
+        (Summary, "summary")
+    } else {
+        (Sealed, "")
+    }
+    let mut part = string.new()
+    let mut signature = string.new()
+    let mut format = string.new()
+    if kind != Sealed {
+        if let Some(value) = response_json.optional_text(doc, key, at)? {
+            string.push(mut part, value)
+        }
+        if let Some(value) = response_json.optional_text(doc, "signature", at)? {
+            string.push(mut signature, value)
+        }
+        if let Some(value) = response_json.optional_text(doc, "format", at)? {
+            string.push(mut format, value)
+        }
+        reserve_detail(
+            mut progress,
+            string.byte_len(part) + string.byte_len(signature) + string.byte_len(format),
+        )?
+        let n = list.len(progress.details)
+        if n != 0 && !full_body {
+            let last = n - 1
+            if progress.details[last].kind == kind && progress.details[last].signature == "" {
+                string.push(mut progress.details[last].text, part)
+                string.push(mut progress.details[last].signature, signature)
+                if progress.details[last].format == "" {
+                    string.push(mut progress.details[last].format, format)
+                }
+                return Ok(())
+            }
+        }
+    } else if name == "reasoning.encrypted" {
+        // The API refuses a request that holds one ID twice.
+        if let Some(id) = response_json.optional_text(doc, "id", at)? {
+            if id != "" {
+                if map.get(progress.detail_ids, id) != None {
+                    return Ok(())
+                }
+                reserve_detail(mut progress, string.byte_len(id))?
+                let _ = map.insert(mut progress.detail_ids, string.from(id), true)
+            }
+        }
+    }
+    let Obj(members) = doc else {
+        return Error(Parse(at))
+    }
+    let mut rest: List[(String, String)] = list.new()
+    for entry in members {
+        let member = text.as_string(entry.key)
+        if kind != Sealed
+            && (member == "type" || member == key || member == "signature" || member == "format") {
+            continue
+        }
+        let value = response_json.compact(entry.value)
+        reserve_detail(mut progress, string.byte_len(member) + string.byte_len(value))?
+        list.push(mut rest, (string.from(member), take value))
+    }
+    list.push(
+        mut progress.details,
+        Detail(
+            kind,
+            text: take part,
+            signature: take signature,
+            format: take format,
+            rest: take rest,
+        ),
+    )
+    Ok(())
+}
+
+fn details(
+    mut progress: State,
+    doc: std.json.Json,
+    full_body: bool,
+    at: u64,
+) -> Result[(), llm.Error] {
+    match response_json.field(doc, "reasoning_details") {
+        None => (),
+        Some(Arr(entries)) => for entry in entries {
+            detail_part(mut progress, entry, full_body, at)?
+        },
+        Some(_) => return Error(Parse(at)),
+    }
+    Ok(())
+}
+
+/// Whether the provider takes the entry back. Anthropic and Gemini refuse text without its
+/// signature, and an entry without a format counts as Anthropic's.
+fn replayable(item: Detail) -> bool {
+    if item.kind != Prose || item.signature != "" {
+        return true
+    }
+    item.text != ""
+        && item.format != ""
+        && item.format != "anthropic-claude-v1"
+        && item.format != "google-gemini-v1"
+}
+
+/// Seals the turn's `reasoning_details` onto its reasoning, or onto an empty block if the
+/// dialect reads no reasoning text.
+fn seal_details(mut progress: State, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let mut kept = 0u64
+    for item in progress.details {
+        if replayable(item) {
+            kept += 1
+        }
+    }
+    if kept == 0 {
+        return Ok(())
+    }
+    let mut token = string.new()
+    let entries = view progress.details
+    std.json.write(
+        mut token,
+        false,
+        scoped fn(w: std.json.Writer, mut w_text: String) {
+            std.json.array(
+                w,
+                mut w_text,
+                0,
+                scoped fn(
+                    list_w: std.json.Writer,
+                    mut list_text: String,
+                    mut items: std.json.Items,
+                ) {
+                    for item in entries {
+                        if replayable(item) {
+                            std.json.element(list_w, mut list_text, mut items)
+                            std.json.object(
+                                list_w,
+                                mut list_text,
+                                items.depth,
+                                scoped fn(
+                                    obj: std.json.Writer,
+                                    mut obj_text: String,
+                                    mut row: std.json.Items,
+                                ) {
+                                    write_detail(obj, mut obj_text, mut row, item)
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        },
+    )
+    // The seal replaces the parts it was made of.
+    progress.text_bytes -= progress.detail_bytes
+    progress.detail_bytes = 0
+    reserve_text(mut progress, string.byte_len(progress.model) + string.byte_len(token))?
+    let index = if let Some(index) = progress.thinking_slot {
+        index
+    } else {
+        if progress.count >= progress.b.blocks - list.len(progress.calls) {
+            return Error(TooLarge(Blocks))
+        }
+        let index = progress.count
+        progress.count += 1
+        list.push(mut out, ThinkingDelta(index, ""))
+        index
+    }
+    let model = string.from(progress.model)
+    list.push(mut out, Seal(index, llm.Seal(api: OpenAiChat, model: take model, token: take token)))
+    Ok(())
+}
+
+fn write_detail(w: std.json.Writer, mut w_text: String, mut fields: std.json.Items, item: Detail) {
+    if item.kind == Prose {
+        request_json.text(w, mut w_text, mut fields, "type", "reasoning.text")
+        request_json.text(w, mut w_text, mut fields, "text", item.text)
+    }
+    if item.kind == Summary {
+        request_json.text(w, mut w_text, mut fields, "type", "reasoning.summary")
+        request_json.text(w, mut w_text, mut fields, "summary", item.text)
+    }
+    if item.signature != "" {
+        request_json.text(w, mut w_text, mut fields, "signature", item.signature)
+    }
+    if item.format != "" {
+        request_json.text(w, mut w_text, mut fields, "format", item.format)
+    }
+    for (name, value) in item.rest {
+        request_json.raw(w, mut w_text, mut fields, name, value)
+    }
 }
 
 fn call_part(
@@ -195,6 +421,7 @@ fn message(
             text_part(mut progress, Reasoning, part, mut out)?
         }
     }
+    details(mut progress, doc, full_body, at)?
     if let Some(part) = response_json.optional_text(doc, "content", at)? {
         text_part(mut progress, Text, part, mut out)?
     }
@@ -284,6 +511,7 @@ fn reduce(
         }
         if let Some(_) = progress.stop {
             if let Some(late) = response_json.field(choice, field) {
+                details(mut progress, late, full_body, at)?
                 if !is_empty(dialect, late, at)? {
                     return Error(Parse(at))
                 }
@@ -313,7 +541,7 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
     if progress.terminal {
         return Ok(())
     }
-    let Some(stop) = view progress.stop else {
+    let Some(stop) = clone(progress.stop) else {
         return Error(Truncated)
     }
     let mut ids: Map[String, bool] = map.new()
@@ -339,6 +567,7 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
             let _ = map.insert(mut ids, string.from(call.id), true)
         }
     }
+    seal_details(mut progress, mut out)?
     let mut index = progress.count
     for call in progress.calls {
         if call.id != "" && call.name != "" {
@@ -356,7 +585,7 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
     }
     list.push(mut out, Usage(counts))
     receipt.send(mut progress.notes, mut out)
-    list.push(mut out, Done(clone(stop)))
+    list.push(mut out, Done(take stop))
     progress.terminal = true
     Ok(())
 }
@@ -440,7 +669,7 @@ pub fn whole(
     b: llm.Bounds,
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
-    let mut progress = state(b)
+    let mut progress = state(t, b)
     let outcome = read(t, mut progress, body, mut out)
     if let Error(_) = outcome {
         close(mut progress, mut out)

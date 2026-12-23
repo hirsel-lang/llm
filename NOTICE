@@ -10,7 +10,7 @@ Apache License 2.0 (text in fixtures/baml/LICENSE):
   src/chat, src/embedding and src/utils/compute-token-usage.test.ts, copyright 2025
   OpenRouter Inc: finish reasons beside tool calls, absent arguments, arguments in
   fragments, text after a call, a reused index, choice errors, unparsable events,
-  reasoning text, tool choices, absent and null usage.
+  reasoning text, reasoning details sent back, tool choices, absent and null usage.
 - anthropics/anthropic-sdk-python at d95e7cfb36b3e0096bb969283ec6e069e849c8b1,
   tests/lib/streaming, copyright 2023 Anthropic, PBC: unknown event types.
 

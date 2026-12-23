@@ -16,6 +16,11 @@ fn names_error(value: String) -> bool {
     }
 }
 
+/// Whether a seal holds the `reasoning_details` of a Chat reply.
+fn holds_details(value: llm.Seal) -> bool {
+    string.starts_with(value.token, "[") && request_json.checked_json(value.token, false)
+}
+
 fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
     if t.api != OpenAiChat {
         return Error(Invalid("wrong API for Chat"))
@@ -65,9 +70,22 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
         let mut seen_call = false
         let mut results = 0u64
         let mut refusal = false
+        let mut thoughts = 0u64
         for part in turn.blocks {
             match part {
-                Thinking(_) => return Error(Unsupported(Replay)),
+                Thinking(item) => {
+                    let Some(signature) = item.seal else {
+                        return Error(Unsupported(Replay))
+                    }
+                    if item.redacted
+                        || item.item_id != None
+                        || list.len(item.summary) != 0
+                        || thoughts != 0
+                        || !holds_details(signature) {
+                        return Error(Unsupported(Replay))
+                    }
+                    thoughts += 1
+                },
                 SignedText(_, _) => return Error(Unsupported(Replay)),
                 ToolCall(call) => {
                     if let Some(_) = call.seal {
@@ -103,7 +121,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
         if results != 0 && results != list.len(turn.blocks) {
             return Error(Invalid("Chat tool results must be in a dedicated message"))
         }
-        if refusal && list.len(turn.blocks) != 1 {
+        if refusal && list.len(turn.blocks) - thoughts != 1 {
             return Error(Invalid("Chat refusal must be a separate message"))
         }
     }
@@ -201,25 +219,43 @@ fn write_turn(
     turn: llm.Message,
 ) {
     let mut content = 0u64
+    let mut first = 0u64
     let mut calls = 0u64
-    for part in turn.blocks {
-        if let ToolCall(_) = part {
-            calls += 1
-        } else {
-            content += 1
+    for i in 0u64 .. list.len(turn.blocks) {
+        match turn.blocks[i] {
+            ToolCall(_) => {
+                calls += 1
+            },
+            Thinking(_) => (),
+            _ => {
+                if content == 0 {
+                    first = i
+                }
+                content += 1
+            },
         }
     }
-    if let Refusal(value) = turn.blocks[0] {
+    if content == 0 {
+        if calls == 0 {
+            // Reasoning alone: Chat wants content on a turn without calls.
+            request_json.text(w, mut w_text, mut fields, "content", "")
+        }
+    } else if let Refusal(value) = turn.blocks[first] {
         request_json.text(w, mut w_text, mut fields, "refusal", value)
-    } else if content > 0 {
-        if let Text(value) = turn.blocks[0] {
-            if content == 1 {
-                request_json.text(w, mut w_text, mut fields, "content", value)
-            } else {
-                write_content(w, mut w_text, mut fields, turn, content)
-            }
+    } else if let Text(value) = turn.blocks[first] {
+        if content == 1 {
+            request_json.text(w, mut w_text, mut fields, "content", value)
         } else {
-            write_content(w, mut w_text, mut fields, turn, content)
+            write_content(w, mut w_text, mut fields, turn)
+        }
+    } else {
+        write_content(w, mut w_text, mut fields, turn)
+    }
+    for part in turn.blocks {
+        if let Thinking(item) = part {
+            if let Some(signature) = item.seal {
+                request_json.raw(w, mut w_text, mut fields, "reasoning_details", signature.token)
+            }
         }
     }
     if calls != 0 {
@@ -229,9 +265,9 @@ fn write_turn(
             mut fields,
             "tool_calls",
             scoped fn(out: std.json.Writer, mut out_text: String, mut entries: std.json.Items) {
-                for i in content .. list.len(turn.blocks) {
-                    let ToolCall(call) = turn.blocks[i] else {
-                        fail("validated call")
+                for part in turn.blocks {
+                    let ToolCall(call) = part else {
+                        continue
                     }
                     std.json.element(out, mut out_text, mut entries)
                     std.json.object(
@@ -355,7 +391,6 @@ fn write_content(
     mut w_text: String,
     mut fields: std.json.Items,
     turn: llm.Message,
-    n: u64,
 ) {
     request_json.member_array(
         w,
@@ -363,10 +398,12 @@ fn write_content(
         mut fields,
         "content",
         scoped fn(out: std.json.Writer, mut out_text: String, mut entries: std.json.Items) {
-            for i in 0u64 .. n {
-                match turn.blocks[i] {
+            for block in turn.blocks {
+                match block {
                     Text(value) => write_text(out, mut out_text, mut entries, value),
                     Image(media) => write_image(out, mut out_text, mut entries, media),
+                    Thinking(_) => (),
+                    ToolCall(_) => (),
                     _ => fail("Chat content validated"),
                 }
             }

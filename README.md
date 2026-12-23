@@ -77,6 +77,12 @@ explicit finish rule, token-cap field, reasoning-delta field and usage
 option. Gemini tool IDs use the response ID and block ordinal when the
 provider omits an ID. Replay omits those synthetic IDs on the Gemini wire.
 
+A Chat reply's `reasoning_details` (signed, encrypted or summarised reasoning) are
+the seal of its `Thinking` block and go back with the turn. That block has no text
+unless the target's `reasoning_field` is set. Text that Anthropic or Gemini left
+unsigned is not kept there, because they refuse it. Reasoning without a seal cannot
+be replayed over Chat: `Unsupported(Replay)`.
+
 ## Bedrock Converse
 
 Use `llm.bedrock_target(model)` with a direct route (`gateway: None`) and

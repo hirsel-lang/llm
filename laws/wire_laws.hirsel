@@ -570,6 +570,203 @@ fn anthropic_seal_survives_replay() -> Result[(), String] {
     }
 }
 
+/// The `reasoning_details` that the next request sends for a turn, "" for none, and whether
+/// another model refuses the turn.
+fn details_sent_back(t: llm.Target, reply: llm.Reply) -> Result[(String, bool), String] {
+    let mut r = llm.request("", 64)
+    list.push(mut r.messages, llm.user("Two pairs?"))
+    list.push(mut r.messages, clone(reply.message))
+    let Ok(built) = wire.build(t, r, Whole) else {
+        return Error("the turn was refused by its own model")
+    }
+    let refused = if let Error(
+        Unsupported(Replay),
+    ) = wire.build(llm.chat_target("maker/other", "/v1"), r, Whole) {
+        true
+    } else {
+        false
+    }
+    let Ok(sent) = string.from_utf8(clone(built.body)) else {
+        return Error("the next request is not UTF-8")
+    }
+    region arena {
+        let Ok(doc) = std.json.parse(arena, sent) else {
+            return Error("the next request is not JSON")
+        }
+        let Some(turns) = std.json.field(doc, "messages") else {
+            return Error("the next request has no messages")
+        }
+        let Some(turn) = std.json.array_get(turns, 1) else {
+            return Error("the next request lost the turn")
+        }
+        Ok(
+            match std.json.field(turn, "reasoning_details") {
+                Some(value) => (response_json.compact(value), refused),
+                None => (string.new(), refused),
+            },
+        )
+    }
+}
+
+fn same_details(found: String, expected: String) -> bool {
+    if found == "" || expected == "" {
+        return found == expected
+    }
+    region arena {
+        match (std.json.parse(arena, found), std.json.parse(arena, expected)) {
+            (Ok(a), Ok(b)) => route_laws.same(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// bug: signed or encrypted reasoning over Chat is dropped without an error, so the next turn
+/// of a tool loop reaches the model without the reasoning it has to continue.
+/// oracle: `ReasoningDetailUnion` in the OpenRouter API and its rule to send entries back
+/// unchanged; ai-sdk-provider's cases for pieces, late and separate signatures, and unsigned
+/// text that Anthropic and Gemini refuse.
+@test
+fn chat_reasoning_details_go_back_with_the_turn() -> Result[(), String] {
+    let cases: List[
+        (String, List[String], String),
+    ] = [
+        (
+            "a signature that comes after the answer",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two \",\"format\":\"anthropic-claude-v1\",\"index\":0,\"signature\":null}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"pairs\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+                "{\"content\":\"Four\"}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}",
+            ],
+            "[{\"type\":\"reasoning.text\",\"text\":\"Two pairs\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0}]",
+        ),
+        (
+            "two texts with their own signatures",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"One\",\"index\":0,\"format\":\"anthropic-claude-v1\"}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"s1\",\"index\":0,\"format\":\"anthropic-claude-v1\"}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two\",\"index\":0,\"format\":\"anthropic-claude-v1\"}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"s2\",\"index\":0,\"format\":\"anthropic-claude-v1\"}]}",
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}",
+            ],
+            "[{\"type\":\"reasoning.text\",\"text\":\"One\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0},{\"type\":\"reasoning.text\",\"text\":\"Two\",\"signature\":\"s2\",\"format\":\"anthropic-claude-v1\",\"index\":0}]",
+        ),
+        (
+            "encrypted reasoning sent twice beside unsigned text",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Hm\",\"format\":\"google-gemini-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"google-gemini-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"google-gemini-v1\",\"index\":0}]}",
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}",
+            ],
+            "[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"google-gemini-v1\",\"index\":0}]",
+        ),
+        (
+            "a summary in pieces with its encrypted text",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"Count\",\"id\":\"r1\",\"format\":\"openai-responses-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"ing\",\"format\":\"openai-responses-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"openai-responses-v1\",\"index\":0}]}",
+                "{\"content\":\"Four\"}",
+            ],
+            "[{\"type\":\"reasoning.summary\",\"summary\":\"Counting\",\"id\":\"r1\",\"format\":\"openai-responses-v1\",\"index\":0},{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"openai-responses-v1\",\"index\":0}]",
+        ),
+        (
+            "unsigned text of a provider that takes it back",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two \",\"format\":\"xai-responses-v1\"}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"pairs\",\"format\":\"xai-responses-v1\"}]}",
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}",
+            ],
+            "[{\"type\":\"reasoning.text\",\"text\":\"Two pairs\",\"format\":\"xai-responses-v1\"}]",
+        ),
+        (
+            "a server tool call and a type not known yet",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.server_tool_call\",\"tool_name\":\"maker:search\",\"arguments\":\"{\\\"q\\\":1}\",\"result\":\"{\\\"n\\\":2}\",\"tool_call_id\":null},{\"type\":\"reasoning.later\",\"seen\":[1,null]}]}",
+                "{\"content\":\"Four\"}",
+            ],
+            "[{\"type\":\"reasoning.server_tool_call\",\"tool_name\":\"maker:search\",\"arguments\":\"{\\\"q\\\":1}\",\"result\":\"{\\\"n\\\":2}\",\"tool_call_id\":null},{\"type\":\"reasoning.later\",\"seen\":[1,null]}]",
+        ),
+        (
+            "unsigned text that the provider refuses",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two pairs\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"anthropic-claude-v1\"}]}",
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}",
+            ],
+            "[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"anthropic-claude-v1\"}]",
+        ),
+        (
+            "nothing that can go back",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two \",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"pairs\",\"signature\":\"\",\"index\":0}]}",
+                "{\"content\":\"Four\",\"reasoning_details\":[]}",
+            ],
+            "",
+        ),
+    ]
+    for plain in [false, true] {
+        let mut t = llm.chat_target("maker/model", "/v1")
+        if plain {
+            t.chat.reasoning_field = Some("reasoning")
+        }
+        for (name, deltas, expected) in cases {
+            let mut stream = string.new()
+            if plain {
+                string.push(
+                    mut stream,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Hm\"},\"finish_reason\":null}]}\n\n",
+                )
+            }
+            for delta in deltas {
+                string.push(
+                    mut stream, "data: {\"choices\":[{\"index\":0,\"delta\":\(delta),\"finish_reason\":null}]}\n\n",
+                )
+            }
+            string.push(
+                mut stream,
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            let reply = stream_reply(t, string.into_bytes(take stream))?
+            if plain && expected == "" {
+                // Only the plain text is left, which Chat cannot take back.
+                continue
+            }
+            let (found, refused) = details_sent_back(t, reply)?
+            assert(same_details(found, expected), "\(name): \(found)")?
+            assert(refused == (expected != ""), "\(name): another model")?
+        }
+    }
+    let t = llm.chat_target("maker/model", "/v1")
+    for (
+        name,
+        body,
+        expected,
+    ) in [
+        (
+            "a whole reply",
+            "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"No\",\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"One\",\"id\":\"r1\"},{\"type\":\"reasoning.summary\",\"summary\":\"Two\",\"id\":\"r2\"},{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\"}]},\"finish_reason\":\"stop\"}]}",
+            "[{\"type\":\"reasoning.summary\",\"summary\":\"One\",\"id\":\"r1\"},{\"type\":\"reasoning.summary\",\"summary\":\"Two\",\"id\":\"r2\"},{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\"}]",
+        ),
+        (
+            "reasoning alone",
+            "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\"}]},\"finish_reason\":\"stop\"}]}",
+            "[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\"}]",
+        ),
+    ] {
+        let mut events: List[llm.Event] = list.new()
+        if let Error(_) = wire.whole(t, clone(string.as_bytes(body)), llm.bounds(), mut events) {
+            return Error("\(name) was refused")
+        }
+        let (found, _) = details_sent_back(t, assemble_events(events)?)?
+        assert(same_details(found, expected), "\(name): \(found)")?
+    }
+    Ok(())
+}
+
 /// The complete calls a stream's reply holds, as name and arguments, and the call count
 /// `partial` keeps.
 fn settled_calls(t: llm.Target, body: Bytes) -> Result[(String, u64), String] {

@@ -98,6 +98,7 @@ jobs:
         hirsel.ai/llm@2/wire_laws/anthropic_whole_equals_stream_and_any_split
         hirsel.ai/llm@2/wire_laws/assembler_keeps_signed_empty_thinking_and_usage_snapshots
         hirsel.ai/llm@2/wire_laws/chat_parallel_calls_stay_apart_and_reads_late_usage
+        hirsel.ai/llm@2/wire_laws/chat_reasoning_details_go_back_with_the_turn
         hirsel.ai/llm@2/wire_laws/chat_request_matches_reference
         hirsel.ai/llm@2/wire_laws/each_tool_choice_is_spelled_as_documented
         hirsel.ai/llm@2/wire_laws/cut_calls_stay_out_of_the_reply
@@ -120,7 +121,7 @@ jobs:
         hirsel.ai/llm@2/live_laws/an_embeddings_call_leaves_one_receipt
         hirsel.ai/llm@2/sap_strict_laws/a_types_strict_schema_is_what_the_provider_takes
         hirsel.ai/llm@2/sap_strict_laws/what_strict_mode_cannot_hold_is_refused_with_its_place
-      floors: '{". --grant Tasks": 89}'
+      floors: '{". --grant Tasks": 90}'
 
   consumer:
     runs-on: ubuntu-24.04
