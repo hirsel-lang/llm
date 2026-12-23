@@ -75,7 +75,6 @@ fn text_part(
     mut progress: State,
     kind: Content,
     part: String,
-    at: u64,
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
     let previous = match kind {
@@ -89,12 +88,9 @@ fn text_part(
         if part == "" {
             return Ok(())
         }
-        // Chat messages encode content before calls. Leaving a new content slot after a
-        // buffered call would move it ahead of the call in the replay message.
-        if list.len(progress.calls) != 0 {
-            return Error(Parse(at))
-        }
-        if progress.count >= progress.b.blocks {
+        // A Chat message has no order between its text and its calls. Calls are held to the end
+        // of the turn, so text that starts after one still goes before them.
+        if progress.count >= progress.b.blocks - list.len(progress.calls) {
             return Error(TooLarge(Blocks))
         }
         let index = progress.count
@@ -133,14 +129,24 @@ fn call_part(
             return Error(Parse(at))
         }
     }
-    let mut slot = list.len(progress.calls)
-    for i in 0u64 .. slot {
+    let fresh = list.len(progress.calls)
+    let mut slot = fresh
+    for i in 0u64 .. fresh {
         if progress.calls[i].index == wire_index {
             slot = i
-            break
         }
     }
-    if slot == list.len(progress.calls) {
+    // Some servers give every parallel call the same index.
+    if slot != fresh {
+        if let Some(id) = response_json.optional_text(doc, "id", at)? {
+            if id != ""
+                && id != progress.calls[slot].id
+                && llm.whole_object(progress.calls[slot].args) {
+                slot = fresh
+            }
+        }
+    }
+    if slot == fresh {
         if slot >= progress.b.blocks - progress.count {
             return Error(TooLarge(Blocks))
         }
@@ -186,14 +192,14 @@ fn message(
     }
     if let Some(field) = dialect.reasoning_field {
         if let Some(part) = response_json.optional_text(doc, field, at)? {
-            text_part(mut progress, Reasoning, part, at, mut out)?
+            text_part(mut progress, Reasoning, part, mut out)?
         }
     }
     if let Some(part) = response_json.optional_text(doc, "content", at)? {
-        text_part(mut progress, Text, part, at, mut out)?
+        text_part(mut progress, Text, part, mut out)?
     }
     if let Some(part) = response_json.optional_text(doc, "refusal", at)? {
-        text_part(mut progress, Refusal, part, at, mut out)?
+        text_part(mut progress, Refusal, part, mut out)?
     }
     if let Some(value) = response_json.field(doc, "tool_calls") {
         let Arr(calls) = value else {
@@ -292,9 +298,12 @@ fn reduce(
         if let Some(reason) = response_json.optional_text(choice, "finish_reason", at)? {
             receipt.stop(mut progress.notes, reason, mut progress.text_bytes, cap)?
             if reason == "error" {
-                return Error(response_json.error(200, "", response_json.ACCEPTED))
+                return Error(response_json.openai_error(choice, 200, response_json.ACCEPTED))
             }
             progress.stop = Some(stop_reason(reason))
+        }
+        if let Some(_) = response_json.field(choice, "error") {
+            return Error(response_json.openai_error(choice, 200, response_json.ACCEPTED))
         }
     }
     Ok(())

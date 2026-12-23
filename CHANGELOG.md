@@ -20,6 +20,10 @@ These changes break callers of 2.0.0.
 - Chat and Responses now report `cache_write`, and `input` no longer includes those tokens.
 - A Chat reply with the finish reason `error` is now a failure that is not sent again. It used to
   end as a finished turn.
+- A gateway error on a Chat choice now gives the status in its `code`, with or without a finish reason.
+  It used to be status 200, or a finished turn.
+- A Chat turn whose text starts after a tool call is now read. It used to fail with `Parse`.
+- Chat calls that share one index but have different IDs stay separate once the earlier one is complete.
 - `sap.Refusal` has a case `NotStrict`.
 
 New: modules `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,

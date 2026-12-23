@@ -1,0 +1,497 @@
+//! One provider feature per run, from recorded bytes on standard input to its whole answer.
+//! usage: provider make CASE N K | provider CASE N K CHUNK WARM
+
+const MODEL: String = "model-2026-01-01"
+
+/// Ten characters: the position, then a tail that JSON has to escape or UTF-8 spells in more
+/// than one byte.
+fn piece(i: u64) -> String {
+    let mut text = std.format.pad_left("\(i)", 6, '0')
+    string.push(
+        mut text,
+        match i % 4 {
+            0 => " \"a\"",
+            1 => "\nb\\c",
+            2 => " é漢 ",
+            _ => " end",
+        },
+    )
+    take text
+}
+
+fn quote(text: String) -> String {
+    let mut out = string.new()
+    std.json.write(
+        mut out,
+        false,
+        scoped fn(w: std.json.Writer, mut w_text: String) {
+            std.json.write_string_value(w, mut w_text, text)
+        },
+    )
+    take out
+}
+
+/// `text` as it stands inside a JSON string.
+fn inner(text: String) -> String {
+    let quoted = quote(text)
+    string.from(string.slice(quoted, 1, string.byte_len(quoted) - 1))
+}
+
+fn chunk(mut out: String, delta: String, finish: String) {
+    string.push(
+        mut out, "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":1766000000,\"model\":\"\(MODEL)\",\"choices\":[{\"index\":0,\"delta\":\(delta),\"finish_reason\":\(finish)}]}\n\n",
+    )
+}
+
+/// Chat: `n` characters in deltas of ten, as text or as the arguments of `k` calls whose
+/// fragments take turns.
+fn chat(n: u64, k: u64) -> String {
+    let mut out = ": PROCESSING\n\n"
+    if k == 0 {
+        for i in 0u64 .. n / 10 {
+            chunk(mut out, "{\"role\":\"assistant\",\"content\":\(quote(piece(i)))}", "null")
+        }
+    }
+    for c in 0u64 .. k {
+        chunk(
+            mut out, "{\"tool_calls\":[{\"index\":\(c),\"id\":\"call\(c)\",\"type\":\"function\",\"function\":{\"name\":\"inspect\",\"arguments\":\(quote("{\"note\":\""))}}]}",
+            "null",
+        )
+    }
+    if k != 0 {
+        for i in 0u64 .. n / 10 {
+            chunk(
+                mut out, "{\"tool_calls\":[{\"index\":\(i % k),\"function\":{\"arguments\":\(quote(inner(piece(i))))}}]}",
+                "null",
+            )
+        }
+    }
+    for c in 0u64 .. k {
+        chunk(
+            mut out, "{\"tool_calls\":[{\"index\":\(c),\"function\":{\"arguments\":\"\\\"}\"}}]}",
+            "null",
+        )
+    }
+    chunk(
+        mut out,
+        "{}",
+        if k == 0 {
+            "\"stop\""
+        } else {
+            "\"tool_calls\""
+        },
+    )
+    string.push(
+        mut out,
+        "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":37,\"completion_tokens\":29,\"total_tokens\":66,\"prompt_tokens_details\":{\"cached_tokens\":11},\"cost\":0.00125}}\n\ndata: [DONE]\n\n",
+    )
+    take out
+}
+
+fn event(mut out: String, name: String, rest: String) {
+    string.push(mut out, "event: \(name)\ndata: {\"type\":\"\(name)\"\(rest)}\n\n")
+}
+
+/// Messages: the same content, with one block after the other.
+fn messages(n: u64, k: u64) -> String {
+    let mut out = string.new()
+    event(
+        mut out,
+        "message_start", ",\"message\":{\"id\":\"gen-1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"\(MODEL)\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":26,\"cache_read_input_tokens\":11,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}",
+    )
+    let blocks = order.max(k, 1)
+    for c in 0u64 .. blocks {
+        let (start, open, field) = if k == 0 {
+            ("{\"type\":\"text\",\"text\":\"\"}", "", "\"type\":\"text_delta\",\"text\"")
+        } else {
+            (
+                "{\"type\":\"tool_use\",\"id\":\"call\(c)\",\"name\":\"inspect\",\"input\":{}}",
+                "{\"note\":\"",
+                "\"type\":\"input_json_delta\",\"partial_json\"",
+            )
+        }
+        event(mut out, "content_block_start", ",\"index\":\(c),\"content_block\":\(start)")
+        if k != 0 {
+            event(
+                mut out,
+                "content_block_delta", ",\"index\":\(c),\"delta\":{\(field):\(quote(open))}",
+            )
+        }
+        for i in 0u64 .. n / 10 {
+            if i % blocks == c {
+                let part = if k == 0 {
+                    piece(i)
+                } else {
+                    inner(piece(i))
+                }
+                event(
+                    mut out,
+                    "content_block_delta", ",\"index\":\(c),\"delta\":{\(field):\(quote(part))}",
+                )
+            }
+        }
+        if k != 0 {
+            event(mut out, "content_block_delta", ",\"index\":\(c),\"delta\":{\(field):\"\\\"}\"}")
+        }
+        event(mut out, "content_block_stop", ",\"index\":\(c)")
+    }
+    let stop = if k == 0 {
+        "end_turn"
+    } else {
+        "tool_use"
+    }
+    event(
+        mut out,
+        "message_delta", ",\"delta\":{\"stop_reason\":\"\(stop)\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":29}",
+    )
+    event(mut out, "message_stop", "")
+    take out
+}
+
+/// The buffered Chat reply with the same content.
+fn whole(n: u64, k: u64) -> String {
+    let mut parts: List[String] = list.new()
+    for _ in 0u64 .. order.max(k, 1) {
+        list.push(mut parts, string.new())
+    }
+    for i in 0u64 .. n / 10 {
+        let at = i % list.len(parts)
+        string.push(mut parts[at], piece(i))
+    }
+    let mut message = "{\"role\":\"assistant\",\"content\":"
+    if k == 0 {
+        string.push(mut message, quote(parts[0]))
+    } else {
+        string.push(mut message, "null,\"tool_calls\":[")
+        for c in 0u64 .. k {
+            if c != 0 {
+                string.push(mut message, ",")
+            }
+            let args = "{\"note\":\(quote(parts[c]))}"
+            string.push(
+                mut message, "{\"id\":\"call\(c)\",\"type\":\"function\",\"function\":{\"name\":\"inspect\",\"arguments\":\(quote(args))}}",
+            )
+        }
+        string.push(mut message, "]")
+    }
+    let finish = if k == 0 {
+        "stop"
+    } else {
+        "tool_calls"
+    }
+    "{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"\(MODEL)\",\"choices\":[{\"index\":0,\"message\":\(message)},\"finish_reason\":\"\(finish)\"}],\"usage\":{\"prompt_tokens\":37,\"completion_tokens\":29,\"total_tokens\":66,\"prompt_tokens_details\":{\"cached_tokens\":11},\"cost\":0.00125}}"
+}
+
+/// A multiple of 1/1024, which a decimal and an f32 both hold exactly.
+fn value(i: u64, j: u64) -> f64 {
+    let step = (i * 31 + j * 17) % 2001
+    (float.from_int(step) - 1000.0) / 1024.0
+}
+
+/// `n` vectors of `d` values, last input first.
+fn vectors(n: u64, d: u64, packed: bool) -> String {
+    let mut out = "{\"object\":\"list\",\"id\":\"gen-1\",\"model\":\"\(MODEL)\",\"data\":["
+    for back in 0u64 .. n {
+        let i = n - 1 - back
+        if back != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "{\"object\":\"embedding\",\"index\":\(i),\"embedding\":")
+        if packed {
+            let mut raw: Bytes = list.with_capacity(d * 4)
+            for j in 0u64 .. d {
+                let bits = float.to_bits32(float.narrow(value(i, j)))
+                for shift in 0u32 .. 4 {
+                    list.push(mut raw, int.truncate((bits >> (shift * 8)) & 255))
+                }
+            }
+            string.push(mut out, "\"")
+            std.base64.encode(mut out, raw)
+            string.push(mut out, "\"}")
+        } else {
+            for j in 0u64 .. d {
+                string.push(
+                    mut out,
+                    if j == 0 {
+                        "["
+                    } else {
+                        ","
+                    },
+                )
+                float.push_f64(mut out, value(i, j))
+            }
+            string.push(mut out, "]}")
+        }
+    }
+    string.push(mut out, "],\"usage\":{\"prompt_tokens\":37,\"total_tokens\":37,\"cost\":0.00125}}")
+    take out
+}
+
+fn route(take target: llm.Target) -> llm.route.Route {
+    llm.route.Route(
+        origin: "https://example.org",
+        credential: "grant",
+        target: take target,
+        allows: [Tools, ToolImages],
+        context: 1000000,
+        max_output: 500,
+        gateway: None,
+    )
+}
+
+fn photo(size: u64, seed: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(size)
+    let mut x = seed + 1
+    for _ in 0u64 .. size {
+        x = (x * 1103515245 + 12345) % 2147483648
+        list.push(mut data, int.truncate((x >> 16) & 255))
+    }
+    take data
+}
+
+/// A question, `k` calls, and a result with `n` bytes of image for each.
+fn conversation(n: u64, k: u64) -> llm.Request {
+    let mut q = llm.request("Look before you answer.", 500)
+    list.push(
+        mut q.tools,
+        llm.ToolDef(
+            name: "inspect",
+            description: "Shows one part.",
+            schema: "{\"type\":\"object\",\"properties\":{\"part\":{\"type\":\"integer\"}},\"required\":[\"part\"]}",
+            strict: false,
+        ),
+    )
+    list.push(mut q.messages, llm.user("Which parts are damaged?"))
+    let mut calls: List[llm.Block] = list.new()
+    let mut results: List[llm.Block] = list.new()
+    for c in 0u64 .. k {
+        list.push(
+            mut calls,
+            ToolCall(llm.Call(
+                id: "call\(c)",
+                name: "inspect",
+                args: "{\"part\":\(c)}",
+                seal: None,
+                synthetic: false,
+            )),
+        )
+        list.push(
+            mut results,
+            ToolResult(llm.Outcome(
+                call_id: "call\(c)",
+                name: "inspect",
+                text: "part \(c) \"seen\"",
+                images: [llm.Media(mime: "image/png", data: photo(n, c))],
+                failed: false,
+            )),
+        )
+    }
+    list.push(mut q.messages, llm.Message(role: Assistant, blocks: take calls))
+    list.push(mut q.messages, llm.Message(role: User, blocks: take results))
+    take q
+}
+
+fn decode(t: llm.Target, raw: Bytes, size: u64) -> Result[llm.Reply, llm.Error] {
+    let b = llm.bounds()
+    if size == 0 {
+        let mut reply = llm.assembler(b)
+        let mut events: List[llm.Event] = list.new()
+        llm.wire.whole(t, raw, b, mut events)?
+        for item in events {
+            llm.push(mut reply, item)?
+        }
+        return llm.finish(take reply)
+    }
+    let mut decoder = llm.wire.decoder(t, b)
+    let mut reply = llm.assembler(b)
+    let mut events: List[llm.Event] = list.new()
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let end = order.min(at + size, list.len(raw))
+        llm.wire.feed(mut decoder, list.slice(raw, at, end), mut events)?
+        for item in events {
+            llm.push(mut reply, item)?
+        }
+        list.clear(mut events)
+        at = end
+    }
+    llm.wire.finish(mut decoder, mut events)?
+    for item in events {
+        llm.push(mut reply, item)?
+    }
+    llm.finish(take reply)
+}
+
+fn count(n: Option[u64]) -> String {
+    if let Some(found) = n {
+        "\(found)"
+    } else {
+        "-"
+    }
+}
+
+fn show(reply: llm.Reply) -> String {
+    let mut out = string.new()
+    for block in reply.message.blocks {
+        match block {
+            Text(text) => {
+                string.push(mut out, "text ")
+                string.push(mut out, text)
+                string.push(mut out, "\n")
+            },
+            ToolCall(call) => {
+                string.push(mut out, "\(call.id) \(call.name) ")
+                string.push(mut out, call.args)
+                string.push(mut out, "\n")
+            },
+            _ => fail("unexpected block"),
+        }
+    }
+    let u = view reply.usage
+    let stop = match reply.stop {
+        Stop => "stop",
+        ToolUse => "tools",
+        _ => "other",
+    }
+    let Some(id) = view reply.receipt.id else {
+        fail("no ID")
+    }
+    string.push(
+        mut out, "\(id) \(stop) \(count(u.input)) \(count(u.cache_read)) \(count(u.output))\n",
+    )
+    take out
+}
+
+fn embedded(n: u64, d: u64, packed: bool, raw: Bytes) -> llm.embeddings.Embedded {
+    let mut inputs: List[String] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut inputs, "input \(i)")
+    }
+    let ask = llm.embeddings.Ask(
+        space: llm.embeddings.Space(
+            provider: "example",
+            model: MODEL,
+            revision: "1",
+            dimensions: d,
+            normalization: Raw,
+            distance: Dot,
+        ),
+        reported: MODEL,
+        sized: false,
+        packed,
+        purpose: None,
+        inputs: take inputs,
+    )
+    let mut answer: Option[llm.embeddings.Answer] = None
+    let found = result
+        .unwrap(llm.embeddings.read(ask, raw, llm.embeddings.limits(), llm.bounds(), mut answer))
+    assert(option.unwrap(answer).usage.input == Some(37))
+    take found
+}
+
+/// Every bit of every vector.
+fn digest(found: llm.embeddings.Embedded) -> String {
+    let mut out = string.new()
+    let mut i = 0u64
+    for vector in found.vectors {
+        let mut sum = 0u64
+        for x in vector {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 1099511628211), float.to_bits64(x))
+        }
+        string.push(mut out, "\(i) \(list.len(vector)) \(sum)\n")
+        i += 1
+    }
+    take out
+}
+
+fn run(name: String, n: u64, k: u64, size: u64, raw: Bytes, asked: Option[llm.Request]) -> Bytes {
+    if let Some(q) = asked {
+        let r = if name == "request-messages" {
+            route(llm.anthropic_target(MODEL))
+        } else {
+            route(llm.chat_target(MODEL, "/v1"))
+        }
+        let wire = result.unwrap(llm.route.prepare(r, q, Stream, None))
+        let llm.Wire(body: take body, ..) = take wire
+        return take body
+    }
+    if name == "embed-plain" || name == "embed-packed" {
+        return string.into_bytes(digest(embedded(n, k, name == "embed-packed", raw)))
+    }
+    let t = if name == "messages" {
+        llm.anthropic_target(MODEL)
+    } else {
+        llm.chat_target(MODEL, "/v1")
+    }
+    string.into_bytes(show(result.unwrap(decode(t, raw, size))))
+}
+
+fn number(argv: Args, index: u64) -> u64 {
+    result.unwrap(int.parse_uint(option.unwrap(args.get(argv, index)), 10))
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let name = string.from(option.unwrap(args.get(argv, 0)))
+    if name == "make" {
+        let kind = string.from(option.unwrap(args.get(argv, 1)))
+        let n = number(argv, 2)
+        let k = number(argv, 3)
+        let text = if kind == "chat" {
+            chat(n, k)
+        } else if kind == "messages" {
+            messages(n, k)
+        } else if kind == "whole" {
+            whole(n, k)
+        } else {
+            vectors(n, k, kind == "embed-packed")
+        }
+        result.unwrap(stdout.write(out, text))
+        return Ok(())
+    }
+    let n = number(argv, 1)
+    let k = number(argv, 2)
+    let size = number(argv, 3)
+    let warm = number(argv, 4)
+    // Reserved up front, so that growing this buffer never shows up in the peak.
+    let mut raw: Bytes = list.with_capacity(16777216)
+    let asked = if name == "request-chat" || name == "request-messages" {
+        Some(conversation(n, k))
+    } else {
+        loop {
+            let mut part: Bytes = list.with_capacity(65536)
+            if result.unwrap(stdin.read(input, mut part, Never)) == 0 {
+                break
+            }
+            list.append(mut raw, part)
+        }
+        None
+    }
+    let mut answer: Bytes = list.new()
+    let mut prior = 0u64
+    if warm != 0 {
+        answer = run(name, n, k, size, raw, asked)
+        prior = 1
+    }
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. order.max(warm, 1) {
+        answer = run(name, n, k, size, raw, asked)
+    }
+    let elapsed = host.mono_ns(clock) - start
+    result.unwrap(stdout.write_bytes(out, answer))
+    let visited = if let Some(_) = asked {
+        n * k
+    } else {
+        list.len(raw)
+    }
+    result
+        .unwrap(stderr.write(
+        err, "hirsel-perf {\"helpers\":[],\"cache_hit\":false,\"prior_ops\":\(prior),\"visited_bytes\":\(visited * order.max(warm, 1)),\"elapsed_ns\":\(elapsed),\"returned_bytes\":\(list.len(answer))}\n",
+    ))
+    Ok(())
+}

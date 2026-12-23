@@ -581,9 +581,11 @@ fn cut_calls_stay_out_of_the_reply() -> Result[(), String] {
 
 /// bug: a documented spelling of a finished call is refused or read as another call: null
 /// members, empty text beside a call, a repeated id and name, a chunk after the finish
-/// reason, arguments left out, a finish reason on every chunk.
+/// reason, arguments left out, a finish reason on every chunk, braces inside strings, text
+/// after a call, a second call on the same index.
 /// oracle: the Chat chunk object's nullable fields, Gemini's optional functionCall.args and
-/// GenerateContentResponse stream, and the Responses object's nullable error.
+/// GenerateContentResponse stream, the Responses object's nullable error, and the cases of
+/// OpenRouterTeam/ai-sdk-provider named in NOTICE.
 @test
 fn finished_calls_read_in_every_spelling() -> Result[(), String] {
     let cases: List[
@@ -598,6 +600,26 @@ fn finished_calls_read_in_every_spelling() -> Result[(), String] {
             llm.chat_target("gpt-4o", "/v1"),
             b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\",\"name\":\"a\"},\"id\":\"t0\"}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
             "{}",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"a\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"some_unknown_reason\"}]}\n\ndata: [DONE]\n\n",
+            "{}",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":\\\"a}\"}}]},\"finish_reason\":null,\"error\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\\\\\"]{\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" \"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"error\":null}]}\n\ndata: [DONE]\n\n",
+            "{\"x\":\"a}\\\"]{\"} ",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":1}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"b\",\"arguments\":\"{\\\"y\\\":\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"2}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "{\"x\":1}b{\"y\":2}",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"a\\\":[1]}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"</a>\\n<b>\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"[2]}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "{\"a\":[1]}</a>\n<b>[2]}",
         ),
         (
             llm.gemini_target("gemini-2.5-flash"),
@@ -616,6 +638,18 @@ fn finished_calls_read_in_every_spelling() -> Result[(), String] {
         string.push(mut whole, args)
         assert(calls == whole, calls)?
     }
+    let late = stream_reply(
+        llm.chat_target("gpt-4o", "/v1"),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":1}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"aft\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"er\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+    )?
+    assert(list.len(late.message.blocks) == 2, "text after a call was split")?
+    let Text(said) = late.message.blocks[0] else {
+        return Error("text after a call was lost")
+    }
+    let ToolCall(call) = late.message.blocks[1] else {
+        return Error("a call before text was lost")
+    }
+    assert(said == "after" && call.args == "{\"x\":1}", "text after a call was mixed up")?
     let thought = stream_reply(
         llm.gemini_target("gemini-2.5-flash"),
         b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true}]},\"finishReason\":\"STOP\"}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"t0\",\"name\":\"a\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"thoughtsTokenCount\":7}}\n\n",
@@ -680,6 +714,16 @@ fn stream_errors_carry_their_documented_status() -> Result[(), String] {
         (
             llm.chat_target("gpt-4o", "/v1"),
             b"data: {\"error\":{\"message\":\"m\",\"code\":502}}\n\n",
+            "502",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"error\",\"error\":{\"code\":502,\"message\":\"m\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}\n\n",
+            "502",
+        ),
+        (
+            llm.chat_target("gpt-4o", "/v1"),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null,\"error\":{\"code\":502,\"message\":\"m\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}\n\n",
             "502",
         ),
         (
@@ -855,6 +899,12 @@ fn provider_incomplete_turn_no_effect() -> Result[(), String] {
             ),
         ),
         (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"p-1\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {unparsable}\n\ndata: [DONE]\n\n",
+            ),
+        ),
+        (
             llm.anthropic_target("model"),
             string.into_bytes(
                 "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-1\",\"name\":\"measure\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"\\\":\\\"Größ\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"e 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-2\",\"name\":\"count\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"bin\\\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\":\\\"C-2\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n",
@@ -921,7 +971,7 @@ fn provider_incomplete_turn_no_effect() -> Result[(), String] {
 /// becomes zero, a failed turn loses what it cost, or the provider's own numbers are respelled.
 /// oracle: counts worked out by hand from each provider's description: Chat, Responses and
 /// Gemini count cached tokens inside the input, Messages beside it. Chat and Gemini repeat the
-/// usage of the whole turn.
+/// usage of the whole turn. Messages adds event types that a client has to skip.
 @test
 fn provider_usage_once() -> Result[(), String] {
     let cases: List[
@@ -953,7 +1003,7 @@ fn provider_usage_once() -> Result[(), String] {
         (
             llm.anthropic_target("model"),
             string.into_bytes(
-                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":50,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20},\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Four\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":50,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20},\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Four\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"future_event\",\"usage\":{\"input_tokens\":99,\"output_tokens\":99}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             ),
             true,
             llm.Usage(
