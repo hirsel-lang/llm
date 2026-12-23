@@ -64,6 +64,8 @@ pub type Refusal =
     | Limit(LimitKind)
     | Decode(std.json.TypedError)
     | Codec(std.codec.DecodeError)
+    /// Strict mode cannot hold this type.
+    | NotStrict(strict.Fault)
 
 pub opaque type Target[T]: shareable + send {
     binary: std.codec.Codec[T],

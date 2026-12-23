@@ -1,0 +1,234 @@
+fn is_range(name: String) -> bool {
+    name == "minimum"
+        || name == "maximum"
+        || name == "exclusiveMinimum"
+        || name == "exclusiveMaximum"
+}
+
+fn separate(mut out: String, mut first: bool) {
+    if !first {
+        string.push(mut out, ",")
+    }
+    first = false
+}
+
+fn put_key(mut out: String, name: String) {
+    std.json.push_quoted(mut out, name)
+    string.push(mut out, ":")
+}
+
+fn put_record(
+    plan: std.json.JsonPlan,
+    fields: List[std.json.Field],
+    values: std.json.Json,
+    messages: bool,
+    mut out: String,
+) -> Result[(), Refusal] {
+    string.push(mut out, "\"additionalProperties\":false,\"required\":[")
+    let mut first = true
+    for field in fields {
+        separate(mut out, mut first)
+        std.json.push_quoted(mut out, field.name)
+    }
+    string.push(mut out, "],\"properties\":{")
+    first = true
+    for field in fields {
+        let Some(child) = std.json.field(values, field.name) else {
+            return Error(Schema)
+        }
+        separate(mut out, mut first)
+        put_key(mut out, field.name)
+        put_strict(plan, field.shape, child, messages, mut out)?
+    }
+    string.push(mut out, "}")
+    Ok(())
+}
+
+/// One case of a sum: a name alone, or an object with the name around its value.
+fn put_case(
+    plan: std.json.JsonPlan,
+    variant: std.json.Variant,
+    doc: std.json.Json,
+    messages: bool,
+    mut out: String,
+) -> Result[(), Refusal] {
+    if list.len(variant.fields) != 1 {
+        std.json.push_json(mut out, doc)
+        return Ok(())
+    }
+    let Obj(members) = doc else {
+        return Error(Schema)
+    }
+    string.push(mut out, "{")
+    let mut first = true
+    for entry in members {
+        let key = text.as_string(entry.key)
+        separate(mut out, mut first)
+        put_key(mut out, key)
+        if key != "properties" {
+            std.json.push_json(mut out, entry.value)
+            continue
+        }
+        let Some(child) = std.json.field(entry.value, variant.name) else {
+            return Error(Schema)
+        }
+        string.push(mut out, "{")
+        put_key(mut out, variant.name)
+        put_strict(plan, variant.fields[0], child, messages, mut out)?
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn put_cases(
+    plan: std.json.JsonPlan,
+    variants: List[std.json.Variant],
+    values: std.json.Json,
+    messages: bool,
+    mut out: String,
+) -> Result[(), Refusal] {
+    string.push(mut out, "\"anyOf\":[")
+    let mut index = 0u64
+    let mut first = true
+    for variant in variants {
+        if !variant.live {
+            continue
+        }
+        let Some(child) = std.json.array_get(values, index) else {
+            return Error(Schema)
+        }
+        separate(mut out, mut first)
+        put_case(plan, variant, child, messages, mut out)?
+        index += 1
+    }
+    string.push(mut out, "]")
+    Ok(())
+}
+
+/// Writes the schema of `shape` anew from `doc`, what std wrote for it.
+fn put_strict(
+    plan: std.json.JsonPlan,
+    shape: u64,
+    doc: std.json.Json,
+    messages: bool,
+    mut out: String,
+) -> Result[(), Refusal] {
+    let Obj(members) = doc else {
+        return Error(Schema)
+    }
+    if let Some(_) = std.json.find(members, "$ref") {
+        std.json.push_json(mut out, doc)
+        return Ok(())
+    }
+    let form = plan.facts[shape].form
+    string.push(mut out, "{")
+    let mut first = true
+    for entry in members {
+        let name = text.as_string(entry.key)
+        if name == "$schema" || name == "contentEncoding" || messages && is_range(name) {
+            continue
+        }
+        if let Record(fields) = plan.shapes[form] {
+            if name == "additionalProperties" || name == "required" {
+                continue
+            }
+            if name == "properties" {
+                separate(mut out, mut first)
+                put_record(plan, fields, entry.value, messages, mut out)?
+                continue
+            }
+        }
+        separate(mut out, mut first)
+        if name == "$defs" {
+            put_key(mut out, name)
+            string.push(mut out, "{")
+            let Obj(definitions) = entry.value else {
+                return Error(Schema)
+            }
+            let mut opening = true
+            for definition in definitions {
+                let label = text.as_string(definition.key)
+                // std names a definition after its shape.
+                let Ok(target) = std.int.parse_uint(label, 10) else {
+                    return Error(Schema)
+                }
+                separate(mut out, mut opening)
+                put_key(mut out, label)
+                put_strict(plan, target, definition.value, messages, mut out)?
+            }
+            string.push(mut out, "}")
+            continue
+        }
+        match plan.shapes[form] {
+            Array(item) => if name == "items" {
+                put_key(mut out, name)
+                put_strict(plan, item, entry.value, messages, mut out)?
+                continue
+            },
+            Optional(item) => if name == "anyOf" {
+                let (
+                    Some(absent),
+                    Some(child),
+                ) = (std.json.array_get(entry.value, 0), std.json.array_get(entry.value, 1)) else {
+                    return Error(Schema)
+                }
+                put_key(mut out, name)
+                string.push(mut out, "[")
+                std.json.push_json(mut out, absent)
+                string.push(mut out, ",")
+                put_strict(plan, item, child, messages, mut out)?
+                string.push(mut out, "]")
+                continue
+            },
+            Sum(variants) => if name == "oneOf" {
+                put_cases(plan, variants, entry.value, messages, mut out)?
+                continue
+            },
+            _ => (),
+        }
+        put_key(mut out, name)
+        std.json.push_json(mut out, entry.value)
+    }
+    string.push(mut out, "}")
+    Ok(())
+}
+
+/// The type's schema for a tool with `strict` set: `strict.check` accepts it for `api`, and
+/// what the model writes to it, `parse` reads. It starts from `schema`, whose annotation paths
+/// it takes, and changes this:
+///
+/// - Every field is required. One of type `Option` may be null, which reads as None. One with
+///   another default must be written out.
+/// - Objects take no other members.
+/// - `oneOf` becomes `anyOf`. The cases of a sum never overlap.
+///
+/// Some limits are not in the schema, so only `parse` enforces them:
+///
+/// - All protocols: `contentEncoding`. The pattern for base64 stays.
+/// - Messages: `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum`, so the range of
+///   every integer type and of f32. It is sent `minLength` and `maxLength`, for a character,
+///   but does not enforce them.
+/// - Chat and Responses: nothing else.
+///
+/// `NotStrict` names the first place that strict mode cannot hold: a map, a tuple, a whole that
+/// is no record or, for Messages, a type that contains itself.
+///
+/// Null stands for an absent field without loss: an `Option` field can have no default but
+/// None, and `target` refuses an `Option` of a type that can itself be null.
+pub fn strict_schema[T](
+    t: Target[T],
+    api: llm.Api,
+    annotations: List[(String, String)],
+) -> Result[String, Refusal] {
+    let whole = schema(t, annotations)?
+    let mut out = string.new()
+    region arena {
+        let Ok(doc) = std.json.parse(arena, whole) else {
+            return Error(Schema)
+        }
+        put_strict(t.plan, t.plan.root, doc, api == Anthropic, mut out)?
+    }
+    strict.check(api, out) ?=> NotStrict
+    Ok(take out)
+}

@@ -24,13 +24,19 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
 - `strict` checks a tool's schema against the rules of strict tool use. Set `strict` on a
   `ToolDef` to ask for it. The route must allow `StrictTools`, and a schema the provider does not
   accept is refused before anything is sent, with the place of its first fault. The schema is
-  never rewritten: `sap.schema` writes members such as `$schema` that strict mode does not take.
-  Gemini has no strict tools.
+  sent as it is: write it with `sap.strict_schema`, since `sap.schema` adds members that strict
+  mode does not take. Gemini has no strict tools.
+- `embeddings` encodes one batch for an OpenAI-shaped endpoint and reads its reply. The caller
+  states the whole `Space`: provider, model, revision, dimensions, normalization and distance.
+  Each vector goes to the input that its index names. A missing, repeated or unknown index,
+  another model, form or number of dimensions, a value that is not finite, and under `Unit` a
+  vector without length 1 are each refused by name. `Limits` holds before anything is sent.
 - `live` sends a request on a caller-provided `std.http_client.Endpoint`.
   Pass the absolute monotonic deadline and a `Secret` scoped to the
   endpoint. Set the pool's `decode` to false and `redirects` to `Return`.
   Calls request identity encoding and reject unsupported response encodings. `exchange` sets
   its `found` argument to the request ID of the response, also when that is an error.
+  `embed` sends one embeddings request and leaves its receipt, also when the reply is refused.
 - `policy` adds retry and ordered routing. Bound its `Backoff` (from `fixed_backoff` or
   `exponential_backoff`) with `max_attempts` or `deadline_ms`.
   Retries follow the official clients: 408, 409, 429 and 5xx (Gemini: 408, 429, 500, 502,
@@ -43,7 +49,8 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   Each `Attempt` has the usage and receipt of a request that failed. A `Wait` can be stored, and
   `remaining_ms` gives what is left of it after a restart.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
-  Generate a tool's schema with `schema`, repair tool arguments with `parse`,
+  Generate a tool's schema with `schema`, or with `strict_schema` for a tool with `strict` set.
+  Its documentation lists the limits that only `parse` enforces then. Repair tool arguments with `parse`,
   or use `partial` with a caller-defined preview type. Final values pass
   through std's Interop JSON and codec decoder.
 
@@ -84,7 +91,7 @@ binding ceiling for the entire package.
 
 | Reached exports | Authority |
 |---|---|
-| `live/{complete,exchange,stream,stream_at}` | Net, Clock, Secret |
+| `live/{complete,embed,exchange,stream,stream_at}` | Net, Clock, Secret |
 | `policy/{complete,stream}` | Net, Clock, Secret |
 | All other exports, including policy decisions | Pure |
 

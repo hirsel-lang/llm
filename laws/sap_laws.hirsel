@@ -503,6 +503,7 @@ fn refusal_name(r: sap.Refusal) -> String {
         Limit(_) => string.push(mut out, "limit"),
         Decode(_) => string.push(mut out, "decode"),
         Codec(_) => string.push(mut out, "codec"),
+        NotStrict(_) => string.push(mut out, "not strict"),
     }
     take out
 }

@@ -1,0 +1,130 @@
+pub type Size: codec = Small | Boxed(u16)
+
+/// One part of an order.
+pub type Part: codec {
+    label: String,
+    count: u8,
+    size: Size,
+    note: Option[String],
+    unit: String = "piece",
+    marks: List[Option[bool]],
+    data: Bytes
+}
+
+pub type Tree: codec {
+    label: String,
+    parts: List[Tree]
+}
+
+pub type Stocked: codec {
+    stock: Map[String, u64]
+}
+
+pub type Spot: codec {
+    inner: Pair
+}
+
+pub type Pair: codec {
+    at: (u64, u64)
+}
+
+pub type Unset: codec {
+    unit: Option[String] = None
+}
+
+fn strict_text[T](codec: std.codec.Codec[T], api: llm.Api) -> Result[String, String] {
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    match sap.strict_schema(t, api, list.new()) {
+        Ok(take written) => Ok(take written),
+        Error(NotStrict(fault)) => Error(string.from(fault.at)),
+        Error(_) => Error("refused without a place"),
+    }
+}
+
+fn agrees(found: String, want: String) -> bool {
+    region arena {
+        let (Ok(a), Ok(b)) = (std.json.parse(arena, found), std.json.parse(arena, want)) else {
+            return false
+        }
+        route_laws.same(a, b)
+    }
+}
+
+/// bug: the provider refuses the schema, it takes values the decoder does not, or a range is
+/// dropped that the provider would have enforced.
+/// oracle: the schema by hand from the rules on the two pages that `strict.check` names.
+@test
+fn a_types_strict_schema_is_what_the_provider_takes() -> Result[(), String] {
+    let pattern =
+        "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"
+    let cases: List[
+        (llm.Api, String, String),
+    ] = [
+        (OpenAiChat, ",\"minimum\":0,\"maximum\":255", ",\"minimum\":0,\"maximum\":65535"),
+        (OpenAiResponses, ",\"minimum\":0,\"maximum\":255", ",\"minimum\":0,\"maximum\":65535"),
+        (Anthropic, "", ""),
+    ]
+    for (api, byte, half) in cases {
+        let want = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"label\",\"count\",\"size\",\"note\",\"unit\",\"marks\",\"data\"],\"properties\":{\"label\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"\(byte)},\"size\":{\"anyOf\":[{\"const\":\"Small\"},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"Boxed\"],\"properties\":{\"Boxed\":{\"type\":\"integer\"\(half)}}}]},\"note\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\"}]},\"unit\":{\"type\":\"string\"},\"marks\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"boolean\"}]}},\"data\":{\"type\":\"string\",\"pattern\":\"\(pattern)\"}}}"
+        let codec: std.codec.Codec[Part] = std.codec.of()
+        let found = strict_text(codec, api)?
+        if !agrees(found, want) {
+            return Error(take found)
+        }
+    }
+    Ok(())
+}
+
+/// bug: a type that strict mode cannot hold is sent and refused by the provider, or a null
+/// that the model wrote for an absent field is read as another value.
+/// oracle: the place of the one member at fault, by hand.
+@test
+fn what_strict_mode_cannot_hold_is_refused_with_its_place() -> Result[(), String] {
+    let tree: std.codec.Codec[Tree] = std.codec.of()
+    let stocked: std.codec.Codec[Stocked] = std.codec.of()
+    let spot: std.codec.Codec[Spot] = std.codec.of()
+    let whole: std.codec.Codec[List[String]] = std.codec.of()
+    let unset: std.codec.Codec[Unset] = std.codec.of()
+    let apis: List[llm.Api] = [OpenAiChat, OpenAiResponses, Anthropic]
+    for api in apis {
+        place(strict_text(stocked, api), Some("/properties/stock"))?
+        // Messages already refuses the length that the schema of a tuple gives.
+        let tuple = if api == Anthropic {
+            "/properties/inner/properties/at/maxItems"
+        } else {
+            "/properties/inner/properties/at/prefixItems"
+        }
+        place(strict_text(spot, api), Some(tuple))?
+        place(strict_text(whole, api), Some(""))?
+        place(strict_text(unset, api), None)?
+    }
+    place(strict_text(tree, OpenAiChat), None)?
+    let Error(_) = strict_text(tree, Anthropic) else {
+        return Error("a recursive schema was given for Messages")
+    }
+    let Ok(t) = sap.target(unset) else {
+        return Error("schema refused")
+    }
+    let Ok(read) = sap.parse(t, "{\"unit\":null}", sap.limits()) else {
+        return Error("null for an absent field was refused")
+    }
+    if read.value.unit != None {
+        return Error("null for an absent field became a value")
+    }
+    Ok(())
+}
+
+fn place(found: Result[String, String], want: Option[String]) -> Result[(), String] {
+    match (view found, view want) {
+        (Ok(_), None) => Ok(()),
+        (Error(at), Some(right)) => if at == right {
+            Ok(())
+        } else {
+            Error(string.from(at))
+        },
+        (Ok(text), Some(_)) => Error(string.from(text)),
+        (Error(at), None) => Error(string.from(at)),
+    }
+}

@@ -18,5 +18,7 @@ These changes break callers of 2.0.0.
 - Chat and Responses now report `cache_write`, and `input` no longer includes those tokens.
 - A Chat reply with the finish reason `error` is now a failure that is not sent again. It used to
   end as a finished turn.
+- `sap.Refusal` has a case `NotStrict`.
 
-New: module `strict`, `llm.receipt`, `policy.Wait` and `policy.remaining_ms`.
+New: modules `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,
+`policy.Wait` and `policy.remaining_ms`.

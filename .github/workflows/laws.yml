@@ -96,7 +96,15 @@ jobs:
         hirsel.ai/llm@2/wire_laws/provider_fragmented_tools
         hirsel.ai/llm@2/wire_laws/provider_incomplete_turn_no_effect
         hirsel.ai/llm@2/wire_laws/provider_usage_once
-      floors: '{". --grant Tasks": 69}'
+        hirsel.ai/llm@2/embeddings_laws/each_vector_goes_to_the_input_its_index_names
+        hirsel.ai/llm@2/embeddings_laws/a_wrong_reply_is_refused_by_name_and_keeps_its_cost
+        hirsel.ai/llm@2/embeddings_laws/limits_hold_at_their_edges_before_a_request
+        hirsel.ai/llm@2/embeddings_laws/a_request_asks_for_what_its_space_names
+        hirsel.ai/llm@2/live_laws/an_exchange_tells_its_request_id_before_its_body
+        hirsel.ai/llm@2/live_laws/an_embeddings_call_leaves_one_receipt
+        hirsel.ai/llm@2/sap_strict_laws/a_types_strict_schema_is_what_the_provider_takes
+        hirsel.ai/llm@2/sap_strict_laws/what_strict_mode_cannot_hold_is_refused_with_its_place
+      floors: '{". --grant Tasks": 79}'
 
   consumer:
     runs-on: ubuntu-24.04

@@ -374,7 +374,7 @@ fn budgets_hold_at_their_edges() -> Result[(), String] {
     Ok(())
 }
 
-fn same(a: std.json.Json, b: std.json.Json) -> bool {
+pub fn same(a: std.json.Json, b: std.json.Json) -> bool {
     match (view a, view b) {
         (Obj(xs), Obj(ys)) => {
             let mut extra = 0u64

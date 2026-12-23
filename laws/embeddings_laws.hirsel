@@ -1,0 +1,386 @@
+fn expect(ok: bool, message: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(string.from(message))
+    }
+}
+
+fn ask(normalization: embeddings.Normalization, packed: bool, inputs: u64) -> embeddings.Ask {
+    let mut texts: List[String] = list.new()
+    for i in 0u64 .. inputs {
+        list.push(mut texts, "part \(i)")
+    }
+    embeddings.Ask(
+        space: embeddings.Space(
+            provider: "maker",
+            model: "maker/embed",
+            revision: "embed@1",
+            dimensions: 2,
+            normalization,
+            distance: Dot,
+        ),
+        reported: "embed-1",
+        sized: false,
+        packed,
+        purpose: None,
+        inputs: take texts,
+    )
+}
+
+fn put_place(mut out: String, i: u64, at: u64) {
+    string.push(mut out, " \(i) \(at)")
+}
+
+fn name(e: embeddings.Error) -> String {
+    let mut out = string.new()
+    match e {
+        Route(Moved(Model)) => string.push(mut out, "moved model"),
+        Route(Moved(Provider)) => string.push(mut out, "moved provider"),
+        Route(_) => string.push(mut out, "route"),
+        Reply(Parse(_)) => string.push(mut out, "parse"),
+        Reply(Invalid(_)) => string.push(mut out, "invalid"),
+        Reply(TooLarge(_)) => string.push(mut out, "too large"),
+        Reply(_) => string.push(mut out, "reply"),
+        Over(Inputs, most) => string.push(mut out, "inputs over \(most)"),
+        Over(InputBytes, most) => string.push(mut out, "bytes over \(most)"),
+        Over(Values, most) => string.push(mut out, "values over \(most)"),
+        EmptyInput(i) => string.push(mut out, "empty input \(i)"),
+        Model(other) => {
+            string.push(mut out, "model ")
+            string.push(mut out, other)
+        },
+        NoIndex(i) => string.push(mut out, "no index \(i)"),
+        Unknown(i) => string.push(mut out, "unknown \(i)"),
+        Repeated(i) => string.push(mut out, "repeated \(i)"),
+        Missing(i) => string.push(mut out, "missing \(i)"),
+        OtherForm(i) => string.push(mut out, "other form \(i)"),
+        Dimensions(i, got) => {
+            string.push(mut out, "dimensions")
+            put_place(mut out, i, got)
+        },
+        NotFinite(i, at) => {
+            string.push(mut out, "not finite")
+            put_place(mut out, i, at)
+        },
+        Zero(i) => string.push(mut out, "zero \(i)"),
+        NotUnit(i) => string.push(mut out, "not unit \(i)"),
+    }
+    take out
+}
+
+/// A reply with this `data`, and the usage after it.
+fn reply(data: String) -> String {
+    let mut out = string.from("{\"object\":\"list\",\"id\":\"e-1\",\"model\":\"embed-1\",\"data\":")
+    string.push(mut out, data)
+    string.push(mut out, ",\"usage\":{\"prompt_tokens\":5,\"total_tokens\":5}}")
+    take out
+}
+
+fn outcome(a: embeddings.Ask, body: String, mut answer: Option[embeddings.Answer]) -> String {
+    match embeddings.read(a, string.as_bytes(body), embeddings.limits(), llm.bounds(), mut answer) {
+        Ok(_) => string.from("ok"),
+        Error(issue) => name(issue),
+    }
+}
+
+/// bug: vectors are placed in the order they came, or packed bytes are read in the wrong order,
+/// rounded, or read to other values than the same numbers.
+/// oracle: f32 values packed by another program; 0.1 as f32 is 0.100000001490116119384765625.
+@test
+fn each_vector_goes_to_the_input_its_index_names() -> Result[(), String] {
+    let want: List[List[f64]] = [[0.5, -2.0], [1.5, 0.25], [0.100000001490116119384765625, 3.0]]
+    let bodies: List[
+        (bool, String),
+    ] = [
+        (
+            false,
+            "[{\"embedding\":[0.100000001490116119384765625,3],\"index\":2},{\"index\":0,\"embedding\":[5e-1,-2.0]},{\"index\":1,\"embedding\":[1.5,0.25]}]",
+        ),
+        (
+            true,
+            "[{\"embedding\":\"zczMPQAAQEA=\",\"index\":2},{\"index\":0,\"embedding\":\"AAAAPwAAAMA=\"},{\"index\":1,\"embedding\":\"AADAPwAAgD4=\"}]",
+        ),
+    ]
+    for (packed, data) in bodies {
+        let a = ask(Raw, packed, 3)
+        let mut answer: Option[embeddings.Answer] = None
+        let Ok(
+            found,
+        ) = embeddings.read(
+            a,
+            string.as_bytes(reply(data)),
+            embeddings.limits(),
+            llm.bounds(),
+            mut answer,
+        ) else {
+            return Error("a complete reply was refused")
+        }
+        expect(found.space == a.space, "the result names another space")?
+        expect(list.len(found.vectors) == 3, "not one vector for each input")?
+        for i in 0u64 .. 3 {
+            expect(list.len(found.vectors[i]) == 2, "a vector has another length")?
+            for at in 0u64 .. 2 {
+                expect(float.eq(found.vectors[i][at], want[i][at]), "a value moved or changed")?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// bug: a wrong vector is stored as if it were right, or a refused reply loses what it cost.
+/// oracle: one fault per body, named by hand; every reply was billed 5 tokens.
+@test
+fn a_wrong_reply_is_refused_by_name_and_keeps_its_cost() -> Result[(), String] {
+    let cases: List[
+        (embeddings.Normalization, bool, String, String),
+    ] = [
+        (
+            Unit,
+            false,
+            "[{\"index\":0,\"embedding\":[0.6,0.8]},{\"index\":1,\"embedding\":[-1,0]}]",
+            "ok",
+        ),
+        (
+            Unit,
+            true,
+            "[{\"index\":0,\"embedding\":\"mpkZP83MTD8=\"},{\"index\":1,\"embedding\":\"mpkZP83MTD8=\"}]",
+            "ok",
+        ),
+        (Raw, false, "[{\"index\":0,\"embedding\":[0,0]},{\"index\":1,\"embedding\":[3,4]}]", "ok"),
+        (
+            Unit,
+            false,
+            "[{\"index\":0,\"embedding\":[0.6,0.8]},{\"index\":1,\"embedding\":[0,-0.0]}]",
+            "zero 1",
+        ),
+        (
+            Unit,
+            false,
+            "[{\"index\":0,\"embedding\":[0.6,0.8]},{\"index\":1,\"embedding\":[3,4]}]",
+            "not unit 1",
+        ),
+        (Raw, false, "[{\"embedding\":[1,2]},{\"embedding\":[3,4]}]", "no index 0"),
+        (
+            Raw,
+            false,
+            "[{\"index\":0,\"embedding\":[1,2]},{\"index\":2,\"embedding\":[3,4]}]",
+            "unknown 2",
+        ),
+        (
+            Raw,
+            false,
+            "[{\"index\":1,\"embedding\":[1,2]},{\"index\":1,\"embedding\":[3,4]}]",
+            "repeated 1",
+        ),
+        (Raw, false, "[{\"index\":1,\"embedding\":[1,2]}]", "missing 0"),
+        (Raw, false, "[]", "missing 0"),
+        (
+            Raw,
+            false,
+            "[{\"index\":1,\"embedding\":[1]},{\"index\":0,\"embedding\":[3,4]}]",
+            "dimensions 1 1",
+        ),
+        (
+            Raw,
+            false,
+            "[{\"index\":1,\"embedding\":[1,2,3,4]},{\"index\":0,\"embedding\":[3,4]}]",
+            "dimensions 1 4",
+        ),
+        (
+            Raw,
+            false,
+            "[{\"index\":1,\"embedding\":[1,null]},{\"index\":0,\"embedding\":[3,4]}]",
+            "not finite 1 1",
+        ),
+        (
+            Raw,
+            true,
+            "[{\"index\":1,\"embedding\":\"AADAfwAAgD8=\"},{\"index\":0,\"embedding\":\"AAAAPwAAAMA=\"}]",
+            "not finite 1 0",
+        ),
+        (
+            Raw,
+            true,
+            "[{\"index\":1,\"embedding\":\"AACAPwAAgH8=\"},{\"index\":0,\"embedding\":\"AAAAPwAAAMA=\"}]",
+            "not finite 1 1",
+        ),
+        (
+            Raw,
+            true,
+            "[{\"index\":1,\"embedding\":\"AACAPw==\"},{\"index\":0,\"embedding\":\"AAAAPwAAAMA=\"}]",
+            "dimensions 1 1",
+        ),
+        (
+            Raw,
+            true,
+            "[{\"index\":0,\"embedding\":[0.5,-2]},{\"index\":1,\"embedding\":[3,4]}]",
+            "other form 0",
+        ),
+        (
+            Raw,
+            false,
+            "[{\"index\":0,\"embedding\":\"AAAAPwAAAMA=\"},{\"index\":1,\"embedding\":[3,4]}]",
+            "other form 0",
+        ),
+    ]
+    for (normalization, packed, data, want) in cases {
+        let mut answer: Option[embeddings.Answer] = None
+        let found = outcome(ask(normalization, packed, 2), reply(data), mut answer)
+        if found != want {
+            let mut message = string.from(want)
+            string.push(mut message, " became ")
+            string.push(mut message, found)
+            return Error(take message)
+        }
+        let Some(told) = answer else {
+            return Error("a reply left no receipt")
+        }
+        expect(told.usage.input == Some(5), "a reply lost its cost")?
+        expect(told.receipt.id == Some("e-1"), "a reply lost its ID")?
+        expect(list.len(told.receipt.usage) == 1, "not one usage object")?
+    }
+
+    let whole: List[
+        (bool, String, String),
+    ] = [
+        (false, reply("[{\"index\":0,\"embedding\":[1,1e999]}]"), "not finite 0 1"),
+        (false, reply("[{\"index\":0,\"embedding\":[NaN,1]}]"), "not finite 0 0"),
+        (false, reply("[{\"index\":0,\"embedding\":[1,-Infinity]}]"), "not finite 0 1"),
+        (true, reply("[{\"index\":0,\"embedding\":\"AAAAAAAAAA==\"}]"), "parse"),
+        (false, reply("[{\"index\":0,\"index\":0,\"embedding\":[1,2]}]"), "parse"),
+        (false, reply("[{\"index\":0,\"embedding\":[1,2],\"embedding\":[1,2]}]"), "parse"),
+        (false, "{\"model\":\"embed-1\"}", "parse"),
+        (
+            false,
+            "{\"model\":\"embed-2\",\"data\":[{\"index\":0,\"embedding\":[1,2]}]}",
+            "model embed-2",
+        ),
+        (false, "{\"data\":[{\"index\":0,\"embedding\":[1,2]}]}", "model "),
+        (false, "{\"error\":{\"code\":502,\"message\":\"no provider\"}}", "reply"),
+    ]
+    for (packed, body, want) in whole {
+        let mut answer: Option[embeddings.Answer] = None
+        let found = outcome(ask(Raw, packed, 1), body, mut answer)
+        if found != want {
+            let mut message = string.from(want)
+            string.push(mut message, " became ")
+            string.push(mut message, found)
+            return Error(take message)
+        }
+        expect(option.is_some(answer), "an answered request left no receipt")?
+    }
+    Ok(())
+}
+
+fn direct() -> route.Route {
+    route.Route(
+        origin: "https://maker.test",
+        credential: "embeddings",
+        target: llm.chat_target("maker/embed", "/v1"),
+        allows: list.new(),
+        context: 1000,
+        max_output: 100,
+        gateway: None,
+    )
+}
+
+fn built(r: route.Route, a: embeddings.Ask, l: embeddings.Limits) -> String {
+    match embeddings.build(r, a, l) {
+        Ok(_) => string.from("ok"),
+        Error(issue) => name(issue),
+    }
+}
+
+/// bug: a batch over a limit is sent and billed, a full one is refused, or inputs times
+/// dimensions wraps around and reserves memory for it.
+/// oracle: two inputs of 6 bytes, so 12 bytes, and 4 values at 2 dimensions.
+@test
+fn limits_hold_at_their_edges_before_a_request() -> Result[(), String] {
+    let full = embeddings.Limits(inputs: 2, input_bytes: 12, values: 4)
+    let mut huge = ask(Raw, false, 2)
+    huge.space.dimensions = 9223372036854775809
+    let mut blank = ask(Raw, false, 2)
+    blank.inputs[1] = ""
+    let mut unnamed = ask(Raw, false, 2)
+    unnamed.space.revision = ""
+    let cases: List[
+        (embeddings.Ask, embeddings.Limits, String),
+    ] = [
+        (ask(Raw, false, 2), full, "ok"),
+        (
+            ask(Raw, false, 2),
+            embeddings.Limits(inputs: 1, input_bytes: 12, values: 4),
+            "inputs over 1",
+        ),
+        (
+            ask(Raw, false, 2),
+            embeddings.Limits(inputs: 2, input_bytes: 11, values: 4),
+            "bytes over 11",
+        ),
+        (
+            ask(Raw, false, 2),
+            embeddings.Limits(inputs: 2, input_bytes: 12, values: 3),
+            "values over 3",
+        ),
+        (take huge, full, "values over 4"),
+        (take blank, full, "empty input 1"),
+        (take unnamed, full, "invalid"),
+        (ask(Raw, false, 0), full, "invalid"),
+    ]
+    let body = reply("[{\"index\":0,\"embedding\":[1,2]},{\"index\":1,\"embedding\":[3,4]}]")
+    for (a, l, want) in cases {
+        expect(built(direct(), a, l) == want, want)?
+        let mut answer: Option[embeddings.Answer] = None
+        let found = match embeddings.read(a, string.as_bytes(body), l, llm.bounds(), mut answer) {
+            Ok(_) => string.from("ok"),
+            Error(issue) => name(issue),
+        }
+        expect(found == want, "reading holds to other limits than sending")?
+    }
+    Ok(())
+}
+
+/// bug: the request asks for another model, provider, size or form than the space the result is
+/// labelled with, or a caller's extra member overrides one of them.
+/// oracle: the body by hand from the provider's published request.
+@test
+fn a_request_asks_for_what_its_space_names() -> Result[(), String] {
+    let mut a = ask(Unit, true, 2)
+    a.sized = true
+    a.purpose = Some("search_query")
+    let mut r = direct()
+    r.gateway = Some(route.Gateway(provider: "maker", session: None))
+    let Ok(w) = embeddings.build(r, a, embeddings.limits()) else {
+        return Error("a complete request was refused")
+    }
+    expect(w.target == "/v1/embeddings", "wrong path")?
+    expect(
+        w.body
+            == b"{\"model\":\"maker/embed\",\"input\":[\"part 0\",\"part 1\"],\"dimensions\":2,\"encoding_format\":\"base64\",\"input_type\":\"search_query\",\"provider\":{\"only\":[\"maker\"],\"allow_fallbacks\":false,\"require_parameters\":true}}",
+        "wrong body",
+    )?
+    let Ok(bare) = embeddings.build(direct(), ask(Raw, false, 1), embeddings.limits()) else {
+        return Error("a plain request was refused")
+    }
+    expect(
+        bare.body == b"{\"model\":\"maker/embed\",\"input\":[\"part 0\"]}",
+        "a plain request says more than it was asked to",
+    )?
+
+    let mut elsewhere = clone(r)
+    elsewhere.gateway = Some(route.Gateway(provider: "other", session: None))
+    expect(built(elsewhere, a, embeddings.limits()) == "moved provider", "another provider")?
+    let mut other = direct()
+    other.target.model = "maker/other"
+    expect(built(other, a, embeddings.limits()) == "moved model", "another model")?
+    let mut wrong = direct()
+    wrong.target.api = Anthropic
+    expect(built(wrong, a, embeddings.limits()) == "route", "a protocol without embeddings")?
+    for owned in ["model", "input", "dimensions", "encoding_format", "input_type"] {
+        let mut extra = direct()
+        list.push(mut extra.target.extra, (string.from(owned), "1"))
+        expect(built(extra, a, embeddings.limits()) == "invalid", "an extra member overrides")?
+    }
+    Ok(())
+}

@@ -743,3 +743,145 @@ fn provider_retry_boundaries(tasks: Tasks) -> Result[(), String] waits {
     }
     Ok(())
 }
+
+/// bug: a call's request ID comes after its first bytes, is lost with an error, is taken from
+/// the wrong header, or is left over from the call before.
+/// oracle: the headers each reply was given.
+@test
+fn an_exchange_tells_its_request_id_before_its_body(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, take manual) = provide.clock(0, 0)
+    let (net, take port) = provide.net(bytes 65536)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
+    let owner = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
+    let w = result.unwrap(wire.build(route(), prompt(), Stream))
+    let cases: List[
+        (String, String, Option[String]),
+    ] = [
+        ("200 OK", "X-Amzn-RequestId: c\r\nX-Request-Id: b\r\nRequest-Id: a\r\n", Some("a")),
+        ("200 OK", "X-Amzn-RequestId: c\r\nX-Request-Id: b\r\n", Some("b")),
+        ("503 Service Unavailable", "X-Amzn-RequestId: c\r\n", Some("c")),
+        ("200 OK", "", None),
+    ]
+    let mut found: Option[String] = None
+    for (status, fields, want) in cases {
+        let mut head = string.from("HTTP/1.1 ")
+        string.push(mut head, status)
+        string.push(mut head, "\r\nContent-Type: text/event-stream\r\n")
+        string.push(mut head, fields)
+        string.push(mut head, "Connection: close\r\n\r\n")
+        let (
+            take endpoint,
+            take server,
+        ) = fixture(net, clock, tasks, owner, string.as_bytes(head), text_event(), false)
+        let mut body: Bytes = list.new()
+        let attempt = live.exchange(
+            endpoint,
+            None,
+            w,
+            llm.bounds(),
+            5000000000,
+            mut found,
+            scoped fn(chunk: Bytes) -> Result[live.Control, llm.Error] {
+                let _ = list.append(mut body, chunk)
+                Ok(Continue)
+            },
+        )
+        let _ = task.join(take server)
+        expect(found == want, "another request ID than the reply's")?
+        if status == "200 OK" {
+            expect(result.is_ok(attempt) && body == text_event(), "the reply was not handed over")?
+        } else {
+            expect(result.is_err(attempt), "an error status was taken for a reply")?
+        }
+    }
+    let _ = std.task.cancel_join(take sim)
+    Ok(())
+}
+
+/// bug: an embeddings call that was billed or refused leaves no receipt or another call's, or
+/// its request ID is lost.
+/// oracle: the headers and the usage object each reply was given.
+@test
+fn an_embeddings_call_leaves_one_receipt(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, take manual) = provide.clock(0, 0)
+    let (net, take port) = provide.net(bytes 65536)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
+    let owner = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
+    let r = route.Route(
+        origin: "http://127.0.0.1",
+        credential: "embeddings",
+        target: route(),
+        allows: list.new(),
+        context: 1000,
+        max_output: 100,
+        gateway: None,
+    )
+    let a = embeddings.Ask(
+        space: embeddings.Space(
+            provider: "fixture",
+            model: "fixture",
+            revision: "1",
+            dimensions: 2,
+            normalization: Unit,
+            distance: Dot,
+        ),
+        reported: "fixture",
+        sized: false,
+        packed: false,
+        purpose: None,
+        inputs: ["bolt"],
+    )
+    let good =
+        b"{\"model\":\"fixture\",\"data\":[{\"index\":0,\"embedding\":[0.6,0.8]}],\"usage\":{\"prompt_tokens\":3}}"
+    let bad =
+        b"{\"model\":\"fixture\",\"data\":[{\"index\":0,\"embedding\":[0,0]}],\"usage\":{\"prompt_tokens\":3}}"
+    let cases: List[
+        (String, Bytes, Option[String], Option[u64]),
+    ] = [
+        ("200 OK", good, None, Some(3)),
+        ("200 OK", bad, Some("zero"), Some(3)),
+        ("429 Too Many Requests", b"{\"error\":{\"message\":\"slow down\"}}", Some("rate"), None),
+    ]
+    let mut number = 0u64
+    let mut answer: Option[embeddings.Answer] = None
+    for (status, body, want, input) in cases {
+        number += 1
+        let mut head = string.from("HTTP/1.1 ")
+        string.push(mut head, status)
+        string.push(
+            mut head, "\r\nContent-Type: application/json\r\nX-Request-Id: q-\(number)\r\nConnection: close\r\n\r\n",
+        )
+        let (
+            take endpoint,
+            take server,
+        ) = fixture(net, clock, tasks, owner, string.as_bytes(head), body, false)
+        let attempt = live.embed(
+            endpoint,
+            None,
+            r,
+            a,
+            embeddings.limits(),
+            llm.bounds(),
+            5000000000,
+            None,
+            mut answer,
+        )
+        let _ = task.join(take server)
+        let fault: Option[String] = match attempt {
+            Ok(_) => None,
+            Error(Zero(0)) => Some("zero"),
+            Error(Reply(RateLimited(_))) => Some("rate"),
+            Error(_) => Some("other"),
+        }
+        expect(fault == want, "another outcome than the reply's")?
+        let Some(told) = view answer else {
+            return Error("an answered call left no receipt")
+        }
+        expect(told.receipt.request_id == Some("q-\(number)"), "the receipt has another call's ID")?
+        expect(told.usage.input == input, "a call lost its cost")?
+    }
+    let _ = std.task.cancel_join(take sim)
+    Ok(())
+}

@@ -1,0 +1,607 @@
+//! Embeddings from an OpenAI-shaped endpoint: one request, and its reply read into vectors.
+
+/// `Unit` claims that every vector has length 1.
+pub type Normalization: key + codec + send = Raw | Unit
+
+pub type Distance: key + codec + send = Dot | L2
+
+/// What makes vectors comparable. The caller states all of it, from the provider's page for the
+/// model: a reply never says how its vectors are normalized or meant to be compared, and
+/// nothing here guesses. `model` is the name sent. `revision` is the caller's own name for this
+/// version of the model and its settings.
+pub type Space: key + codec + send {
+    provider: String,
+    model: String,
+    revision: String,
+    dimensions: u64,
+    normalization: Normalization,
+    distance: Distance
+}
+
+/// `reported` is the model name the reply must have, which can be longer than the one sent.
+/// `sized` sends `dimensions`, for a model that can shorten its vectors. `packed` asks for
+/// base64 of little-endian f32 instead of numbers. `purpose` is sent as `input_type`.
+pub type Ask: send {
+    space: Space,
+    reported: String,
+    sized: bool,
+    packed: bool,
+    purpose: Option[String],
+    inputs: List[String]
+}
+
+/// For one request: how many inputs, their bytes together, and inputs times dimensions.
+pub type Limits: key {
+    inputs: u64,
+    input_bytes: u64,
+    values: u64
+}
+
+pub type Limit: key + send = Inputs | InputBytes | Values
+
+/// What an answered request cost. `usage` is read from the usage object that `receipt` keeps as
+/// sent: the same tokens twice, so add up one of them and never both.
+pub type Answer: send {
+    usage: llm.Usage,
+    receipt: llm.Receipt
+}
+
+/// `vectors[i]` belongs to `inputs[i]`.
+pub type Embedded: send {
+    space: Space,
+    vectors: List[List[f64]]
+}
+
+pub type Error: send =
+/// The route cannot serve this request.
+    Route(route.Refused)
+    /// The request failed, or its reply is no embeddings reply.
+    | Reply(llm.Error)
+    /// The request passes this limit.
+    | Over(Limit, u64)
+    /// This input is "".
+    | EmptyInput(u64)
+    /// The reply names this model, or "" for none.
+    | Model(String)
+    /// The entry at this position does not say which input it belongs to.
+    | NoIndex(u64)
+    /// An entry names this input, which was not sent.
+    | Unknown(u64)
+    /// Two entries name this input.
+    | Repeated(u64)
+    /// No entry names this input.
+    | Missing(u64)
+    /// The entry at this position has numbers where base64 was asked for, or the reverse.
+    | OtherForm(u64)
+    /// The vector of this input has that many values.
+    | Dimensions(u64, u64)
+    /// In the vector of this input, the value at that position is NaN, infinite or null. The
+    /// input is the entry's position when a bare NaN or Infinity ended the reading.
+    | NotFinite(u64, u64)
+    /// The vector of this input is zero, in a space that claims `Unit`.
+    | Zero(u64)
+    /// The vector of this input has another length than the 1 that the space claims.
+    | NotUnit(u64)
+
+pub fn limits() -> Limits {
+    Limits(inputs: 2048, input_bytes: 4194304, values: 4194304)
+}
+
+fn invalid(message: String) -> Error {
+    Reply(Invalid(string.from(message)))
+}
+
+fn admit(a: Ask, l: Limits) -> Result[(), Error] {
+    let s = view a.space
+    if s.provider == "" || s.model == "" || s.revision == "" || s.dimensions == 0 {
+        return Error(invalid("incomplete embedding space"))
+    }
+    let count = list.len(a.inputs)
+    if count == 0 {
+        return Error(invalid("no inputs"))
+    }
+    if count > l.inputs {
+        return Error(Over(Inputs, l.inputs))
+    }
+    let mut left = l.input_bytes
+    let mut at = 0u64
+    for input in a.inputs {
+        let size = string.byte_len(input)
+        if size == 0 {
+            return Error(EmptyInput(at))
+        }
+        if size > left {
+            return Error(Over(InputBytes, l.input_bytes))
+        }
+        left -= size
+        at += 1
+    }
+    if s.dimensions > l.values / count {
+        return Error(Over(Values, l.values))
+    }
+    Ok(())
+}
+
+fn owned(name: String) -> bool {
+    name == "model"
+        || name == "input"
+        || name == "dimensions"
+        || name == "encoding_format"
+        || name == "input_type"
+}
+
+/// Encodes one request. The route must name the space's model and, on a gateway, its provider.
+pub fn build(r: route.Route, a: Ask, l: Limits) -> Result[llm.Wire, Error] {
+    admit(a, l)?
+    if r.target.api != OpenAiChat && r.target.api != OpenAiResponses {
+        return Error(Route(Rejected(Invalid("embeddings need an OpenAI-shaped endpoint"))))
+    }
+    if r.target.model != a.space.model {
+        return Error(Route(Moved(Model)))
+    }
+    if let Some(gateway) = r.gateway {
+        if gateway.provider != a.space.provider {
+            return Error(Route(Moved(Provider)))
+        }
+    }
+    let t = route.target(r) ?=> Route
+    request_json.validate(t, llm.request("", 1), owned) ?=> Reply
+    let mut body = string.new()
+    std.json.write(
+        mut body,
+        false,
+        scoped fn(w: std.json.Writer, mut w_text: String) {
+            std.json.object(
+                w,
+                mut w_text,
+                0,
+                scoped fn(out: std.json.Writer, mut out_text: String, mut items: std.json.Items) {
+                    request_json.text(out, mut out_text, mut items, "model", t.model)
+                    request_json.strings(out, mut out_text, mut items, "input", a.inputs)
+                    if a.sized {
+                        request_json.natural(
+                            out,
+                            mut out_text,
+                            mut items,
+                            "dimensions",
+                            a.space.dimensions,
+                        )
+                    }
+                    if a.packed {
+                        request_json.text(out, mut out_text, mut items, "encoding_format", "base64")
+                    }
+                    if let Some(purpose) = a.purpose {
+                        request_json.text(out, mut out_text, mut items, "input_type", purpose)
+                    }
+                    for (name, value) in t.extra {
+                        request_json.raw(out, mut out_text, mut items, name, value)
+                    }
+                },
+            )
+        },
+    )
+    Ok(request_json.wire(t, "/embeddings", Whole, take body) ?=> Reply)
+}
+
+/// One entry of `data` while it is read.
+type Entry: send {
+    index: Option[u64],
+    vector: Option[List[f64]],
+    count: u64,
+    bad: Option[u64],
+    other: bool
+}
+
+type Reading: send {
+    vectors: List[List[f64]],
+    seen: List[bool],
+    data: bool,
+    model: Option[String],
+    id: Option[String],
+    usage: Option[String],
+    problem: Option[llm.Error],
+    refused: Option[Error],
+    scratch: String,
+    packed: Bytes
+}
+
+fn numbers(
+    s: String,
+    mut c: std.json.Cursor,
+    dimensions: u64,
+    position: u64,
+    mut entry: Entry,
+    mut refused: Option[Error],
+) -> Result[(), std.json.Error] {
+    let mut values: List[f64] = list.with_capacity(dimensions)
+    let outcome = std.json.visit_array(
+        s,
+        mut c,
+        scoped fn(
+            at: u64,
+            input: String,
+            mut inner: std.json.Cursor,
+        ) -> Result[std.json.VisitControl, std.json.Error] {
+            entry.count = at + 1
+            let start = std.json.cursor_offset(inner)
+            let first = string.as_bytes(input)[start]
+            let next = if first == b'-' && start + 1 < string.byte_len(input) {
+                string.as_bytes(input)[start + 1]
+            } else {
+                first
+            }
+            if next == b'N' || next == b'I' {
+                refused = Some(NotFinite(position, at))
+                return Error(NotFinite(start))
+            }
+            if first == b'n' {
+                std.json.skip_value(input, mut inner)?
+                if entry.bad == None {
+                    entry.bad = Some(at)
+                }
+                return Ok(Continue)
+            }
+            match std.json.read_f64(input, mut inner) {
+                Ok(value) => if at < dimensions {
+                    list.push(mut values, value)
+                },
+                Error(NotFinite(spot)) => {
+                    refused = Some(NotFinite(position, at))
+                    return Error(NotFinite(spot))
+                },
+                Error(take issue) => return Error(take issue),
+            }
+            Ok(Continue)
+        },
+    )
+    entry.vector = Some(take values)
+    outcome
+}
+
+fn unpack(text: String, dimensions: u64, mut out: Bytes, mut entry: Entry) -> bool {
+    let raw = string.as_bytes(text)
+    let size = list.len(raw)
+    if size % 4 != 0 {
+        return false
+    }
+    let mut length = size / 4 * 3
+    if size != 0 && raw[size - 1] == b'=' {
+        length -= if raw[size - 2] == b'=' {
+            2
+        } else {
+            1
+        }
+    }
+    if length % 4 != 0 {
+        return false
+    }
+    entry.count = length / 4
+    if entry.count != dimensions {
+        entry.vector = Some(list.new())
+        return true
+    }
+    list.clear(mut out)
+    if !std.base64.decode(mut out, raw) {
+        return false
+    }
+    let mut values: List[f64] = list.with_capacity(dimensions)
+    for i in 0u64 .. dimensions {
+        let at = i * 4
+        let low: u32 = int.widen(out[at])
+        let second: u32 = int.widen(out[at + 1])
+        let third: u32 = int.widen(out[at + 2])
+        let high: u32 = int.widen(out[at + 3])
+        let value: f64 = float
+            .widen(float.from_bits32(low | (second << 8) | (third << 16) | (high << 24)))
+        if !std.float.is_finite(value) && entry.bad == None {
+            entry.bad = Some(i)
+        }
+        list.push(mut values, value)
+    }
+    entry.vector = Some(take values)
+    true
+}
+
+fn place(a: Ask, mut r: Reading, position: u64, take entry: Entry) -> Result[(), Error] {
+    let Some(index) = entry.index else {
+        return Error(NoIndex(position))
+    }
+    if index >= list.len(r.seen) {
+        return Error(Unknown(index))
+    }
+    if r.seen[index] {
+        return Error(Repeated(index))
+    }
+    if entry.other {
+        return Error(OtherForm(position))
+    }
+    if entry.count != a.space.dimensions {
+        return Error(Dimensions(index, entry.count))
+    }
+    if let Some(at) = entry.bad {
+        return Error(NotFinite(index, at))
+    }
+    let Entry(vector: take found, ..) = take entry
+    let Some(take values) = take found else {
+        return Error(Reply(Parse(0)))
+    }
+    if a.space.normalization == Unit {
+        let mut norm = 0.0f64
+        for value in values {
+            norm += value * value
+        }
+        if float.eq(norm, 0.0) {
+            return Error(Zero(index))
+        }
+        if !(float.gt(norm, 0.99999) && float.lt(norm, 1.00001)) {
+            return Error(NotUnit(index))
+        }
+    }
+    r.seen[index] = true
+    r.vectors[index] = take values
+    Ok(())
+}
+
+fn read_entry(
+    a: Ask,
+    s: String,
+    mut c: std.json.Cursor,
+    position: u64,
+    mut r: Reading,
+) -> Result[(), std.json.Error] {
+    let start = std.json.cursor_offset(c)
+    let mut entry = Entry(index: None, vector: None, count: 0, bad: None, other: false)
+    let mut indexed = false
+    let mut filled = false
+    std.json.visit_object(
+        s,
+        mut c,
+        scoped fn(
+            name: String,
+            input: String,
+            mut inner: std.json.Cursor,
+        ) -> Result[std.json.VisitControl, std.json.Error] {
+            let at = std.json.cursor_offset(inner)
+            if name == "index" {
+                if indexed {
+                    return Error(Syntax(at))
+                }
+                indexed = true
+                entry.index = std.json.read_option(input, mut inner, std.json.read_u64)?
+            } else if name == "embedding" {
+                if filled {
+                    return Error(Syntax(at))
+                }
+                filled = true
+                match std.json.peek(input, inner)? {
+                    JsonArray => if a.packed {
+                        entry.other = true
+                        std.json.skip_value(input, mut inner)?
+                    } else {
+                        numbers(
+                            input,
+                            mut inner,
+                            a.space.dimensions,
+                            position,
+                            mut entry,
+                            mut r.refused,
+                        )?
+                    },
+                    JsonString => if a.packed {
+                        string.clear(mut r.scratch)
+                        std.json.read_string(mut r.scratch, input, mut inner)?
+                        if !unpack(r.scratch, a.space.dimensions, mut r.packed, mut entry) {
+                            return Error(Syntax(at))
+                        }
+                    } else {
+                        entry.other = true
+                        std.json.skip_value(input, mut inner)?
+                    },
+                    _ => return Error(Syntax(at)),
+                }
+            } else {
+                std.json.skip_value(input, mut inner)?
+            }
+            Ok(Continue)
+        },
+    )?
+    if !filled {
+        return Error(Syntax(start))
+    }
+    if let Error(take issue) = place(a, mut r, position, take entry) {
+        r.refused = Some(take issue)
+    }
+    Ok(())
+}
+
+fn read_text(
+    input: String,
+    mut c: std.json.Cursor,
+    mut slot: Option[String],
+) -> Result[(), std.json.Error] {
+    if let Some(_) = slot {
+        return Error(Syntax(std.json.cursor_offset(c)))
+    }
+    let mut value = string.new()
+    std.json.read_string(mut value, input, mut c)?
+    slot = Some(take value)
+    Ok(())
+}
+
+fn read_document(
+    a: Ask,
+    s: String,
+    mut c: std.json.Cursor,
+    mut r: Reading,
+) -> Result[(), std.json.Error] {
+    std.json.visit_object(
+        s,
+        mut c,
+        scoped fn(
+            name: String,
+            input: String,
+            mut inner: std.json.Cursor,
+        ) -> Result[std.json.VisitControl, std.json.Error] {
+            let at = std.json.cursor_offset(inner)
+            if std.json.peek(input, inner)? == JsonNull {
+                std.json.skip_value(input, mut inner)?
+            } else if name == "data" {
+                if r.data {
+                    return Error(Syntax(at))
+                }
+                r.data = true
+                std.json.visit_array(
+                    input,
+                    mut inner,
+                    scoped fn(
+                        position: u64,
+                        text: String,
+                        mut item: std.json.Cursor,
+                    ) -> Result[std.json.VisitControl, std.json.Error] {
+                        read_entry(a, text, mut item, position, mut r)?
+                        if let Some(_) = r.refused {
+                            return Ok(Stop)
+                        }
+                        Ok(Continue)
+                    },
+                )?
+            } else if name == "model" {
+                read_text(input, mut inner, mut r.model)?
+            } else if name == "id" {
+                read_text(input, mut inner, mut r.id)?
+            } else if name == "usage" {
+                if let Some(_) = r.usage {
+                    return Error(Syntax(at))
+                }
+                r.usage = Some(string.from(std.json.read_raw(input, mut inner)?))
+            } else if name == "error" {
+                let raw = std.json.read_raw(input, mut inner)?
+                region arena {
+                    let doc = std.json.parse(arena, raw)?
+                    r.problem = Some(response_json.openai_error(doc, 200, response_json.ACCEPTED))
+                }
+            } else {
+                std.json.skip_value(input, mut inner)?
+            }
+            Ok(Continue)
+        },
+    )
+}
+
+fn counts(raw: String) -> Result[(llm.Usage, String), llm.Error] {
+    region arena {
+        let Ok(doc) = std.json.parse(arena, raw) else {
+            return Error(Parse(0))
+        }
+        response_json.check(doc, 0)?
+        let usage = response_json.without_cache(response_json.openai_usage(doc, true), 0)?
+        Ok((usage, response_json.compact(doc)))
+    }
+}
+
+fn settle(mut r: Reading, b: llm.Bounds, mut told: Answer) -> Result[(), llm.Error] {
+    let mut used = 0u64
+    if let Some(take id) = replace(mut r.id, None) {
+        used = string.byte_len(id)
+        if used > b.text_bytes {
+            return Error(TooLarge(TextBytes))
+        }
+        told.receipt.id = Some(take id)
+    }
+    if let Some(take raw) = replace(mut r.usage, None) {
+        let (usage, take kept) = counts(raw)?
+        if string.byte_len(kept) > b.text_bytes - used {
+            return Error(TooLarge(TextBytes))
+        }
+        told.usage = usage
+        list.push(mut told.receipt.usage, take kept)
+    }
+    Ok(())
+}
+
+fn blank() -> Answer {
+    Answer(usage: llm.usage(), receipt: llm.receipt())
+}
+
+/// Reads a buffered reply. Each vector goes to the input that its `index` names, in whatever
+/// order they came. `answer` becomes the reply's one receipt, also when the reply is refused.
+/// Its `request_id` is None: the transport saw the header.
+pub fn read(
+    a: Ask,
+    body: Bytes,
+    l: Limits,
+    b: llm.Bounds,
+    mut answer: Option[Answer],
+) -> Result[Embedded, Error] {
+    answer = Some(blank())
+    admit(a, l)?
+    if list.len(body) > b.response_bytes {
+        return Error(Reply(TooLarge(ResponseBytes)))
+    }
+    let Some(input) = string.view_utf8(body) else {
+        return Error(Reply(Parse(0)))
+    }
+    let count = list.len(a.inputs)
+    let mut r = Reading(
+        vectors: list.with_capacity(count),
+        seen: list.with_capacity(count),
+        data: false,
+        model: None,
+        id: None,
+        usage: None,
+        problem: None,
+        refused: None,
+        scratch: string.new(),
+        packed: list.new(),
+    )
+    for _ in 0u64 .. count {
+        list.push(mut r.vectors, list.new())
+        list.push(mut r.seen, false)
+    }
+    let outcome = std.json.decode(
+        input,
+        scoped fn(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
+            read_document(a, s, mut c, mut r)
+        },
+    )
+    let mut told = blank()
+    let settled = settle(mut r, b, mut told)
+    answer = Some(take told)
+    if let Some(take issue) = replace(mut r.problem, None) {
+        return Error(Reply(take issue))
+    }
+    if let Error(take issue) = outcome {
+        if let Some(take refusal) = replace(mut r.refused, None) {
+            return Error(take refusal)
+        }
+        return Error(Reply(Parse(offset(issue))))
+    }
+    settled ?=> Reply
+    if !r.data {
+        return Error(Reply(Parse(0)))
+    }
+    let model = option.unwrap_or(replace(mut r.model, None), "")
+    if model != a.reported {
+        return Error(Model(take model))
+    }
+    if let Some(take refusal) = replace(mut r.refused, None) {
+        return Error(take refusal)
+    }
+    for i in 0u64 .. count {
+        if !r.seen[i] {
+            return Error(Missing(i))
+        }
+    }
+    let Reading(vectors: take vectors, ..) = take r
+    Ok(Embedded(space: clone(a.space), vectors: take vectors))
+}
+
+fn offset(issue: std.json.Error) -> u64 {
+    match issue {
+        Syntax(at) => at,
+        NotFinite(at) => at,
+        WrongKind(at) => at,
+        IntegerRange(at) => at,
+        _ => 0,
+    }
+}

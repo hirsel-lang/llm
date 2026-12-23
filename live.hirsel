@@ -414,3 +414,43 @@ pub fn complete(
     }
     llm.finish(take assembled)
 }
+
+/// Sends one embeddings request. `answer` becomes its one receipt and usage, also when the
+/// provider or `embeddings.read` refused it, and None if nothing answered.
+pub fn embed(
+    e: std.http_client.Endpoint,
+    key: Option[Secret[Bytes]],
+    r: route.Route,
+    a: embeddings.Ask,
+    l: embeddings.Limits,
+    b: llm.Bounds,
+    deadline_ns: u64,
+    wall_ms: Option[u64],
+    mut answer: Option[embeddings.Answer],
+) -> Result[embeddings.Embedded, embeddings.Error] waits {
+    answer = None
+    let w = embeddings.build(r, a, l)?
+    let mut response = send(e, key, w, b, deadline_ns) ?=> Reply
+    let request = request_id(std.http_client.fetch_head(response))
+    let mut told = llm.receipt()
+    told.request_id = clone(request)
+    answer = Some(embeddings.Answer(usage: llm.usage(), receipt: take told))
+    let mut body: Bytes = list.new()
+    let _ = receive(
+        mut response,
+        b,
+        Some(r.target.api),
+        Whole,
+        wall_ms,
+        scoped fn(chunk: Bytes) -> Result[Control, llm.Error] waits {
+            let _ = list.append(mut body, chunk)
+            Ok(Continue)
+        },
+    )
+        ?=> Reply
+    let outcome = embeddings.read(a, body, l, b, mut answer)
+    if let Some(mut found) = answer {
+        found.receipt.request_id = take request
+    }
+    take outcome
+}
