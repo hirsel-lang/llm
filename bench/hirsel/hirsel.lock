@@ -1,13 +1,21 @@
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
-        ("hirsel.ai/llm@2", LockRow(
+        ("hirsel.ai/aws_sigv4@1", LockRow(
             kind: Published(
-                version: "2.0.0",
-                root: "sha256:051658e1a1801af7b38c3ba76d4ca2e04baaea1d5f8f61a1a3cf94b3f382fec0",
-                source: Git(url: "https://github.com/hirsel-lang/llm", rev: "ad69ec4006b26e42500fbfc349045002d70fcebd"),
+                version: "1.0.5",
+                root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
+                source: Via("hirsel.ai/llm@2"),
             ),
             edges: ["std@1"],
+        )),
+        ("hirsel.ai/llm@2", LockRow(
+            kind: Published(
+                version: "2.0.1",
+                root: "sha256:78461de5c5cfe604e34667b039f98e0422beba4092162ad3b5fe77d9137d4fb2",
+                source: Git(url: "https://github.com/hirsel-lang/llm", rev: "61a543ae3d09e486dccec79e844f8f7e92087e86"),
+            ),
+            edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
         )),
         ("local/bench@1", LockRow(
             kind: Member(

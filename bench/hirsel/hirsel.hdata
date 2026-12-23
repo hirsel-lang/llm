@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "local/bench",
     version: "1.0.0",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [
@@ -11,10 +11,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/llm",
                 major: 2,
-                root: "sha256:051658e1a1801af7b38c3ba76d4ca2e04baaea1d5f8f61a1a3cf94b3f382fec0",
+                root: "sha256:78461de5c5cfe604e34667b039f98e0422beba4092162ad3b5fe77d9137d4fb2",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/llm",
-                    rev: "ad69ec4006b26e42500fbfc349045002d70fcebd",
+                    rev: "61a543ae3d09e486dccec79e844f8f7e92087e86",
                 ),
                 authority: [Net, Clock, Secret],
             ),
