@@ -93,8 +93,46 @@ pub type Error: key + send =
     | AlreadyStarted
     | Stale
     | Closed
+    | Damaged
+    | UnsupportedVersion(u64)
+    | Unauthorized
+    | Changed(Change)
 
-type Delivery: codec + send = Ready | Active | Uncertain(Option[String])
+pub type Change: key + send =
+    RouteChanged
+    | RequestChanged
+    | ParserChanged
+    | SchemaChanged
+    | InputChanged
+
+/// For a model key, supply today's prepared request. lookup asserts that the recipient
+/// accepts the recorded ID (or the effect key if no ID exists) on the current route.
+pub type Current: send {
+    repeat: bool,
+    authorized: bool,
+    input_digest: String,
+    request: Option[Prepared],
+    lookup: bool
+}
+
+pub type Recovery: key + send =
+    Prepare
+    | RepeatRead
+    | ObserveLocal
+    | Reconcile(Option[String])
+    | UnknownDelivery
+    | Resolve
+    | Reuse
+    | ShowPartial
+    | Stopped
+
+pub type Attempt: codec + send {
+    key: Key,
+    generation: u64,
+    lookup: Option[String]
+}
+
+type Delivery: codec + send = Ready | Active(u64) | Uncertain(u64, Option[String])
 
 type Slot: codec + send {
     block: u64,
@@ -111,6 +149,7 @@ type Snapshot: codec + send {
     reply: Option[Record],
     slots: List[Slot],
     partial: Option[Bytes],
+    retired: List[Attempt],
     cancelled: bool
 }
 
@@ -143,6 +182,7 @@ pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
         reply: None,
         slots: list.new(),
         partial: None,
+        retired: list.new(),
         cancelled: false,
     )
     check_size(data, limits)?
@@ -326,39 +366,42 @@ fn complete(mut data: Snapshot, take reply: Record, limits: Limits) -> Result[()
 
 fn decide(mut data: Snapshot, id: String, take decision: Decision) -> Result[(), Error] {
     for i in 0u64 .. list.len(data.slots) {
-        let call = proposed(data, data.slots[i])
-        if call.id != id {
-            continue
+        if proposed(data, data.slots[i]).id == id {
+            return decide_at(mut data, i, take decision)
         }
-        if let Some(old) = data.slots[i].decision {
-            return same(old, decision)
-        }
-        match decision {
-            Decline(reason) => {
-                let denied = Outcome(
-                    call_id: clone(id),
-                    name: clone(call.name),
-                    text: clone(reason),
-                    images: list.new(),
-                    failed: true,
-                )
-                data.slots[i].result = Some(take denied)
-            },
-            Approve(digest, policy) => {
-                if digest == "" || policy.input_digest == "" || !llm.whole_object(call.args) {
-                    return Error(Invalid)
-                }
-            },
-            Edit(args, digest, policy) => {
-                if digest == "" || policy.input_digest == "" || !llm.whole_object(args) {
-                    return Error(Invalid)
-                }
-            },
-        }
-        data.slots[i].decision = Some(take decision)
-        return Ok(())
     }
     Error(WrongKey)
+}
+
+fn decide_at(mut data: Snapshot, i: u64, take decision: Decision) -> Result[(), Error] {
+    let call = proposed(data, data.slots[i])
+    if let Some(old) = data.slots[i].decision {
+        return same(old, decision)
+    }
+    match decision {
+        Decline(reason) => {
+            let denied = Outcome(
+                call_id: clone(call.id),
+                name: clone(call.name),
+                text: clone(reason),
+                images: list.new(),
+                failed: true,
+            )
+            data.slots[i].result = Some(take denied)
+        },
+        Approve(digest, policy) => {
+            if digest == "" || policy.input_digest == "" || !llm.whole_object(call.args) {
+                return Error(Invalid)
+            }
+        },
+        Edit(args, digest, policy) => {
+            if digest == "" || policy.input_digest == "" || !llm.whole_object(args) {
+                return Error(Invalid)
+            }
+        },
+    }
+    data.slots[i].decision = Some(take decision)
+    Ok(())
 }
 
 fn ordinal(data: Snapshot, key: Key) -> Result[u64, Error] {
@@ -371,27 +414,34 @@ fn ordinal(data: Snapshot, key: Key) -> Result[u64, Error] {
     Ok(i)
 }
 
-fn mark(mut delivery: Delivery, take change: Delivery) -> Result[(), Error] {
+type Mark: send = Claim | Lost(Option[String])
+
+fn mark(mut delivery: Delivery, generation: u64, take change: Mark) -> Result[(), Error] {
     match change {
-        Active => {
+        Claim => {
             if let Ready = delivery {
-                delivery = Active
+                delivery = Active(generation)
                 return Ok(())
             }
             return Error(AlreadyStarted)
         },
-        Uncertain(_) => match delivery {
-            Ready => return Error(NotReady),
-            Uncertain(_) => return same(delivery, change),
-            Active => (),
+        Lost(take lookup) => {
+            if lookup == Some("") {
+                return Error(Invalid)
+            }
+            match delivery {
+                Ready => return Error(NotReady),
+                Uncertain(_, old) => return same(old, lookup),
+                Active(started) => {
+                    delivery = Uncertain(started, take lookup)
+                },
+            }
         },
-        Ready => return Error(Invalid),
     }
-    delivery = take change
     Ok(())
 }
 
-fn update(mut data: Snapshot, key: Key, take change: Delivery) -> Result[(), Error] {
+fn update(mut data: Snapshot, key: Key, take change: Mark) -> Result[(), Error] {
     if let Model(_, _, _) = key {
         if key != model_key(data) {
             return Error(WrongKey)
@@ -399,13 +449,13 @@ fn update(mut data: Snapshot, key: Key, take change: Delivery) -> Result[(), Err
         if let Some(_) = data.reply {
             return Error(Closed)
         }
-        return mark(mut data.model, take change)
+        return mark(mut data.model, data.generation, take change)
     }
     let i = ordinal(data, key)?
     if let Some(_) = data.slots[i].result {
         return Error(Closed)
     }
-    mark(mut data.slots[i].delivery, take change)
+    mark(mut data.slots[i].delivery, data.generation, take change)
 }
 
 fn finish(mut data: Snapshot, key: Key, take outcome: Outcome) -> Result[(), Error] {
@@ -444,8 +494,8 @@ fn transition(mut data: Snapshot, take event: Event, limits: Limits) -> Result[(
         return Error(Closed)
     }
     match take event {
-        Started(key) => update(mut data, key, Active),
-        Unknown(key, take lookup) => update(mut data, key, Uncertain(take lookup)),
+        Started(key) => update(mut data, key, Claim),
+        Unknown(key, take lookup) => update(mut data, key, Lost(take lookup)),
         ReplyComplete(take reply) => complete(mut data, take reply, limits),
         Decided(id, take decision) => decide(mut data, id, take decision),
         Finished(key, take result) => finish(mut data, key, take result),
@@ -489,4 +539,289 @@ pub fn apply_at(mut state: State, generation: u64, take event: Event) -> Result[
 
 pub fn apply(mut state: State, take event: Event) -> Result[(), Error] {
     apply_at(mut state, 1, take event)
+}
+
+fn tool_policy(slot: Slot) -> Result[Policy, Error] {
+    match slot.decision {
+        Some(Approve(_, policy)) => Ok(clone(policy)),
+        Some(Edit(_, _, policy)) => Ok(clone(policy)),
+        _ => Error(NotReady),
+    }
+}
+
+fn current_request(request: Prepared, today: Current) -> Result[(), Error] {
+    let Some(now) = today.request else {
+        return Error(Changed(RequestChanged))
+    }
+    route.continues(request.route, now.route) ?=> |_| Changed(RouteChanged)
+    if request.schema_rev != now.schema_rev {
+        return Error(Changed(SchemaChanged))
+    }
+    if request.parser_rev != now.parser_rev {
+        return Error(Changed(ParserChanged))
+    }
+    if request.request != now.request
+        || request.job != now.job
+        || request.turn != now.turn
+        || now.policy.kind != Paid {
+        return Error(Changed(RequestChanged))
+    }
+    if request.policy.input_digest != now.policy.input_digest {
+        return Error(Changed(InputChanged))
+    }
+    Ok(())
+}
+
+fn recovery(policy: Policy, delivery: Delivery, today: Current) -> Result[Recovery, Error] {
+    if policy.input_digest != today.input_digest {
+        return Error(Changed(InputChanged))
+    }
+    if !today.authorized {
+        return Error(Unauthorized)
+    }
+    if let Ready = delivery {
+        return Ok(Prepare)
+    }
+    match policy.kind {
+        Read => {
+            if policy.repeat && today.repeat {
+                return Ok(RepeatRead)
+            }
+            Ok(Resolve)
+        },
+        LocalWrite => Ok(ObserveLocal),
+        _ => {
+            if !today.lookup {
+                return Ok(UnknownDelivery)
+            }
+            if let Uncertain(_, id) = delivery {
+                return Ok(Reconcile(clone(id)))
+            }
+            Ok(Reconcile(None))
+        },
+    }
+}
+
+/// A pure decision for one key. Reuse reads committed data without a new grant.
+/// Prepare still requires a committed Started. RepeatRead requires a fenced worker.
+/// For UnknownDelivery the host may explicitly accept the risk of a second effect
+/// with replace_unknown. The old attempt remains in retired.
+pub fn recover(state: State, key: Key, today: Current) -> Result[Recovery, Error] {
+    let data = view state.data
+    if let Model(_, _, _) = key {
+        if key != model_key(data) {
+            return Error(WrongKey)
+        }
+        if let Some(_) = data.reply {
+            return Ok(Reuse)
+        }
+        if let Some(_) = data.partial {
+            return Ok(ShowPartial)
+        }
+        if data.cancelled {
+            return Ok(Stopped)
+        }
+        current_request(data.request, today)?
+        return recovery(data.request.policy, data.model, today)
+    }
+    let i = ordinal(data, key)?
+    let slot = view data.slots[i]
+    if let Some(_) = slot.result {
+        return Ok(Reuse)
+    }
+    if data.cancelled {
+        return Ok(Stopped)
+    }
+    recovery(tool_policy(slot)?, slot.delivery, today)
+}
+
+fn delivery_attempt(key: Key, delivery: Delivery) -> Result[Attempt, Error] {
+    match delivery {
+        Ready => Error(NotReady),
+        Active(generation) => Ok(Attempt(key: clone(key), generation: generation, lookup: None)),
+        Uncertain(
+            generation,
+            id,
+        ) => Ok(Attempt(key: clone(key), generation: generation, lookup: clone(id))),
+    }
+}
+
+/// The most recent claim, including its recipient ID even after completion.
+pub fn attempt(state: State, key: Key) -> Result[Attempt, Error] {
+    if let Model(_, _, _) = key {
+        if key != model_key(state.data) {
+            return Error(WrongKey)
+        }
+        return delivery_attempt(key, state.data.model)
+    }
+    let i = ordinal(state.data, key)?
+    delivery_attempt(key, state.data.slots[i].delivery)
+}
+
+pub fn retired(state: State) -> List[Attempt] {
+    clone(state.data.retired)
+}
+
+/// Only an explicit host decision may supersede an ambiguous paid request or remote
+/// write. Wait for or settle running siblings first. The new generation fences the
+/// whole turn. Late completions return Stale, and sibling claims remain available
+/// for reconciliation or explicit replacement. Commit before manual dispatch.
+pub fn replace_unknown(
+    mut state: State,
+    key: Key,
+    generation: u64,
+    replacement: u64,
+    today: Current,
+) -> Result[(), Error] {
+    if generation != state.data.generation || replacement <= generation {
+        return Error(Stale)
+    }
+    match recover(state, key, today)? {
+        UnknownDelivery | Reconcile(_) => (),
+        _ => return Error(NotReady),
+    }
+    let old = attempt(state, key)?
+    let mut candidate = clone(state.data)
+    list.push(mut candidate.retired, take old)
+    candidate.generation = replacement
+    if let Model(_, _, _) = key {
+        candidate.model = Active(replacement)
+    } else {
+        let i = ordinal(candidate, key)?
+        candidate.slots[i].delivery = Active(replacement)
+    }
+    check_size(candidate, state.limits)?
+    state.data = take candidate
+    Ok(())
+}
+
+/// Deterministic v1 payload followed by four little-endian CRC-32 bytes. This detects
+/// accidents only. The host must authenticate records exposed to deliberate changes.
+pub fn encode(state: State) -> Result[Bytes, Error] {
+    let mut wire: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut wire, state.data) ?=> |_| Invalid
+    let crc = std.crc32.hash(wire)
+    std.codec.put_u32(mut wire, crc)
+    Ok(take wire)
+}
+
+fn checked_generation(delivery: Delivery, lower: u64, upper: u64) -> Result[u64, Error] {
+    let generation = match delivery {
+        Ready => return Ok(0),
+        Active(g) => g,
+        Uncertain(g, id) => {
+            if id == Some("") {
+                return Error(Damaged)
+            }
+            g
+        },
+    }
+    if generation < lower || generation > upper {
+        return Error(Damaged)
+    }
+    Ok(generation)
+}
+
+fn check_history(state: State, model_generation: u64) -> Result[(), Error] {
+    let mut newer: Map[Key, u64] = map.new()
+    let mut end = list.len(state.data.retired)
+    let mut last = 0u64
+    while end > 0 {
+        end -= 1
+        let old = view state.data.retired[end]
+        let key = view old.key
+        let replacement = match map.get(newer, key) {
+            Some(g) => g,
+            None => attempt(state, key)?.generation,
+        }
+        if old.generation == 0
+            || old.generation >= replacement
+            || old.lookup == Some("")
+            || (last != 0 && replacement >= last) {
+            return Error(Damaged)
+        }
+        if let Tool(_, _, _, _, _) = key {
+            let i = ordinal(state.data, key)?
+            let policy = tool_policy(state.data.slots[i])?
+            if old.generation < model_generation
+                || (policy.kind != Paid && policy.kind != RemoteWrite) {
+                return Error(Damaged)
+            }
+        }
+        let _ = map.insert(mut newer, clone(key), old.generation)
+        last = replacement
+    }
+    Ok(())
+}
+
+// Reconstruct the proposal index from the reply before using any stored block offset.
+fn validate(state: State) -> Result[(), Error] {
+    let data = view state.data
+    if data.generation == 0 {
+        return Error(Damaged)
+    }
+    let mut base = start(data.request, state.limits)?
+    let model_generation = checked_generation(data.model, 1, data.generation)?
+    base.data.model = clone(data.model)
+    if let Some(reply) = data.reply {
+        complete(mut base.data, clone(reply), state.limits)?
+    }
+    if let Some(prefix) = data.partial {
+        transition(mut base.data, Interrupted(clone(prefix)), state.limits)?
+    }
+    if list.len(data.slots) != list.len(base.data.slots) {
+        return Error(Damaged)
+    }
+    for i in 0u64 .. list.len(data.slots) {
+        let slot = view data.slots[i]
+        if slot.block != base.data.slots[i].block {
+            return Error(Damaged)
+        }
+        if let Some(decision) = slot.decision {
+            decide_at(mut base.data, i, clone(decision))?
+        }
+        if let Some(Decline(_)) = slot.decision {
+            same(slot, base.data.slots[i])?
+            continue
+        }
+        let started = checked_generation(slot.delivery, model_generation, data.generation)?
+        if started != 0 {
+            let key = key_for(base.data, i)?
+            base.data.slots[i].delivery = clone(slot.delivery)
+            if let Some(result) = slot.result {
+                finish(mut base.data, key, clone(result))?
+            }
+        } else if let Some(_) = slot.result {
+            return Error(Damaged)
+        }
+    }
+    check_history(state, model_generation)
+}
+
+/// record_bytes limits the payload, excluding the four checksum bytes.
+pub fn decode(wire: Bytes, limits: Limits) -> Result[State, Error] {
+    if list.len(wire) < 12 {
+        return Error(Damaged)
+    }
+    let n = list.len(wire) - 4
+    if n > limits.record_bytes {
+        return Error(Exceeded(RecordBytes, limits.record_bytes, n))
+    }
+    let mut at = n
+    let crc = std.codec.take_u32(wire, mut at) ?=> |_| Damaged
+    if std.crc32.update(0, wire, 0, n) != crc {
+        return Error(Damaged)
+    }
+    at = 0
+    let version = std.codec.take_u64(wire, mut at) ?=> |_| Damaged
+    if version != 1 {
+        return Error(UnsupportedVersion(version))
+    }
+    let data: Snapshot = std.codec.decode(std.codec.of(), list.slice(wire, 0, n)) ?=> |_| Damaged
+    let state = State(data: take data, limits: clone(limits))
+    match validate(state) {
+        Ok(()) => Ok(take state),
+        Error(Exceeded(which, allowed, asked)) => Error(Exceeded(which, allowed, asked)),
+        Error(_) => Error(Damaged),
+    }
 }

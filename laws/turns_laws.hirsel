@@ -27,11 +27,7 @@ fn model() -> turns.Key {
 }
 
 fn setup() -> Result[turns.State, String] {
-    let mut state = turns.start(
-        prepared(),
-        turns.Limits(calls: 3, record_bytes: 4096, partial_bytes: 8),
-    )
-        ?=> |_| "start"
+    let mut state = turns.start(prepared(), limits()) ?=> |_| "start"
     let actions = turns.next(state)
     let Send(key) = actions[0] else {
         return Error("missing model intent")
@@ -40,6 +36,7 @@ fn setup() -> Result[turns.State, String] {
         return Error("model key")
     }
     turns.apply(mut state, Started(clone(key))) ?=> |_| "model start"
+    checkpoint(mut state)?
     Ok(take state)
 }
 
@@ -91,6 +88,7 @@ fn answer() -> turns.Outcome {
 fn approved() -> Result[turns.State, String] {
     let mut state = setup()?
     turns.apply(mut state, ReplyComplete(proposals())) ?=> |_| "reply"
+    checkpoint(mut state)?
     let actions = turns.next(state)
     if list.len(actions) != 3 {
         return Error("missing proposal")
@@ -102,8 +100,11 @@ fn approved() -> Result[turns.State, String] {
         return Error("proposal order")
     }
     turns.apply(mut state, Decided("a", Approve("empty", policy()))) ?=> |_| "approve"
+    checkpoint(mut state)?
     turns.apply(mut state, Decided("b", Edit("{\"part\":2}", "edited", policy()))) ?=> |_| "edit"
+    checkpoint(mut state)?
     turns.apply(mut state, Decided("c", Decline("denied"))) ?=> |_| "decline"
+    checkpoint(mut state)?
     Ok(take state)
 }
 
@@ -112,6 +113,7 @@ fn approved() -> Result[turns.State, String] {
 fn independent_calls_return_in_proposal_order() -> Result[(), String] {
     let mut state = approved()?
     turns.apply(mut state, Started(first())) ?=> |_| "first"
+    checkpoint(mut state)?
     let actions = turns.next(state)
     if list.len(actions) != 2 {
         return Error("sibling blocked")
@@ -126,6 +128,7 @@ fn independent_calls_return_in_proposal_order() -> Result[(), String] {
         return Error("key or edit")
     }
     turns.apply(mut state, Started(second())) ?=> |_| "second"
+    checkpoint(mut state)?
     let error = turns.Outcome(
         call_id: "b",
         name: "check",
@@ -134,11 +137,13 @@ fn independent_calls_return_in_proposal_order() -> Result[(), String] {
         failed: true,
     )
     turns.apply(mut state, Finished(second(), take error)) ?=> |_| "failed result"
+    checkpoint(mut state)?
     let pending = turns.pending(state)
     if list.len(pending) != 1 || pending[0].id != "a" {
         return Error("pending")
     }
     turns.apply(mut state, Finished(first(), answer())) ?=> |_| "last result"
+    checkpoint(mut state)?
     let ready = turns.next(state)
     let Ask(original, results) = ready[0] else {
         return Error("no continuation")
@@ -170,12 +175,16 @@ fn conflicts_are_atomic() -> Result[(), String] {
     let Error(Conflict) = turns.apply(mut state, ReplyComplete(take bad)) else {
         return Error("different arguments")
     }
+    checkpoint(mut state)?
+    expect(state, model(), model_today(), Ok(UnknownDelivery))?
     if let Some(_) = turns.record(state) {
         return Error("committed refused reply")
     }
     let repeated = reply([call("a", "{}"), call("a", "{}")])
     turns.apply(mut state, ReplyComplete(clone(repeated))) ?=> |_| "identical proposals"
+    checkpoint(mut state)?
     turns.apply(mut state, ReplyComplete(take repeated)) ?=> |_| "reply redelivery"
+    checkpoint(mut state)?
     if list.len(turns.next(state)) != 1 {
         return Error("duplicate claim")
     }
@@ -183,7 +192,9 @@ fn conflicts_are_atomic() -> Result[(), String] {
         return Error("replaced frozen reply")
     }
     turns.apply(mut state, Decided("a", Approve("empty", policy()))) ?=> |_| "decision"
+    checkpoint(mut state)?
     turns.apply(mut state, Decided("a", Approve("empty", policy()))) ?=> |_| "decision redelivery"
+    checkpoint(mut state)?
     let Error(Conflict) = turns.apply(mut state, Decided("a", Decline("no"))) else {
         return Error("replaced decision")
     }
@@ -191,6 +202,7 @@ fn conflicts_are_atomic() -> Result[(), String] {
         return Error("unclaimed result")
     }
     turns.apply(mut state, Started(first())) ?=> |_| "started"
+    checkpoint(mut state)?
     let Error(AlreadyStarted) = turns.apply(mut state, Started(first())) else {
         return Error("second start")
     }
@@ -199,7 +211,9 @@ fn conflicts_are_atomic() -> Result[(), String] {
         return Error("wrong arguments")
     }
     turns.apply(mut state, Finished(first(), answer())) ?=> |_| "finished"
+    checkpoint(mut state)?
     turns.apply(mut state, Finished(first(), answer())) ?=> |_| "result redelivery"
+    checkpoint(mut state)?
     let mut other = answer()
     other.images[0].blob.length = 99
     let Error(Conflict) = turns.apply(mut state, Finished(first(), take other)) else {
@@ -229,6 +243,7 @@ fn conflicts_are_atomic() -> Result[(), String] {
 fn stale_attempt_leaves_active_claim() -> Result[(), String] {
     let mut state = setup()?
     turns.advance(mut state, 2) ?=> |_| "new generation"
+    checkpoint(mut state)?
     let Error(Stale) = turns.apply(mut state, Unknown(model(), None)) else {
         return Error("late failure")
     }
@@ -236,13 +251,19 @@ fn stale_attempt_leaves_active_claim() -> Result[(), String] {
         return Error("late reply")
     }
     turns.apply_at(mut state, 2, ReplyComplete(proposals())) ?=> |_| "active reply"
+    checkpoint(mut state)?
     turns.apply_at(mut state, 2, Decided("a", Approve("empty", policy()))) ?=> |_| "approve"
+    checkpoint(mut state)?
     turns.apply_at(mut state, 2, Started(first())) ?=> |_| "claim"
+    checkpoint(mut state)?
     turns.advance(mut state, 4) ?=> |_| "generation four"
+    checkpoint(mut state)?
     turns.advance(mut state, 5) ?=> |_| "generation five"
+    checkpoint(mut state)?
     let Error(Stale) = turns.apply_at(mut state, 4, Finished(first(), answer())) else {
         return Error("late result")
     }
+    checkpoint(mut state)?
     let Error(Stale) = turns.advance(mut state, 4) else {
         return Error("regressed generation")
     }
@@ -254,6 +275,7 @@ fn stale_attempt_leaves_active_claim() -> Result[(), String] {
         return Error("claim changed")
     }
     turns.apply_at(mut state, 5, Finished(first(), answer())) ?=> |_| "active result"
+    checkpoint(mut state)?
     Ok(())
 }
 
@@ -261,8 +283,13 @@ fn stale_attempt_leaves_active_claim() -> Result[(), String] {
 fn cancellation_keeps_committed_results() -> Result[(), String] {
     let mut state = approved()?
     turns.apply(mut state, Started(first())) ?=> |_| "start"
+    checkpoint(mut state)?
     turns.apply(mut state, Finished(first(), answer())) ?=> |_| "result"
+    checkpoint(mut state)?
     turns.apply(mut state, Cancel) ?=> |_| "cancel"
+    checkpoint(mut state)?
+    expect(state, first(), current(), Ok(Reuse))?
+    expect(state, second(), current(), Ok(Stopped))?
     let Error(Closed) = turns.apply(mut state, Started(second())) else {
         return Error("started after cancellation")
     }
@@ -293,6 +320,8 @@ fn interruption_preserves_every_prefix() -> Result[(), String] {
             return Error("partial limit")
         }
         turns.apply(mut state, Interrupted(clone(prefix))) ?=> |_| "interruption"
+        checkpoint(mut state)?
+        expect(state, model(), model_today(), Ok(ShowPartial))?
         let Error(Closed) = turns.apply(mut state, ReplyComplete(proposals())) else {
             return Error("resumed")
         }
@@ -336,6 +365,7 @@ fn refused_reply_leaves_room_for_terminal_answer() -> Result[(), String] {
     done.raw_stop = "stop"
     done.usage.cache_read = Some(27)
     turns.apply(mut state, ReplyComplete(take done)) ?=> |_| "final answer"
+    checkpoint(mut state)?
     let actions = turns.next(state)
     let Done(message) = actions[0] else {
         return Error("not terminal")
@@ -360,6 +390,7 @@ fn refused_reply_leaves_room_for_terminal_answer() -> Result[(), String] {
 fn uncertain_delivery_keeps_its_identity() -> Result[(), String] {
     let mut state = setup()?
     turns.apply(mut state, Unknown(model(), Some("receipt"))) ?=> |_| "uncertain model"
+    checkpoint(mut state)?
     let Error(Conflict) = turns.apply(mut state, Unknown(model(), Some("other"))) else {
         return Error("replaced receipt")
     }
@@ -371,12 +402,16 @@ fn uncertain_delivery_keeps_its_identity() -> Result[(), String] {
         return Error("wrong settlement")
     }
     turns.apply(mut state, ReplyComplete(reply([call("a", "{")]))) ?=> |_| "observed reply"
+    checkpoint(mut state)?
     let Error(Invalid) = turns.apply(mut state, Decided("a", Approve("empty", policy()))) else {
         return Error("approved broken arguments")
     }
     turns.apply(mut state, Decided("a", Edit("{}", "empty", policy()))) ?=> |_| "validated repair"
+    checkpoint(mut state)?
     turns.apply(mut state, Started(first())) ?=> |_| "tool start"
+    checkpoint(mut state)?
     turns.apply(mut state, Unknown(first(), None)) ?=> |_| "unknown delivery"
+    checkpoint(mut state)?
     let Error(AlreadyStarted) = turns.apply(mut state, Started(first())) else {
         return Error("tool retried")
     }
@@ -386,9 +421,357 @@ fn uncertain_delivery_keeps_its_identity() -> Result[(), String] {
         return Error("accepted different call ID")
     }
     turns.apply(mut state, Finished(first(), answer())) ?=> |_| "observed result"
+    checkpoint(mut state)?
     let final_actions = turns.next(state)
     let Ask(_, _) = final_actions[0] else {
         return Error("lost result")
+    }
+    Ok(())
+}
+
+fn limits() -> turns.Limits {
+    turns.Limits(calls: 3, record_bytes: 4096, partial_bytes: 8)
+}
+
+fn current() -> turns.Current {
+    turns.Current(
+        repeat: true,
+        authorized: true,
+        input_digest: "inventory-v4",
+        request: None,
+        lookup: false,
+    )
+}
+
+fn model_today() -> turns.Current {
+    turns.Current(
+        repeat: true,
+        authorized: true,
+        input_digest: "question",
+        request: Some(prepared()),
+        lookup: false,
+    )
+}
+
+fn checkpoint(mut state: turns.State) -> Result[(), String] {
+    let wire = turns.encode(state) ?=> |_| "encode"
+    state = turns.decode(wire, limits()) ?=> |_| "reopen"
+    let saved = turns.encode(state) ?=> |_| "save again"
+    if saved != wire {
+        return Error("changed stored form")
+    }
+    Ok(())
+}
+
+fn expect(
+    state: turns.State,
+    key: turns.Key,
+    now: turns.Current,
+    expected: Result[turns.Recovery, turns.Error],
+) -> Result[(), String] {
+    let before = turns.encode(state) ?=> |_| "before recovery"
+    if turns.recover(state, key, now) != expected || turns.recover(state, key, now) != expected {
+        return Error("unexpected recovery decision")
+    }
+    let after = turns.encode(state) ?=> |_| "after recovery"
+    if before != after {
+        return Error("recovery changed the record")
+    }
+    Ok(())
+}
+
+@test
+fn provider_read_recovery_intersection() -> Result[(), String] {
+    for recorded in [false, true] {
+        let mut state = setup()?
+        turns.apply(mut state, ReplyComplete(reply([call("a", "{}")]))) ?=> |_| "proposal"
+        let mut original = policy()
+        original.repeat = recorded
+        turns.apply(mut state, Decided("a", Approve("empty", take original))) ?=> |_| "choice"
+        turns.apply(mut state, Started(first())) ?=> |_| "read"
+        checkpoint(mut state)?
+        for repeat in [false, true] {
+            for authorized in [false, true] {
+                for identical in [false, true] {
+                    let mut now = current()
+                    now.authorized = authorized
+                    now.repeat = repeat
+                    if !identical {
+                        now.input_digest = "inventory-v5"
+                    }
+                    let expected: Result[turns.Recovery, turns.Error] = if !identical {
+                        Error(Changed(InputChanged))
+                    } else if !authorized {
+                        Error(Unauthorized)
+                    } else if recorded && repeat {
+                        Ok(RepeatRead)
+                    } else {
+                        Ok(Resolve)
+                    }
+                    expect(state, first(), now, expected)?
+                }
+            }
+        }
+        turns.apply(mut state, Unknown(first(), None)) ?=> |_| "lost result"
+        checkpoint(mut state)?
+        if recorded {
+            expect(state, first(), current(), Ok(RepeatRead))?
+        } else {
+            expect(state, first(), current(), Ok(Resolve))?
+        }
+        let Error(NotReady) = turns.replace_unknown(mut state, first(), 1, 2, current()) else {
+            return Error("bypassed read policy")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn prepared_request_binds_tool_schema_on_equal_route() -> Result[(), String] {
+    let mut definition = llm.ToolDef(
+        name: "check",
+        description: "Stock",
+        schema: "{\"type\":\"object\"}",
+    )
+    let mut original = prepared()
+    original.schema_rev = clone(definition.schema)
+    let mut state = turns.start(original, limits()) ?=> |_| "start"
+    checkpoint(mut state)?
+    let mut now = model_today()
+    now.request = Some(clone(original))
+    expect(state, model(), now, Ok(Prepare))?
+    definition.schema = "{\"type\":\"object\",\"required\":[\"part\"]}"
+    let mut changed = clone(original)
+    changed.schema_rev = clone(definition.schema)
+    route.continues(original.route, changed.route) ?=> |_| "route changed"
+    now.request = Some(take changed)
+    expect(state, model(), now, Error(Changed(SchemaChanged)))?
+    turns.apply(mut state, Started(model())) ?=> |_| "model"
+    checkpoint(mut state)?
+    expect(state, model(), now, Error(Changed(SchemaChanged)))?
+    let Error(Changed(SchemaChanged)) = turns.replace_unknown(mut state, model(), 1, 2, now) else {
+        return Error("replaced with incompatible schema")
+    }
+    let mut other = clone(original)
+    other.request.digest = "different"
+    now.request = Some(take other)
+    expect(state, model(), now, Error(Changed(RequestChanged)))?
+    let mut parser = clone(original)
+    parser.parser_rev = "3"
+    now.request = Some(take parser)
+    expect(state, model(), now, Error(Changed(ParserChanged)))?
+    let mut moved = clone(original)
+    moved.route.target.model = "other"
+    now.request = Some(take moved)
+    expect(state, model(), now, Error(Changed(RouteChanged)))?
+    now.request = Some(take original)
+    now.authorized = false
+    expect(state, model(), now, Error(Unauthorized))
+}
+
+fn seal(mut payload: Bytes) {
+    let crc = std.crc32.hash(payload)
+    std.codec.put_u32(mut payload, crc)
+}
+
+@test
+fn damaged_snapshots_and_tighter_limits() -> Result[(), String] {
+    let mut state = approved()?
+    turns.apply(mut state, Started(first())) ?=> |_| "start"
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "result"
+    let wire = turns.encode(state) ?=> |_| "encode"
+    let n = list.len(wire) - 4
+    for i in 0u64 .. list.len(wire) {
+        let Error(Damaged) = turns.decode(list.slice(wire, 0, i), limits()) else {
+            return Error("accepted prefix")
+        }
+        let mut broken = clone(wire)
+        broken[i] = broken[i] ^ 1u8
+        let Error(Damaged) = turns.decode(broken, limits()) else {
+            return Error("missed damaged byte")
+        }
+    }
+    let mut future = clone(list.slice(wire, 0, n))
+    future[0] = 2
+    seal(mut future)
+    let Error(UnsupportedVersion(2)) = turns.decode(future, limits()) else {
+        return Error("unknown version")
+    }
+    let mut invalid = clone(list.slice(wire, 0, n))
+    invalid[8] = 0
+    seal(mut invalid)
+    let Error(Damaged) = turns.decode(invalid, limits()) else {
+        return Error("generation zero")
+    }
+    let mut extra = clone(list.slice(wire, 0, n))
+    list.push(mut extra, 0)
+    seal(mut extra)
+    let Error(Damaged) = turns.decode(extra, limits()) else {
+        return Error("trailing data")
+    }
+    let mut smaller = limits()
+    smaller.record_bytes = n - 1
+    let Error(Exceeded(RecordBytes, allowed, asked)) = turns.decode(wire, smaller) else {
+        return Error("record size")
+    }
+    if allowed != n - 1 || asked != n {
+        return Error("wrong size")
+    }
+    smaller.record_bytes = n
+    smaller.calls = 2
+    let Error(Exceeded(Calls, 2, 3)) = turns.decode(wire, smaller) else {
+        return Error("call budget")
+    }
+    let mut partial = setup()?
+    turns.apply(mut partial, Interrupted(b"abc")) ?=> |_| "partial"
+    let cut = turns.encode(partial) ?=> |_| "partial bytes"
+    smaller.partial_bytes = 2
+    let Error(Exceeded(PartialBytes, 2, 3)) = turns.decode(cut, smaller) else {
+        return Error("prefix budget")
+    }
+    Ok(())
+}
+
+fn second_result() -> turns.Outcome {
+    turns.Outcome(call_id: "b", name: "check", text: "in stock", images: [], failed: false)
+}
+
+@test
+fn provider_effect_reopen() -> Result[(), String] {
+    let mut state = approved()?
+    turns.apply(mut state, Started(first())) ?=> |_| "read"
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "stored image"
+    checkpoint(mut state)?
+    let mut denied = current()
+    denied.authorized = false
+    expect(state, first(), denied, Ok(Reuse))?
+    expect(state, second(), current(), Ok(Prepare))?
+    let actions = turns.next(state)
+    let Run(call, key) = actions[0] else {
+        return Error("missing second read")
+    }
+    if list.len(actions) != 1 || key != second() || call.args != "{\"part\":2}" {
+        return Error("wrong pending work")
+    }
+    turns.apply(mut state, Started(second())) ?=> |_| "next claim"
+    checkpoint(mut state)?
+    turns.apply(mut state, Finished(second(), second_result())) ?=> |_| "next result"
+    checkpoint(mut state)?
+    let final_actions = turns.next(state)
+    let Ask(_, results) = final_actions[0] else {
+        return Error("missing continuation")
+    }
+    if list.len(final_actions) != 1
+        || results[0].call_id != "a"
+        || results[0].images[0].blob.digest != "photo"
+        || results[1].call_id != "b"
+        || results[1].text != "in stock"
+        || results[2].text != "denied" {
+        return Error("lost ordered results")
+    }
+    expect(state, second(), denied, Ok(Reuse))?
+    expect(state, model(), denied, Ok(Reuse))?
+    let mut request = prepared()
+    request.policy.repeat = true
+    let mut paid = turns.start(request, limits()) ?=> |_| "paid"
+    turns.apply(mut paid, Started(model())) ?=> |_| "sent"
+    checkpoint(mut paid)?
+    let mut now = model_today()
+    expect(paid, model(), now, Ok(UnknownDelivery))?
+    now.lookup = true
+    expect(paid, model(), now, Ok(Reconcile(None)))?
+    turns.apply(mut paid, Unknown(model(), Some("r-1"))) ?=> |_| "deferred"
+    checkpoint(mut paid)?
+    expect(paid, model(), now, Ok(Reconcile(Some("r-1"))))?
+    expect(paid, model(), model_today(), Ok(UnknownDelivery))?
+    now.authorized = false
+    expect(paid, model(), now, Error(Unauthorized))?
+    Ok(())
+}
+
+@test
+fn explicit_replacement_preserves_both_receipts_and_fences_old_workers() -> Result[(), String] {
+    let mut state = setup()?
+    turns.apply(mut state, Unknown(model(), Some("original"))) ?=> |_| "unknown"
+    let wire = turns.encode(state) ?=> |_| "snapshot"
+    let mut tight = limits()
+    tight.record_bytes = list.len(wire) - 4
+    let mut full = turns.decode(wire, tight) ?=> |_| "at limit"
+    let Error(
+        Exceeded(RecordBytes, _, _),
+    ) = turns.replace_unknown(mut full, model(), 1, 2, model_today()) else {
+        return Error("unbounded retired history")
+    }
+    let unchanged = turns.encode(full) ?=> |_| "full"
+    if wire != unchanged {
+        return Error("partial replacement")
+    }
+    turns.replace_unknown(mut state, model(), 1, 2, model_today()) ?=> |_| "manual replacement"
+    checkpoint(mut state)?
+    let Error(Stale) = turns.apply(mut state, ReplyComplete(proposals())) else {
+        return Error("late model reply")
+    }
+    expect(state, model(), model_today(), Ok(UnknownDelivery))?
+    turns.apply_at(mut state, 2, Unknown(model(), Some("replacement"))) ?=> |_| "new receipt"
+    checkpoint(mut state)?
+    turns.apply_at(mut state, 2, ReplyComplete(proposals())) ?=> |_| "settle model"
+    checkpoint(mut state)?
+    let old = turns.retired(state)
+    let latest = turns.attempt(state, model()) ?=> |_| "latest"
+    if list.len(old) != 1
+        || old[0].key != model()
+        || old[0].generation != 1
+        || old[0].lookup != Some("original")
+        || latest.generation != 2
+        || latest.lookup != Some("replacement") {
+        return Error("lost a paid attempt")
+    }
+    Ok(())
+}
+
+@test
+fn replacement_leaves_running_sibling_settleable() -> Result[(), String] {
+    let mut state = setup()?
+    turns.apply(mut state, ReplyComplete(proposals())) ?=> |_| "tools"
+    let mut write = policy()
+    write.kind = RemoteWrite
+    turns.apply(mut state, Decided("a", Approve("empty", clone(write)))) ?=> |_| "first"
+    turns.apply(mut state, Decided("b", Approve("edited", take write))) ?=> |_| "sibling"
+    let mut local = policy()
+    local.kind = LocalWrite
+    let third: turns.Key = Tool("warehouse", 8, 2, "c", "local")
+    turns.apply(mut state, Decided("c", Approve("local", take local))) ?=> |_| "local"
+    turns.apply(mut state, Started(clone(third))) ?=> |_| "local claim"
+    turns.apply(mut state, Started(first())) ?=> |_| "write"
+    turns.apply(mut state, Started(second())) ?=> |_| "paid sibling"
+    checkpoint(mut state)?
+    expect(state, third, current(), Ok(ObserveLocal))?
+    expect(state, first(), current(), Ok(UnknownDelivery))?
+    turns.apply(mut state, Unknown(first(), Some("operation"))) ?=> |_| "uncertain write"
+    checkpoint(mut state)?
+    let mut now = current()
+    now.lookup = true
+    expect(state, first(), now, Ok(Reconcile(Some("operation"))))?
+    now.authorized = false
+    let Error(Unauthorized) = turns.replace_unknown(mut state, first(), 1, 5, now) else {
+        return Error("bypassed current authority")
+    }
+    turns.replace_unknown(mut state, first(), 1, 5, current()) ?=> |_| "replace"
+    let Error(Stale) = turns.apply(mut state, Finished(second(), second_result())) else {
+        return Error("old sibling worker")
+    }
+    checkpoint(mut state)?
+    now.authorized = true
+    expect(state, second(), now, Ok(Reconcile(None)))?
+    expect(state, first(), now, Ok(Reconcile(None)))?
+    turns.apply_at(mut state, 5, Finished(second(), second_result())) ?=> |_| "reconciled sibling"
+    checkpoint(mut state)?
+    expect(state, second(), now, Ok(Reuse))?
+    let saved = turns.outcomes(state)
+    if list.len(saved) != 1
+        || saved[0].text != "in stock"
+        || turns.retired(state)[0].lookup != Some("operation") {
+        return Error("sibling result or old recipient lost")
     }
     Ok(())
 }
