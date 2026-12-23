@@ -1,14 +1,15 @@
 # Hirsel LLM
 
 `hirsel.ai/llm@2.0.0` builds requests and reads replies for Anthropic
-Messages, OpenAI Responses, OpenAI-compatible Chat Completions, and Gemini
-GenerateContent. It depends on toolchain `std@1`. The application owns its
+Messages, OpenAI Responses, OpenAI-compatible Chat Completions, Gemini
+GenerateContent and buffered Amazon Bedrock Converse. It depends on
+toolchain `std@1` and `hirsel.ai/aws_sigv4@1`. The application owns its
 HTTP pool, endpoints, credentials, tools, and conversation history.
 
 ## API
 
 - `llm` defines requests, targets, events, bounds, and the reply assembler.
-- `wire` dispatches to the four pure provider modules. `build` produces a
+- `wire` dispatches to the provider modules. `build` produces a
   public HTTP request with a credential slot. `whole` and `feed` append
   events to a caller-owned list. Pass `finish` at stream EOF.
 - `route` keeps the endpoint, credential name, protocol, model and allowed features of a
@@ -25,7 +26,7 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   `ToolDef` to ask for it. The route must allow `StrictTools`, and a schema the provider does not
   accept is refused before anything is sent, with the place of its first fault. The schema is
   sent as it is: write it with `sap.strict_schema`, since `sap.schema` adds members that strict
-  mode does not take. Gemini has no strict tools.
+  mode does not take. Strict mode is unavailable here for Gemini and Bedrock.
 - `embeddings` encodes one batch for an OpenAI-shaped endpoint and reads its reply. The caller
   states the whole `Space`: provider, model, revision, dimensions, normalization and distance.
   Each vector goes to the input that its index names. A missing, repeated or unknown index,
@@ -76,6 +77,38 @@ explicit finish rule, token-cap field, reasoning-delta field and usage
 option. Gemini tool IDs use the response ID and block ordinal when the
 provider omits an ID. Replay omits those synthetic IDs on the Gemini wire.
 
+## Bedrock Converse
+
+Use `llm.bedrock_target(model)` with a direct route (`gateway: None`) and
+`route.prepare(r, q, Whole, input_tokens)`. Pass a raw model ID or ARN.
+The model goes in the path. List only features verified for that model,
+including `ToolImages`, `ToolErrors` and `Replay`. Results must follow the
+order of calls. An unambiguous JSON object in result text becomes a
+`json` part, other text stays text, and images follow in the same result.
+Signed reasoning and redacted bytes replay only on the same API and model.
+Streaming, cache controls, reasoning settings and extra fields are refused.
+
+Build a `bedrock.FinalRequest` from the exact method, target path, empty
+query, public headers and body. Include the host of the regional HTTPS
+endpoint, e.g. `bedrock-runtime.us-east-1.amazonaws.com`. Besides host and
+JSON content type, the signer accepts JSON accept and identity encoding.
+Call `bedrock.sign(credentials, now_ms, region, take request)` with
+`std.cred.Credentials` and Unix milliseconds. The signer checks expiry
+and the host, signs the final payload, and escapes the encoded model
+segment again for the canonical request. Send once to the signed host
+over TLS. If the transport generates Host, ensure it is identical and
+omit the explicit copy. Disable redirects. Never log the signed headers.
+The generic `live` driver refuses SigV4 before opening a connection.
+
+Pass status, response headers, body, bounds and a wall-clock sample to
+`bedrock.answer` with the target and output list. Each answer emits one
+receipt even on failure. The body ID stays absent if omitted. Conflicting
+`x-amzn-requestid` values produce no request ID. This entry point charges
+the header ID against the text budget. With just the body, use `wire.whole`.
+Only a successful answer with `Done` can authorize further processing.
+Throttling and service unavailability respect retry hints. Unknown delivery
+including timeouts after sending must never trigger an automatic repeat.
+
 ## Verification
 
 ```sh
@@ -93,6 +126,7 @@ binding ceiling for the entire package.
 |---|---|
 | `live/{complete,embed,exchange,stream,stream_at}` | Net, Clock, Secret |
 | `policy/{complete,stream}` | Net, Clock, Secret |
+| `bedrock/sign` | Secret |
 | All other exports, including policy decisions | Pure |
 
 The package verdict and archive binding ceiling are `[Net, Clock, Secret]`.

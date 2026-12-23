@@ -21,11 +21,14 @@ fn protected_name(auth: llm.Auth) -> String {
     match auth {
         Bearer => "authorization",
         Header(name) => string.from(name),
-        NoAuth => "",
+        NoAuth | SigV4 => "",
     }
 }
 
 fn request(w: llm.Wire, key: Option[Secret[Bytes]]) -> Result[std.http_client.Call, llm.Error] {
+    if let SigV4 = w.auth {
+        return Error(Invalid("SigV4 requires Bedrock signing"))
+    }
     let name = protected_name(w.auth)
     let mut headers: List[std.http_client.Header] = list.new()
     for (header, content) in w.headers {

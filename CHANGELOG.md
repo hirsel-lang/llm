@@ -4,6 +4,8 @@
 
 These changes break callers of 2.0.0.
 
+- `Api` adds `Bedrock` and `Auth` adds `SigV4`. Buffered Converse uses
+  `bedrock.sign` and `bedrock.answer`. The signing dependency requires Hirsel 0.5.2.
 - `ToolDef` has a field `strict`, and `Usage` a field `cache_write_long`. Code that builds either
   must set it: `false` and `None` keep the old meaning.
 - `Event` has a case `Receipt`, sent once for each attempt the provider answered. `Reply` has a field

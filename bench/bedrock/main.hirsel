@@ -1,0 +1,102 @@
+const RESPONSE: String =
+    "{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"Stock\"},{\"toolUse\":{\"toolUseId\":\"z:1\",\"name\":\"inspect\",\"input\":{\"part\":7}}},{\"toolUse\":{\"toolUseId\":\"a.2\",\"name\":\"inspect\",\"input\":{\"part\":8}}}]}},\"usage\":{\"inputTokens\":21,\"outputTokens\":9,\"totalTokens\":30},\"metrics\":{\"latencyMs\":8},\"stopReason\":\"tool_use\"}"
+
+fn turn() -> String {
+    let r = llm.route.Route(
+        origin: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        credential: "inventory",
+        target: llm.bedrock_target("example.vision"),
+        allows: [Tools, ToolImages, ToolErrors],
+        context: 4096,
+        max_output: 512,
+        gateway: None,
+    )
+    let mut events: List[llm.Event] = list.new()
+    let b = llm.bounds()
+    result
+        .unwrap(llm.bedrock.answer(
+        r.target,
+        200,
+        [("x-amzn-requestid", "r1")],
+        string.as_bytes(RESPONSE),
+        b,
+        None,
+        mut events,
+    ))
+    let mut state = llm.assembler(b)
+    for event in events {
+        result.unwrap(llm.push(mut state, event))
+    }
+    let reply = result.unwrap(llm.finish(take state))
+    let ToolUse = reply.stop else {
+        fail("stop reason")
+    }
+    assert(
+        reply.receipt.id == None
+            && reply.receipt.request_id == Some("r1")
+            && reply.receipt.stop == Some("tool_use"),
+    )
+    assert(
+        list.len(reply.receipt.usage) == 1
+            && reply.receipt.usage[0]
+                == "{\"inputTokens\":21,\"outputTokens\":9,\"totalTokens\":30}",
+    )
+    let mut expected = llm.usage()
+    expected.input = Some(21)
+    expected.output = Some(9)
+    assert(reply.usage == expected)
+    let mut q = llm.request("", 96)
+    list.push(
+        mut q.tools,
+        llm.ToolDef(
+            name: "inspect",
+            description: "Stock",
+            schema: "{\"type\":\"object\"}",
+            strict: false,
+        ),
+    )
+    list.push(mut q.messages, llm.user("Inspect parts"))
+    list.push(mut q.messages, clone(reply.message))
+    let results: List[
+        llm.Block,
+    ] = [
+        ToolResult(llm.Outcome(
+            call_id: "z:1",
+            name: "inspect",
+            text: "{\"count\":2}",
+            images: [llm.Media(mime: "image/png", data: b"\x89PNG")],
+            failed: false,
+        )),
+        ToolResult(llm.Outcome(
+            call_id: "a.2",
+            name: "inspect",
+            text: "missing",
+            images: [],
+            failed: true,
+        )),
+    ]
+    list.push(mut q.messages, llm.Message(role: User, blocks: take results))
+    let wire = result.unwrap(llm.route.prepare(r, q, Whole, None))
+    let SigV4 = wire.auth else {
+        fail("auth")
+    }
+    assert(wire.method == "POST" && wire.target == "/model/example.vision/converse")
+    assert(
+        list.len(wire.headers) == 2
+            && wire.headers[0].0 == "content-type"
+            && wire.headers[1].0 == "accept"
+            && wire.headers[0].1 == "application/json"
+            && wire.headers[1].1 == "application/json",
+    )
+    std.digest.sha256_hex(wire.body)
+}
+
+pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    let mut results = string.new()
+    for _ in 0u64 .. 256 {
+        string.push(mut results, turn())
+    }
+    stdout.write(out, std.digest.sha256_hex(string.as_bytes(results))) ?=> |_| Exit(status: 2u8)
+    stdout.write(out, "\n") ?=> |_| Exit(status: 2u8)
+    Ok(())
+}

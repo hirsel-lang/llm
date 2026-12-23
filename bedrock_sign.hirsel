@@ -1,0 +1,189 @@
+pub type FinalRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: List[std.http_client.Header],
+    body: Bytes
+}
+
+pub type Error = InvalidRequest | Expired | Signing
+
+fn derive(
+    key: Secret[Bytes],
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret[Bytes], SecretError] {
+    secret.derive_hmac_sha256(key, prefix, data, uses)
+}
+
+fn share(key: Secret[Bytes]) -> Secret[Bytes] noalloc {
+    secret.share(key)
+}
+
+fn mac(key: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError] noalloc {
+    secret.hmac_sha256(key, data)
+}
+
+fn signing_error(take e: aws_sigv4.Error) -> Error {
+    Signing
+}
+
+fn canonical_path(target: String) -> Result[String, Error] {
+    let Some(rest) = std.string.strip_prefix(target, "/model/") else {
+        return Error(InvalidRequest)
+    }
+    let Some(segment) = std.string.strip_suffix(rest, "/converse") else {
+        return Error(InvalidRequest)
+    }
+    if string.byte_len(segment) > 6144 {
+        return Error(InvalidRequest)
+    }
+    let mut model = string.new()
+    let span = std.http1.Span(start: 0, end: string.byte_len(segment))
+    if let Error(_) = std.uri.decode_text(string.as_bytes(segment), span, mut model) {
+        return Error(InvalidRequest)
+    }
+    if !valid_model(model) || path(model) != target {
+        return Error(InvalidRequest)
+    }
+    // SigV4 escapes each percent sign in the actual HTTP path again.
+    Ok(path(segment))
+}
+
+fn authority(aws_region: String) -> Result[String, Error] {
+    if aws_region == "" || string.byte_len(aws_region) > 48 {
+        return Error(InvalidRequest)
+    }
+    for c in string.as_bytes(aws_region) {
+        if !(c >= b'a' && c <= b'z') && !int.is_ascii_digit(c) && c != b'-' {
+            return Error(InvalidRequest)
+        }
+    }
+    let mut host = string.from("bedrock-runtime.")
+    string.push(mut host, aws_region)
+    string.push(mut host, ".amazonaws.com")
+    if string.starts_with(aws_region, "cn-") {
+        string.push(mut host, ".cn")
+    }
+    Ok(take host)
+}
+
+fn field(name: String, value: String) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value))))
+}
+
+fn final_headers(
+    input: List[std.http_client.Header],
+    host: String,
+) -> Result[List[std.http_client.Header], Error] {
+    let mut accept = false
+    let mut identity = false
+    let mut json = false
+    let mut found = false
+    for h in input {
+        let Public(value) = h.value else {
+            return Error(InvalidRequest)
+        }
+        if !found && std.string.eq_ignore_case(h.name, "host") && value == string.as_bytes(host) {
+            found = true
+        } else if !json
+            && std.string.eq_ignore_case(h.name, "content-type")
+            && value == b"application/json" {
+            json = true
+        } else if !accept
+            && std.string.eq_ignore_case(h.name, "accept")
+            && value == b"application/json" {
+            accept = true
+        } else if !identity
+            && std.string.eq_ignore_case(h.name, "accept-encoding")
+            && value == b"identity" {
+            identity = true
+        } else {
+            return Error(InvalidRequest)
+        }
+    }
+    if !found || !json {
+        return Error(InvalidRequest)
+    }
+    let mut fields: List[std.http_client.Header] = list.new()
+    if accept {
+        list.push(mut fields, field("accept", "application/json"))
+    }
+    if identity {
+        list.push(mut fields, field("accept-encoding", "identity"))
+    }
+    list.push(mut fields, field("content-type", "application/json"))
+    list.push(mut fields, field("host", host))
+    Ok(take fields)
+}
+
+/// Send once over TLS to exactly the signed host. Never forward a signed request
+/// across redirects. Session and authorization fields must stay out of diagnostics.
+pub fn sign(
+    creds: std.cred.Credentials,
+    now_ms: u64,
+    aws_region: String,
+    take request: FinalRequest,
+) -> Result[FinalRequest, Error] {
+    if creds.expires_ns / 1000000 <= now_ms {
+        return Error(Expired)
+    }
+    if request.method != "POST"
+        || request.query != ""
+        || string.byte_len(creds.session_token) > 16384
+        || string.byte_len(creds.access_key_id) > 128 {
+        return Error(InvalidRequest)
+    }
+    for c in string.as_bytes(creds.session_token) {
+        if c < 33 || c > 126 {
+            return Error(InvalidRequest)
+        }
+    }
+    let uri = canonical_path(request.path)?
+    let mut headers = final_headers(request.headers, authority(aws_region)?)?
+    let mut date: Bytes = list.with_capacity(16)
+    aws_sigv4.write_date(mut date, now_ms) ?=> signing_error
+    list.push(mut headers, std.http_client.Header(name: "x-amz-date", value: Public(take date)))
+    if creds.session_token != "" {
+        list.push(mut headers, field("x-amz-security-token", creds.session_token))
+    }
+    let ops = aws_sigv4.KeyOps(derive: derive, share: share, hmac: mac)
+    let signer = aws_sigv4.open(
+        now_ms,
+        secret.share(creds.secret),
+        clone(aws_region),
+        "bedrock",
+        take ops,
+    )
+        ?=> signing_error
+    let r = aws_sigv4.Request(
+        method: clone(request.method),
+        uri: take uri,
+        query: "",
+        headers: take headers,
+        payload: Sha256(sha256.hash(request.body)),
+    )
+    let mut auth: Bytes = list.with_capacity(1024)
+    let mut scratch: Bytes = list.with_capacity(
+        1024 + string.byte_len(r.uri) + string.byte_len(creds.session_token),
+    )
+    aws_sigv4.authorize(
+        aws_sigv4.share_keys(signer),
+        mut auth,
+        mut scratch,
+        now_ms,
+        now_ms,
+        creds.access_key_id,
+        r,
+    )
+        ?=> signing_error
+    let aws_sigv4.Request(method: _, uri: _, query: _, headers: take fields, payload: _) = take r
+    let mut signed = take request
+    signed.headers = take fields
+    list.push(
+        mut signed.headers,
+        std.http_client.Header(name: "authorization", value: Public(take auth)),
+    )
+    Ok(take signed)
+}

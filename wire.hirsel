@@ -3,6 +3,7 @@ pub opaque type Decoder: send =
     | ResponsesDecoder(openai_responses.Decoder)
     | ChatDecoder(openai_chat.Decoder)
     | GeminiDecoder(gemini.Decoder)
+    | BedrockBuffered
 
 pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
     match t.api {
@@ -10,6 +11,7 @@ pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, 
         OpenAiResponses => openai_responses.build(t, r, mode),
         OpenAiChat => openai_chat.build(t, r, mode),
         Gemini => gemini.build(t, r, mode),
+        Bedrock => bedrock.build(t, r, mode),
     }
 }
 
@@ -19,6 +21,7 @@ pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
         OpenAiResponses => ResponsesDecoder(openai_responses.decoder(t, b)),
         OpenAiChat => ChatDecoder(openai_chat.decoder(t, b)),
         Gemini => GeminiDecoder(gemini.decoder(t, b)),
+        Bedrock => BedrockBuffered,
     }
 }
 
@@ -28,6 +31,7 @@ pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[()
         ResponsesDecoder(mut state) => openai_responses.feed(mut state, input, mut out),
         ChatDecoder(mut state) => openai_chat.feed(mut state, input, mut out),
         GeminiDecoder(mut state) => gemini.feed(mut state, input, mut out),
+        BedrockBuffered => Error(Invalid("ConverseStream is unsupported")),
     }
 }
 
@@ -37,6 +41,7 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
         ResponsesDecoder(mut state) => openai_responses.finish(mut state, mut out),
         ChatDecoder(mut state) => openai_chat.finish(mut state, mut out),
         GeminiDecoder(mut state) => gemini.finish(mut state, mut out),
+        BedrockBuffered => Error(Invalid("ConverseStream is unsupported")),
     }
 }
 
@@ -49,6 +54,7 @@ pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
         ResponsesDecoder(mut state) => openai_responses.release(mut state, mut out),
         ChatDecoder(mut state) => openai_chat.release(mut state, mut out),
         GeminiDecoder(mut state) => gemini.release(mut state, mut out),
+        BedrockBuffered => (),
     }
 }
 
@@ -65,6 +71,7 @@ pub fn whole(
         OpenAiResponses => openai_responses.whole(t, body, b, mut out),
         OpenAiChat => openai_chat.whole(t, body, b, mut out),
         Gemini => gemini.whole(t, body, b, mut out),
+        Bedrock => bedrock.whole(t, body, b, mut out),
     }
 }
 
@@ -90,5 +97,6 @@ pub fn classify_at(
         OpenAiResponses => openai_responses.classify(status, headers, body, wall_ms),
         OpenAiChat => openai_chat.classify(status, headers, body, wall_ms),
         Gemini => gemini.classify(status, headers, body, wall_ms),
+        Bedrock => bedrock.classify(status, headers, body, wall_ms),
     }
 }

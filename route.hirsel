@@ -237,7 +237,7 @@ pub fn check(r: Route, q: llm.Request, input_tokens: Option[u64]) -> Result[(), 
         return Error(Lacks(take lacking))
     }
     if let Error(take refusal) = strict.check_tools(r.target.api, q.tools) {
-        if r.target.api == Gemini {
+        if r.target.api == Gemini || r.target.api == Bedrock {
             return Error(Rejected(Unsupported(StrictTools)))
         }
         let (take name, take found) = take refusal

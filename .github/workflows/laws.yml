@@ -25,6 +25,14 @@ jobs:
       tests: |
         . --grant Tasks
       required: |
+        hirsel.ai/llm@2/bedrock_laws/call_kinds_and_stop_reasons
+        hirsel.ai/llm@2/bedrock_laws/delivery_classification
+        hirsel.ai/llm@2/bedrock_laws/failures_are_terminal_and_bounded
+        hirsel.ai/llm@2/bedrock_laws/final_bytes_and_regional_scope
+        hirsel.ai/llm@2/bedrock_laws/ordered_tool_images_and_errors
+        hirsel.ai/llm@2/bedrock_laws/reply_receipt_and_replay
+        hirsel.ai/llm@2/bedrock_laws/request_id_budget_and_failed_usage
+        hirsel.ai/llm@2/live_laws/sigv4_requires_signing
         hirsel.ai/llm@2/live_laws/plaintext_protected_header_sends_nothing
         hirsel.ai/llm@2/live_laws/protected_header_cannot_cross_its_destination
         hirsel.ai/llm@2/live_laws/cancelled_reader_releases_connection
@@ -104,7 +112,7 @@ jobs:
         hirsel.ai/llm@2/live_laws/an_embeddings_call_leaves_one_receipt
         hirsel.ai/llm@2/sap_strict_laws/a_types_strict_schema_is_what_the_provider_takes
         hirsel.ai/llm@2/sap_strict_laws/what_strict_mode_cannot_hold_is_refused_with_its_place
-      floors: '{". --grant Tasks": 79}'
+      floors: '{". --grant Tasks": 87}'
 
   consumer:
     runs-on: ubuntu-24.04
@@ -116,7 +124,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: f794c1f370ba976207234a6e95562ea77c0fc986
+          ref: 7819296f3216c32db6ee078207a10bf112adfa71
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f

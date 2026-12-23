@@ -1,0 +1,482 @@
+const ARN: String = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/sample:1"
+
+const HOST: String = "bedrock-runtime.us-east-1.amazonaws.com"
+
+const TARGET: String =
+    "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fsample%3A1/converse"
+
+const NOW: u64 = 1704067200000
+
+fn direct() -> route.Route {
+    route.Route(
+        origin: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        credential: "inventory",
+        target: llm.bedrock_target(ARN),
+        allows: [Tools, ToolImages, ToolErrors, Replay],
+        context: 4096,
+        max_output: 512,
+        gateway: None,
+    )
+}
+
+fn prompt() -> llm.Request {
+    let mut q = llm.request("", 64)
+    list.push(mut q.messages, llm.user("Hello"))
+    take q
+}
+
+fn final_request() -> bedrock.FinalRequest {
+    let wire = result.unwrap(route.prepare(direct(), prompt(), Whole, None))
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [std.http_client.Header(name: "Host", value: Public(clone(string.as_bytes(HOST))))]
+    for (name, value) in wire.headers {
+        list.push(
+            mut headers,
+            std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value)))),
+        )
+    }
+    bedrock.FinalRequest(
+        method: clone(wire.method),
+        path: clone(wire.target),
+        query: "",
+        headers: take headers,
+        body: clone(wire.body),
+    )
+}
+
+fn credentials() -> std.cred.Credentials {
+    let key = result.unwrap(secret.seal(string.into_bytes("testKey"), "kdf"))
+    std.cred.from_secret("EXAMPLE", take key, "sampleToken")
+}
+
+@test
+fn final_bytes_and_regional_scope() -> Result[(), String] {
+    let mut c = credentials()
+    let req = final_request()
+    let Ok(signed) = bedrock.sign(c, NOW, "us-east-1", final_request()) else {
+        return Error("sign")
+    }
+    if signed.method != "POST"
+        || signed.path != TARGET
+        || signed.query != ""
+        || signed.body != req.body
+        || list.len(signed.headers) != 6 {
+        return Error("changed request")
+    }
+    let h = view signed.headers[5]
+    let Public(auth) = h.value else {
+        return Error("authorization")
+    }
+    if h.name != "authorization"
+        || std.digest.sha256_hex(auth)
+            != "11f4449febbd6933a302f343de3e3bcdd87382236f9edf0fc5dbc9422a7f9116" {
+        return Error("signature mismatch")
+    }
+    let Error(InvalidRequest) = bedrock.sign(c, NOW, "us-west-2", final_request()) else {
+        return Error("different region")
+    }
+    let mut duplicate = final_request()
+    list.push(
+        mut duplicate.headers,
+        std.http_client.Header(name: "host", value: Public(b"another.test")),
+    )
+    let Error(InvalidRequest) = bedrock.sign(c, NOW, "us-east-1", take duplicate) else {
+        return Error("second host")
+    }
+    let mut redirected = final_request()
+    redirected.path = "/model/../converse"
+    let Error(InvalidRequest) = bedrock.sign(c, NOW, "us-east-1", take redirected) else {
+        return Error("changed path")
+    }
+    c.expires_ns = NOW * 1000000
+    let Error(Expired) = bedrock.sign(c, NOW, "us-east-1", final_request()) else {
+        return Error("expiry")
+    }
+    Ok(())
+}
+
+fn tool_turn() -> llm.Request {
+    let mut q = prompt()
+    list.push(
+        mut q.tools,
+        llm.ToolDef(
+            name: "inspect",
+            description: "Stock",
+            schema: "{\"type\":\"object\"}",
+            strict: false,
+        ),
+    )
+    let asks: List[
+        llm.Block,
+    ] = [
+        ToolCall(llm.Call(
+            id: "z",
+            name: "inspect",
+            args: "{\"n\":2}",
+            seal: None,
+            synthetic: false,
+        )),
+        ToolCall(llm.Call(id: "a", name: "inspect", args: "{}", seal: None, synthetic: false)),
+    ]
+    list.push(mut q.messages, llm.Message(role: Assistant, blocks: take asks))
+    let results: List[
+        llm.Block,
+    ] = [
+        ToolResult(llm.Outcome(
+            call_id: "z",
+            name: "inspect",
+            text: "{\"count\":2}",
+            images: [llm.Media(mime: "image/jpeg", data: b"\xff\xd8\xff")],
+            failed: false,
+        )),
+        ToolResult(llm.Outcome(
+            call_id: "a",
+            name: "inspect",
+            text: "not found",
+            images: [llm.Media(mime: "image/png", data: b"\x89PNG")],
+            failed: true,
+        )),
+    ]
+    list.push(mut q.messages, llm.Message(role: User, blocks: take results))
+    take q
+}
+
+@test
+fn ordered_tool_images_and_errors() -> Result[(), String] {
+    let mut r = direct()
+    let q = tool_turn()
+    let Ok(wire) = route.prepare(r, q, Whole, None) else {
+        return Error("tool request")
+    }
+    let SigV4 = wire.auth else {
+        return Error("auth")
+    }
+    let reference =
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"Hello\"}]},{\"role\":\"assistant\",\"content\":[{\"toolUse\":{\"toolUseId\":\"z\",\"name\":\"inspect\",\"input\":{\"n\":2}}},{\"toolUse\":{\"toolUseId\":\"a\",\"name\":\"inspect\",\"input\":{}}}]},{\"role\":\"user\",\"content\":[{\"toolResult\":{\"toolUseId\":\"z\",\"status\":\"success\",\"content\":[{\"json\":{\"count\":2}},{\"image\":{\"format\":\"jpeg\",\"source\":{\"bytes\":\"/9j/\"}}}]}},{\"toolResult\":{\"toolUseId\":\"a\",\"status\":\"error\",\"content\":[{\"text\":\"not found\"},{\"image\":{\"format\":\"png\",\"source\":{\"bytes\":\"iVBORw==\"}}}]}}]}],\"toolConfig\":{\"tools\":[{\"toolSpec\":{\"name\":\"inspect\",\"description\":\"Stock\",\"inputSchema\":{\"json\":{\"type\":\"object\"}}}}]},\"inferenceConfig\":{\"maxTokens\":64}}"
+    if wire.body != string.as_bytes(reference) {
+        return Error("Converse tool content")
+    }
+    let Error(Rejected(Invalid(msg))) = route.prepare(r, q, Stream, None) else {
+        return Error("stream accepted")
+    }
+    if msg != "ConverseStream is unsupported" {
+        return Error("stream reason")
+    }
+    r.allows = [Tools]
+    let Error(Lacks(missing)) = route.prepare(r, q, Whole, None) else {
+        return Error("route lost images")
+    }
+    if list.len(missing) != 2
+        || missing[0].need != ToolImages
+        || missing[0].at != Message(2)
+        || missing[1].need != ToolErrors {
+        return Error("missing route needs")
+    }
+    r = direct()
+    r.gateway = Some(route.Gateway(provider: "proxy", session: None))
+    let Error(Rejected(Invalid(_))) = route.prepare(r, q, Whole, None) else {
+        return Error("gateway")
+    }
+    Ok(())
+}
+
+const ANSWER: String =
+    "{\"id\":\"reply\",\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"reasoningContent\":{\"redactedContent\":\"AQID\"}},{\"reasoningContent\":{\"reasoningText\":{\"text\":\"look\",\"signature\":\"signed\"}}},{\"text\":\"Ready\"},{\"toolUse\":{\"name\":\"inspect\",\"toolUseId\":\"z\",\"input\":{\"n\":2}}},{\"toolUse\":{\"name\":\"inspect\",\"toolUseId\":\"a\",\"input\":{}}}]}},\"stopReason\":\"tool_use\",\"usage\":{\"inputTokens\":8,\"outputTokens\":6,\"cacheReadInputTokens\":2,\"cacheWriteInputTokens\":1,\"totalTokens\":17}}"
+
+fn assembled(events: List[llm.Event]) -> Result[llm.Reply, String] {
+    let mut state = llm.assembler(llm.bounds())
+    for event in events {
+        if let Error(_) = llm.push(mut state, event) {
+            return Error("assemble")
+        }
+    }
+    let Ok(take reply) = llm.finish(take state) else {
+        return Error("finish")
+    }
+    Ok(take reply)
+}
+
+@test
+fn reply_receipt_and_replay() -> Result[(), String] {
+    let mut r = direct()
+    let mut events: List[llm.Event] = list.new()
+    let headers: List[
+        (String, String),
+    ] = [("X-Amzn-RequestId", "request"), ("x-amzn-requestid", "request")]
+    let Ok(
+        _,
+    ) = bedrock.answer(
+        r.target,
+        200,
+        headers,
+        string.as_bytes(ANSWER),
+        llm.bounds(),
+        None,
+        mut events,
+    ) else {
+        return Error("reply")
+    }
+    let reply = assembled(events)?
+    if reply.receipt.id != Some("reply")
+        || reply.receipt.request_id != Some("request")
+        || reply.receipt.stop != Some("tool_use")
+        || list.len(reply.receipt.usage) != 1
+        || reply.receipt.usage[0]
+            != "{\"inputTokens\":8,\"outputTokens\":6,\"cacheReadInputTokens\":2,\"cacheWriteInputTokens\":1,\"totalTokens\":17}"
+        || reply.usage.input != Some(8)
+        || reply.usage.output != Some(6)
+        || reply.usage.cache_read != Some(2)
+        || reply.usage.cache_write != Some(1) {
+        return Error("receipt or counts")
+    }
+    let ToolUse = reply.stop else {
+        return Error("stop")
+    }
+    let blocks = view reply.message.blocks
+    if list.len(blocks) != 5 {
+        return Error("order")
+    }
+    let Text(value) = blocks[2] else {
+        return Error("text")
+    }
+    let ToolCall(first) = blocks[3] else {
+        return Error("first")
+    }
+    let ToolCall(second) = blocks[4] else {
+        return Error("second")
+    }
+    if value != "Ready"
+        || first.id != "z"
+        || first.args != "{\"n\":2}"
+        || second.id != "a"
+        || second.args != "{}" {
+        return Error("call order")
+    }
+    let mut q = tool_turn()
+    q.messages[1] = clone(reply.message)
+    let Ok(wire) = route.prepare(r, q, Whole, None) else {
+        return Error("replay")
+    }
+    let Some(body) = string.view_utf8(wire.body) else {
+        return Error("body")
+    }
+    if !string.contains(
+        body,
+        "{\"reasoningContent\":{\"redactedContent\":\"AQID\"}},{\"reasoningContent\":{\"reasoningText\":{\"text\":\"look\",\"signature\":\"signed\"}}}",
+    ) {
+        return Error("lost reasoning")
+    }
+    r.target.model = "different"
+    let Error(Rejected(Unsupported(Replay))) = route.prepare(r, q, Whole, None) else {
+        return Error("wrong model")
+    }
+    Ok(())
+}
+
+fn failure(status: u16, body: Bytes, b: llm.Bounds) -> Result[llm.Error, String] {
+    let mut events: List[llm.Event] = list.new()
+    let headers: List[(String, String)] = [("X-AMZN-REQUESTID", "one"), ("x-amzn-requestid", "two")]
+    let Error(
+        take issue,
+    ) = bedrock.answer(direct().target, status, headers, body, b, None, mut events) else {
+        return Error("bad answer accepted")
+    }
+    let n = list.len(events)
+    if n == 0 || n > 2 {
+        return Error("failed reply exposed blocks")
+    }
+    if n == 2 {
+        let Usage(_) = events[0] else {
+            return Error("expected usage first")
+        }
+    }
+    let Receipt(value) = events[n - 1] else {
+        return Error("missing receipt")
+    }
+    if value.request_id != None {
+        return Error("conflicting IDs")
+    }
+    Ok(take issue)
+}
+
+@test
+fn failures_are_terminal_and_bounded() -> Result[(), String] {
+    let bytes_in = string.as_bytes(ANSWER)
+    let b = llm.bounds()
+    for end in 0u64 .. list.len(bytes_in) {
+        let _ = failure(200, list.slice(bytes_in, 0, end), b)?
+    }
+    let Invalid(
+        name,
+    ) = failure(
+        200,
+        b"{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"futurePart\":{}}]}},\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":0,\"outputTokens\":1,\"totalTokens\":1}}",
+        b,
+    )? else {
+        return Error("unrecognized block")
+    }
+    if !string.contains(name, "futurePart") {
+        return Error("missing block kind")
+    }
+    let _ = failure(200, b"{\"error\":{\"message\":\"failed\"}}", b)?
+    let _ = failure(200, b"{\"id\":\"a\",\"id\":\"b\"}", b)?
+    let Provider(500, _, Never) = failure(500, bytes_in, b)? else {
+        return Error("error status")
+    }
+    let mut cap = b
+    cap.response_bytes = list.len(bytes_in) - 1
+    let TooLarge(ResponseBytes) = failure(200, bytes_in, cap)? else {
+        return Error("body cap")
+    }
+    cap = b
+    cap.blocks = 4
+    let TooLarge(Blocks) = failure(200, bytes_in, cap)? else {
+        return Error("blocks")
+    }
+    cap = b
+    cap.args_bytes = 6
+    let TooLarge(ArgsBytes) = failure(200, bytes_in, cap)? else {
+        return Error("args")
+    }
+    cap = b
+    cap.text_bytes = 4
+    let TooLarge(TextBytes) = failure(200, bytes_in, cap)? else {
+        return Error("text cap")
+    }
+    cap = b
+    cap.error_bytes = 5
+    let TooLarge(ErrorBytes) = failure(403, bytes_in, cap)? else {
+        return Error("error cap")
+    }
+    Ok(())
+}
+
+@test
+fn delivery_classification() -> Result[(), String] {
+    let headers: List[(String, String)] = [("Retry-After", "1.25")]
+    let RateLimited(After(1250)) = wire.classify(Bedrock, 429, headers, b"") else {
+        return Error("throttle")
+    }
+    let Overloaded(After(1250)) = wire.classify(Bedrock, 503, headers, b"") else {
+        return Error("overload")
+    }
+    let Auth(403) = wire.classify(Bedrock, 403, headers, b"") else {
+        return Error("permission")
+    }
+    for status in [302u16, 408u16, 424u16, 500u16, 502u16, 504u16] {
+        let issue = wire.classify(Bedrock, status, headers, b"")
+        if policy.retryable(issue) || policy.falls_through(issue) {
+            return Error("uncertain delivery")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn call_kinds_and_stop_reasons() -> Result[(), String] {
+    let t = llm.bedrock_target("example")
+    let mut events: List[llm.Event] = list.new()
+    let prefix =
+        "{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"toolUse\":{\"name\":\"inspect\",\"toolUseId\":\"a.b:1\",\"input\":{}"
+    let suffix =
+        "}}]}},\"stopReason\":\"tool_use\",\"usage\":{\"inputTokens\":2,\"outputTokens\":3,\"totalTokens\":5}}"
+    let value = "\(prefix)\(suffix)"
+    let Ok(_) = wire.whole(t, string.as_bytes(value), llm.bounds(), mut events) else {
+        return Error("call ID")
+    }
+    let reply = assembled(events)?
+    let ToolCall(call) = reply.message.blocks[0] else {
+        return Error("call")
+    }
+    if call.id != "a.b:1" {
+        return Error("call ID changed")
+    }
+    let remote = "\(prefix),\"type\":\"server_tool_use\"\(suffix)"
+    let Invalid(_) = failure(200, string.as_bytes(remote), llm.bounds())? else {
+        return Error("server call")
+    }
+    for raw in [
+        "end_turn",
+        "stop_sequence",
+        "guardrail_intervened",
+        "content_filtered",
+        "max_tokens",
+        "model_context_window_exceeded",
+        "other",
+    ] {
+        let body = "{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"ok\"}]}},\"stopReason\":\"\(raw)\",\"usage\":{\"inputTokens\":2,\"outputTokens\":3,\"cacheWriteInputTokens\":5,\"cacheDetails\":[{\"ttl\":\"1h\",\"inputTokens\":3},{\"ttl\":\"5m\",\"inputTokens\":2}],\"totalTokens\":10}}"
+        list.clear(mut events)
+        let Ok(_) = wire.whole(t, string.as_bytes(body), llm.bounds(), mut events) else {
+            return Error("stop")
+        }
+        let answer = assembled(events)?
+        if answer.receipt.stop != Some(clone(raw)) || answer.usage.cache_write_long != Some(3) {
+            return Error("raw result")
+        }
+        let good = match answer.stop {
+            Stop => raw == "end_turn" || raw == "stop_sequence",
+            Filtered => raw == "guardrail_intervened" || raw == "content_filtered",
+            Length => raw == "max_tokens" || raw == "model_context_window_exceeded",
+            Other(name) => name == "other" && raw == "other",
+            _ => false,
+        }
+        if !good {
+            return Error("stop classification")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn request_id_budget_and_failed_usage() -> Result[(), String] {
+    let headers: List[(String, String)] = [("X-Amzn-RequestID", "id-1")]
+    let mut events: List[llm.Event] = list.new()
+    let mut cap = llm.bounds()
+    cap.text_bytes = 3
+    let Error(
+        TooLarge(TextBytes),
+    ) = bedrock.answer(direct().target, 200, headers, b"{}", cap, None, mut events) else {
+        return Error("header limit")
+    }
+    if list.len(events) != 1 {
+        return Error("over-limit receipt count")
+    }
+    let Receipt(empty) = events[0] else {
+        return Error("over-limit receipt")
+    }
+    if empty.request_id != None {
+        return Error("over-limit header")
+    }
+    list.clear(mut events)
+    let Error(
+        Provider(500, _, Never),
+    ) = bedrock.answer(
+        direct().target,
+        500,
+        headers,
+        string.as_bytes(ANSWER),
+        llm.bounds(),
+        None,
+        mut events,
+    ) else {
+        return Error("failed answer")
+    }
+    if list.len(events) != 2 {
+        return Error("failed reply events")
+    }
+    let Usage(counts) = events[0] else {
+        return Error("missing usage")
+    }
+    let Receipt(cost) = events[1] else {
+        return Error("missing receipt")
+    }
+    if cost.id != Some("reply")
+        || cost.request_id != Some("id-1")
+        || cost.stop != Some("tool_use")
+        || counts.output != Some(6)
+        || list.len(cost.usage) != 1 {
+        return Error("failed attempt cost")
+    }
+    Ok(())
+}

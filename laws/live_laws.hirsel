@@ -885,3 +885,33 @@ fn an_embeddings_call_leaves_one_receipt(tasks: Tasks) -> Result[(), String] wai
     let _ = std.task.cancel_join(take sim)
     Ok(())
 }
+
+@test
+fn sigv4_requires_signing(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, take manual) = provide.clock(0, 0)
+    let (net, take port) = provide.net(bytes 65536)
+    let owner = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
+    let endpoint = result
+        .unwrap(std.http_client.endpoint(std.http_client.handle(owner), "https://llm.test"))
+    let w = result.unwrap(wire.build(llm.bedrock_target("example"), prompt(), Whole))
+    let mut found: Option[String] = None
+    let response = live.exchange(
+        endpoint,
+        None,
+        w,
+        llm.bounds(),
+        0,
+        mut found,
+        scoped fn(data: Bytes) -> Result[live.Control, llm.Error] waits {
+            Ok(Continue)
+        },
+    )
+    let Error(Invalid(message)) = response else {
+        return Error("unsigned request")
+    }
+    if message != "SigV4 requires Bedrock signing" || found != None {
+        return Error("signing refusal")
+    }
+    Ok(())
+}

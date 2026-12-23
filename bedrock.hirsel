@@ -1,0 +1,311 @@
+fn identifier(s: String, call_id: bool) -> bool {
+    if s == "" || string.byte_len(s) > 64 {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_alpha(c)
+            && !int.is_ascii_digit(c)
+            && c != b'_'
+            && c != b'-'
+            && !(call_id && (c == b'.' || c == b':')) {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_model(model: String) -> bool {
+    if model == "" || model == "." || model == ".." || string.byte_len(model) > 2048 {
+        return false
+    }
+    for c in string.as_bytes(model) {
+        if !int.is_ascii_alpha(c) && !int.is_ascii_digit(c) && !list.contains(b".-_:/", c) {
+            return false
+        }
+    }
+    true
+}
+
+fn path(model: String) -> String {
+    let mut out = string.from("/model/")
+    std.uri.encode(mut out, string.as_bytes(model), Unreserved)
+    string.push(mut out, "/converse")
+    take out
+}
+
+fn redaction(token: String) -> bool {
+    let mut data: Bytes = list.new()
+    token != "" && std.base64.decode(mut data, string.as_bytes(token))
+}
+
+fn admit(t: llm.Target, q: llm.Request) -> Result[(), llm.Error] {
+    if t.api != Bedrock || t.base_path != "" || !valid_model(t.model) {
+        return Error(Invalid("invalid Converse target"))
+    }
+    let SigV4 = t.auth else {
+        return Error(Invalid("Converse requires SigV4"))
+    }
+    request_json.validate(
+        t,
+        q,
+        scoped fn(name: String) -> bool {
+            true
+        },
+    )?
+    if list.len(q.cache.marks) != 0 {
+        return Error(Unsupported(CacheMarks))
+    }
+    if let Some(_) = q.cache.key {
+        return Error(Unsupported(CacheKey))
+    }
+    if let Some(_) = q.cache.handle {
+        return Error(Unsupported(CacheHandle))
+    }
+    match q.reasoning {
+        Off => (),
+        Budget(_) => return Error(Unsupported(ReasoningBudget)),
+        Effort(_) => return Error(Unsupported(ReasoningEffort)),
+    }
+    if let Some(temp) = q.temperature {
+        if float.lt(1.0, temp) {
+            return Error(Invalid("temperature exceeds one"))
+        }
+    }
+    if q.max_output > 2147483647 || list.len(q.stop) > 2500 {
+        return Error(Invalid("Converse inference or tool limit"))
+    }
+    for stop in q.stop {
+        if stop == "" {
+            return Error(Invalid("empty stop sequence"))
+        }
+    }
+    if let Forbidden = q.choice {
+        if list.len(q.tools) != 0 {
+            return Error(Invalid("cannot forbid declared Converse tools"))
+        }
+    }
+    for tool in q.tools {
+        if !identifier(tool.name, false) {
+            return Error(Invalid("invalid tool name"))
+        }
+    }
+    if list.len(q.messages) == 0 || q.messages[0].role != User {
+        return Error(Invalid("Converse requires a user message first"))
+    }
+    let mut pending: List[String] = list.new()
+    let mut next = 0u64
+    for m in q.messages {
+        if m.role == Assistant && next < list.len(pending) {
+            return Error(Invalid("missing tool results"))
+        }
+        for block in m.blocks {
+            match block {
+                Thinking(item) => {
+                    let Some(seal) = item.seal else {
+                        return Error(Unsupported(Replay))
+                    }
+                    if seal.token == ""
+                        || item.item_id != None
+                        || list.len(item.summary) != 0
+                        || item.redacted && (item.text != "" || !redaction(seal.token)) {
+                        return Error(Unsupported(Replay))
+                    }
+                },
+                ToolCall(call) => {
+                    if !identifier(call.id, true)
+                        || !identifier(call.name, false)
+                        || !request_json.checked_json(call.args, true) {
+                        return Error(Invalid("invalid Converse tool call"))
+                    }
+                    if let Some(_) = call.seal {
+                        return Error(Unsupported(Replay))
+                    }
+                    if call.synthetic {
+                        return Error(Unsupported(Replay))
+                    }
+                    list.push(mut pending, clone(call.id))
+                },
+                ToolResult(result) => {
+                    if next >= list.len(pending) || pending[next] != result.call_id {
+                        return Error(Invalid("tool results out of order"))
+                    }
+                    next += 1
+                    if result.text == "" && list.len(result.images) == 0 {
+                        return Error(Invalid("empty tool result"))
+                    }
+                    if list.len(result.images) != 0 && !t.chat.tool_images {
+                        return Error(Unsupported(Images))
+                    }
+                    if result.failed && !t.chat.tool_errors {
+                        return Error(Invalid("tool errors not allowed"))
+                    }
+                },
+                Refusal(_) | SignedText(_, _) => return Error(Unsupported(Replay)),
+                _ => (),
+            }
+        }
+    }
+    if next != list.len(pending) {
+        return Error(Invalid("missing tool results"))
+    }
+    Ok(())
+}
+
+fn comma(mut out: String, index: u64) {
+    if index != 0 {
+        string.push(mut out, ",")
+    }
+}
+
+fn image(mut out: String, media: llm.Media) {
+    let format = option.unwrap(std.string.strip_prefix(media.mime, "image/"))
+    string.push(mut out, "{\"image\":{\"format\":")
+    std.json.push_quoted(mut out, format)
+    string.push(mut out, ",\"source\":{\"bytes\":\"")
+    std.base64.encode(mut out, media.data)
+    string.push(mut out, "\"}}}")
+}
+
+fn result_block(mut out: String, value: llm.Outcome) {
+    string.push(mut out, "{\"toolResult\":{\"toolUseId\":")
+    std.json.push_quoted(mut out, value.call_id)
+    string.push(mut out, ",\"status\":")
+    std.json.push_quoted(
+        mut out,
+        if value.failed {
+            "error"
+        } else {
+            "success"
+        },
+    )
+    string.push(mut out, ",\"content\":[")
+    if value.text != "" {
+        if request_json.checked_json(value.text, true) {
+            string.push(mut out, "{\"json\":")
+            string.push(mut out, value.text)
+        } else {
+            string.push(mut out, "{\"text\":")
+            std.json.push_quoted(mut out, value.text)
+        }
+        string.push(mut out, "}")
+    }
+    for i in 0u64 .. list.len(value.images) {
+        if i != 0 || value.text != "" {
+            string.push(mut out, ",")
+        }
+        image(mut out, value.images[i])
+    }
+    string.push(mut out, "]}}")
+}
+
+fn content(mut out: String, block: llm.Block) {
+    match block {
+        Text(value) => {
+            string.push(mut out, "{\"text\":")
+            std.json.push_quoted(mut out, value)
+            string.push(mut out, "}")
+        },
+        Image(media) => image(mut out, media),
+        ToolCall(call) => {
+            string.push(mut out, "{\"toolUse\":{\"toolUseId\":")
+            std.json.push_quoted(mut out, call.id)
+            string.push(mut out, ",\"name\":")
+            std.json.push_quoted(mut out, call.name)
+            string.push(mut out, ",\"input\":")
+            string.push(mut out, call.args)
+            string.push(mut out, "}}")
+        },
+        ToolResult(value) => result_block(mut out, value),
+        Thinking(item) => {
+            let Some(seal) = item.seal else {
+                fail("validated replay")
+            }
+            string.push(mut out, "{\"reasoningContent\":{")
+            if item.redacted {
+                string.push(mut out, "\"redactedContent\":")
+                std.json.push_quoted(mut out, seal.token)
+            } else {
+                string.push(mut out, "\"reasoningText\":{\"text\":")
+                std.json.push_quoted(mut out, item.text)
+                string.push(mut out, ",\"signature\":")
+                std.json.push_quoted(mut out, seal.token)
+                string.push(mut out, "}")
+            }
+            string.push(mut out, "}}")
+        },
+        _ => fail("validated Converse block"),
+    }
+}
+
+fn tools(mut out: String, q: llm.Request) {
+    string.push(mut out, ",\"toolConfig\":{\"tools\":[")
+    for i in 0u64 .. list.len(q.tools) {
+        let tool = view q.tools[i]
+        comma(mut out, i)
+        string.push(mut out, "{\"toolSpec\":{\"name\":")
+        std.json.push_quoted(mut out, tool.name)
+        if tool.description != "" {
+            string.push(mut out, ",\"description\":")
+            std.json.push_quoted(mut out, tool.description)
+        }
+        string.push(mut out, ",\"inputSchema\":{\"json\":")
+        string.push(mut out, tool.schema)
+        string.push(mut out, "}}}")
+    }
+    string.push(mut out, "]")
+    match q.choice {
+        Required => string.push(mut out, ",\"toolChoice\":{\"any\":{}}"),
+        Named(name) => {
+            string.push(mut out, ",\"toolChoice\":{\"tool\":{\"name\":")
+            std.json.push_quoted(mut out, name)
+            string.push(mut out, "}}")
+        },
+        _ => (),
+    }
+    string.push(mut out, "}")
+}
+
+pub fn build(t: llm.Target, q: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
+    if mode == Stream {
+        return Error(Invalid("ConverseStream is unsupported"))
+    }
+    admit(t, q)?
+    let mut out = string.from("{\"messages\":[")
+    for i in 0u64 .. list.len(q.messages) {
+        let m = view q.messages[i]
+        comma(mut out, i)
+        string.push(mut out, "{\"role\":")
+        std.json.push_quoted(mut out, request_json.role(m.role))
+        string.push(mut out, ",\"content\":[")
+        for j in 0u64 .. list.len(m.blocks) {
+            comma(mut out, j)
+            content(mut out, m.blocks[j])
+        }
+        string.push(mut out, "]}")
+    }
+    string.push(mut out, "]")
+    if q.system != "" {
+        string.push(mut out, ",\"system\":[{\"text\":")
+        std.json.push_quoted(mut out, q.system)
+        string.push(mut out, "}]")
+    }
+    if list.len(q.tools) != 0 {
+        tools(mut out, q)
+    }
+    string.push(mut out, ",\"inferenceConfig\":{\"maxTokens\":")
+    std.string.push_uint(mut out, q.max_output, 10, 0, '0')
+    if let Some(temp) = q.temperature {
+        string.push(mut out, ",\"temperature\":")
+        std.json.push_json_f64(mut out, temp)
+    }
+    if list.len(q.stop) != 0 {
+        string.push(mut out, ",\"stopSequences\":[")
+        for i in 0u64 .. list.len(q.stop) {
+            comma(mut out, i)
+            std.json.push_quoted(mut out, q.stop[i])
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, "}}")
+    request_json.wire(t, path(t.model), mode, take out)
+}

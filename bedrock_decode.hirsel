@@ -1,0 +1,356 @@
+fn reason(raw: String) -> llm.StopReason {
+    match string.from(raw) {
+        "end_turn" | "stop_sequence" => Stop,
+        "max_tokens" | "model_context_window_exceeded" => Length,
+        "tool_use" => ToolUse,
+        "guardrail_intervened" | "content_filtered" => Filtered,
+        _ => Other(clone(raw)),
+    }
+}
+
+fn count(doc: std.json.Json, key: String) -> Result[Option[u64], llm.Error] {
+    let Obj(fields) = doc else {
+        return Error(Parse(0))
+    }
+    let Some(value) = std.json.find(fields, key) else {
+        return Ok(None)
+    }
+    let Some(n) = std.json.as_u64(value) else {
+        return Error(Parse(0))
+    }
+    Ok(Some(n))
+}
+
+fn usage(doc: std.json.Json) -> Result[llm.Usage, llm.Error] {
+    let mut result = llm.usage()
+    result.input = count(doc, "inputTokens")?
+    result.output = count(doc, "outputTokens")?
+    result.cache_read = count(doc, "cacheReadInputTokens")?
+    result.cache_write = count(doc, "cacheWriteInputTokens")?
+    let Some(_) = count(doc, "totalTokens")? else {
+        return Error(Parse(0))
+    }
+    if let Some(details) = response_json.field(doc, "cacheDetails") {
+        let Arr(rows) = details else {
+            return Error(Parse(0))
+        }
+        let mut short: Option[u64] = None
+        for row in rows {
+            let Some(n) = count(row, "inputTokens")? else {
+                return Error(Parse(0))
+            }
+            let ttl = response_json.text_required(row, "ttl", 0)?
+            if ttl == "1h" && result.cache_write_long == None {
+                result.cache_write_long = Some(n)
+            } else if ttl == "5m" && short == None {
+                short = Some(n)
+            } else {
+                return Error(Parse(0))
+            }
+        }
+        let writes = response_json.zero_default(result.cache_write)
+        let long = response_json.zero_default(result.cache_write_long)
+        if long > writes || response_json.zero_default(short) > writes - long {
+            return Error(Parse(0))
+        }
+    }
+    if result.input == None || result.output == None {
+        return Error(Parse(0))
+    }
+    Ok(result)
+}
+
+fn member(doc: std.json.Json, name: String) -> Result[View[std.json.Json], llm.Error] in doc {
+    let Some(value) = response_json.field(doc, name) else {
+        return Error(Parse(0))
+    }
+    Ok(value)
+}
+
+fn kind(doc: std.json.Json) -> Result[String, llm.Error] {
+    let Obj(fields) = doc else {
+        return Error(Parse(0))
+    }
+    if seq.len(fields) != 1 {
+        return Error(Parse(0))
+    }
+    let Some(entry) = indexed.get(fields, 0) else {
+        return Error(Parse(0))
+    }
+    Ok(string.from(text.as_string(entry.key)))
+}
+
+fn charge(mut used: u64, cap: u64, value: String) -> Result[(), llm.Error] {
+    if string.byte_len(value) > cap - used {
+        return Error(TooLarge(TextBytes))
+    }
+    used += string.byte_len(value)
+    Ok(())
+}
+
+fn thinking(
+    t: llm.Target,
+    doc: std.json.Json,
+    i: u64,
+    mut used: u64,
+    cap: u64,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
+    charge(mut used, cap, t.model)?
+    let name = kind(doc)?
+    if name == "redactedContent" {
+        let data = response_json.text_required(doc, name, i)?
+        charge(mut used, cap, data)?
+        if !redaction(data) {
+            return Error(Parse(i))
+        }
+        list.push(mut events, RedactedThinking(i, response_json.seal(t, data)))
+    } else if name == "reasoningText" {
+        let thought = member(doc, name)?
+        let value = response_json.text_required(thought, "text", i)?
+        let signature = response_json.text_required(thought, "signature", i)?
+        if signature == "" {
+            return Error(Parse(i))
+        }
+        charge(mut used, cap, value)?
+        charge(mut used, cap, signature)?
+        list.push(mut events, ThinkingDelta(i, clone(value)))
+        list.push(mut events, Seal(i, response_json.seal(t, signature)))
+    } else {
+        return Error(Invalid("unsupported reasoning block: \(name)"))
+    }
+    Ok(())
+}
+
+fn message(
+    t: llm.Target,
+    doc: std.json.Json,
+    b: llm.Bounds,
+    mut used: u64,
+    stop: llm.StopReason,
+    mut events: List[llm.Event],
+) -> Result[(), llm.Error] {
+    let output = member(doc, "output")?
+    let variant = kind(output)?
+    if variant != "message" {
+        return Error(Invalid("unsupported Converse output: \(variant)"))
+    }
+    let msg = member(output, "message")?
+    if response_json.text_required(msg, "role", 0)? != "assistant" {
+        return Error(Parse(0))
+    }
+    let Arr(blocks) = member(msg, "content")? else {
+        return Error(Parse(0))
+    }
+    if seq.len(blocks) > b.blocks {
+        return Error(TooLarge(Blocks))
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut i = 0u64
+    for part in blocks {
+        let tag = kind(part)?
+        match string.from(tag) {
+            "text" => {
+                let value = response_json.text_required(part, tag, i)?
+                charge(mut used, b.text_bytes, value)?
+                list.push(mut events, TextDelta(i, clone(value)))
+            },
+            "toolUse" => {
+                let call = member(part, tag)?
+                if let Some(_) = response_json.field(call, "type") {
+                    return Error(Invalid("unsupported typed toolUse"))
+                }
+                let id = response_json.text_required(call, "toolUseId", i)?
+                let name = response_json.text_required(call, "name", i)?
+                if !identifier(id, true) || !identifier(name, false) || map.get(seen, id) != None {
+                    return Error(Parse(i))
+                }
+                let _ = map.insert(mut seen, clone(id), true)
+                let input = member(call, "input")?
+                let Obj(_) = input else {
+                    return Error(Parse(i))
+                }
+                let args = response_json.compact(input)
+                if string.byte_len(args) > b.args_bytes {
+                    return Error(TooLarge(ArgsBytes))
+                }
+                charge(mut used, b.text_bytes, id)?
+                charge(mut used, b.text_bytes, name)?
+                list.push(mut events, ToolCallStart(i, clone(id), clone(name)))
+                list.push(mut events, ToolCallDelta(i, take args))
+                list.push(mut events, ToolCallEnd(i))
+            },
+            "reasoningContent" => thinking(
+                t,
+                member(part, tag)?,
+                i,
+                mut used,
+                b.text_bytes,
+                mut events,
+            )?,
+            _ => return Error(Invalid("unsupported Converse block: \(tag)")),
+        }
+        i += 1
+    }
+    if let ToolUse = stop {
+        if map.len(seen) == 0 {
+            return Error(Parse(i))
+        }
+    } else if map.len(seen) != 0 {
+        return Error(Parse(i))
+    }
+    Ok(())
+}
+
+fn read(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut notes: receipt.Notes,
+    mut counts: llm.Usage,
+    mut events: List[llm.Event],
+) -> Result[llm.StopReason, llm.Error] {
+    if list.len(body) > b.response_bytes {
+        return Error(TooLarge(ResponseBytes))
+    }
+    let Some(input) = string.view_utf8(body) else {
+        return Error(Parse(0))
+    }
+    region arena {
+        let Ok(doc) = std.json.parse(arena, input) else {
+            return Error(Parse(0))
+        }
+        response_json.check(doc, 0)?
+        let mut used = 0u64
+        if let Some(id) = response_json.optional_text(doc, "id", 0)? {
+            receipt.id(mut notes, id, mut used, b.text_bytes)?
+        }
+        if let Some(raw) = response_json.optional_text(doc, "stopReason", 0)? {
+            receipt.stop(mut notes, raw, mut used, b.text_bytes)?
+        }
+        if let Some(raw) = response_json.field(doc, "usage") {
+            receipt.latest(mut notes, raw, mut used, b.text_bytes)?
+            counts = usage(raw)?
+        }
+        if let Some(_) = response_json.field(doc, "error") {
+            return Error(Provider(200, "Bedrock reported an error", Never))
+        }
+        let Some(raw) = notes.stop else {
+            return Error(Parse(0))
+        }
+        if raw == "" || counts.input == None {
+            return Error(Parse(0))
+        }
+        if raw == "malformed_tool_use" || raw == "malformed_model_output" {
+            return Error(Provider(200, "malformed model output", Never))
+        }
+        let stop = reason(raw)
+        message(t, doc, b, mut used, stop, mut events)?
+        Ok(take stop)
+    }
+}
+
+pub fn whole(
+    t: llm.Target,
+    body: Bytes,
+    b: llm.Bounds,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    let mut notes = receipt.notes()
+    let mut counts = llm.usage()
+    let mut batch: List[llm.Event] = list.new()
+    match read(t, body, b, mut notes, mut counts, mut batch) {
+        Ok(take stop) => {
+            for take event in take batch {
+                list.push(mut out, take event)
+            }
+            list.push(mut out, Usage(counts))
+            receipt.send(mut notes, mut out)
+            list.push(mut out, Done(take stop))
+            Ok(())
+        },
+        Error(take issue) => {
+            receipt.send_failed(mut notes, Ok(counts), mut out)
+            Error(take issue)
+        },
+    }
+}
+
+pub fn classify(
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    wall_ms: Option[u64],
+) -> llm.Error {
+    let wait = response_json.zero_default(retry_hint.from_headers(headers, wall_ms))
+    match status {
+        401 | 403 => Auth(status),
+        429 => RateLimited(After(wait)),
+        503 => Overloaded(After(wait)),
+        400 | 404 | 409 | 413 | 415 | 422 => Invalid("Bedrock rejected request"),
+        _ => Provider(status, "unknown Bedrock outcome", Never),
+    }
+}
+
+fn request_id(headers: List[(String, String)]) -> Option[View[String]] in headers {
+    let mut found: Option[View[String]] in headers = None
+    for (name, value) in headers {
+        if std.string.eq_ignore_case(name, "x-amzn-requestid") {
+            if let Some(previous) = found {
+                if previous != value {
+                    return None
+                }
+            }
+            found = Some(view value)
+        }
+    }
+    found
+}
+
+pub fn answer(
+    t: llm.Target,
+    status: u16,
+    headers: List[(String, String)],
+    body: Bytes,
+    b: llm.Bounds,
+    wall_ms: Option[u64],
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    let id = request_id(headers)
+    let mut limits = b
+    if let Some(value) = id {
+        if string.byte_len(value) > limits.text_bytes {
+            list.push(mut out, Receipt(llm.receipt()))
+            return Error(TooLarge(TextBytes))
+        }
+        limits.text_bytes -= string.byte_len(value)
+    }
+    let success = status >= 200 && status < 300
+    if !success {
+        limits.response_bytes = order.min(limits.response_bytes, b.error_bytes)
+    }
+    let mut batch: List[llm.Event] = list.new()
+    let result = whole(t, body, limits, mut batch)
+    for take event in take batch {
+        match take event {
+            Receipt(take raw) => {
+                let mut record = take raw
+                if let Some(value) = id {
+                    record.request_id = Some(clone(value))
+                }
+                list.push(mut out, Receipt(take record))
+            },
+            Usage(counts) => list.push(mut out, Usage(counts)),
+            take other => if success {
+                list.push(mut out, take other)
+            },
+        }
+    }
+    if success {
+        return take result
+    }
+    if list.len(body) > limits.response_bytes {
+        return Error(TooLarge(ErrorBytes))
+    }
+    Error(classify(status, headers, body, wall_ms))
+}

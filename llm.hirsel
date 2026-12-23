@@ -180,9 +180,9 @@ pub type Error: send =
     | Deadline
     | Cancelled
 
-pub type Auth: codec + send = NoAuth | Bearer | Header(String)
+pub type Auth: codec + send = NoAuth | Bearer | Header(String) | SigV4
 
-pub type Api: key + codec = Anthropic | OpenAiResponses | OpenAiChat | Gemini
+pub type Api: key + codec = Anthropic | OpenAiResponses | OpenAiChat | Gemini | Bedrock
 
 pub type DoneRule: key + codec = Marker | FinishReason
 
@@ -306,4 +306,8 @@ pub fn chat_target(model: String, base_path: String) -> Target {
 
 pub fn gemini_target(model: String) -> Target {
     target(Gemini, model, "/v1beta", Header("x-goog-api-key"))
+}
+
+pub fn bedrock_target(model: String) -> Target {
+    target(Bedrock, model, "", SigV4)
 }

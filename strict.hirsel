@@ -626,11 +626,11 @@ fn define(mut w: Walk, members: IndexedSpan[std.json.Member]) -> Result[(), Faul
 ///   <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules>. It
 ///   accepts `minLength` and `maxLength` but does not enforce them, and it can still find an
 ///   accepted schema too complex.
-/// - Gemini has no strict tools.
+/// - Strict mode is unsupported for Gemini and Bedrock.
 ///
 /// The package's own limits come first: 1 MiB, 64 schemas inside one another, 20,000 in all.
 pub fn check(api: llm.Api, schema_text: String) -> Result[(), Fault] {
-    if api == Gemini {
+    if api == Gemini || api == Bedrock {
         return Error(fault("", Keyword("strict")))
     }
     if string.byte_len(schema_text) > MAX_BYTES {
