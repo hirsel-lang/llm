@@ -10,6 +10,7 @@ type DetailKind: key = Prose | Summary | Sealed
 /// One entry of `reasoning_details`. `rest` holds the members that need no reading, as JSON.
 type Detail: send {
     kind: DetailKind,
+    index: Option[u64],
     text: String,
     signature: String,
     format: String,
@@ -20,7 +21,9 @@ type State: send {
     b: llm.Bounds,
     model: String,
     details: List[Detail],
-    detail_ids: Map[String, bool],
+    /// The latest entry of each `index`, and the first encrypted entry of each ID.
+    detail_at: Map[u64, u64],
+    detail_ids: Map[String, u64],
     detail_bytes: u64,
     calls: List[CallFragment],
     count: u64,
@@ -45,6 +48,7 @@ fn state(t: llm.Target, b: llm.Bounds) -> State {
         b,
         model: string.from(t.model),
         details: list.new(),
+        detail_at: map.new(),
         detail_ids: map.new(),
         detail_bytes: 0,
         calls: list.new(),
@@ -143,9 +147,42 @@ fn reserve_detail(mut progress: State, n: u64) -> Result[(), llm.Error] {
     Ok(())
 }
 
-/// Keeps one entry of `reasoning_details` for the next request. A stream sends a text or a
-/// summary in pieces that often share one `index`, so a piece goes on with the entry before it
-/// if that has the same type. A signature closes the text it signs.
+/// The entry that a piece of this type goes on with: the latest one with the piece's `index`, or
+/// the last one if either has no index. Many providers send index 0 for every entry, so another
+/// type starts a new one. A signature closes the text it signs.
+fn continued(progress: State, kind: DetailKind, index: Option[u64]) -> Option[u64] {
+    let n = list.len(progress.details)
+    if n == 0 {
+        return None
+    }
+    let mut at = n - 1
+    if let (Some(wanted), Some(last)) = (index, progress.details[at].index) {
+        if wanted != last {
+            at = map.get(progress.detail_at, wanted)?
+        }
+    }
+    if progress.details[at].kind == kind && progress.details[at].signature == "" {
+        Some(at)
+    } else {
+        None
+    }
+}
+
+fn add(mut out: String, part: Option[View[String]]) {
+    if let Some(value) = part {
+        string.push(mut out, value)
+    }
+}
+
+fn length(part: Option[View[String]]) -> u64 {
+    match part {
+        Some(value) => string.byte_len(value),
+        None => 0,
+    }
+}
+
+/// Keeps one entry of `reasoning_details` for the next request, or adds a stream's piece to the
+/// entry it goes on with.
 fn detail_part(
     mut progress: State,
     doc: std.json.Json,
@@ -160,46 +197,29 @@ fn detail_part(
     } else {
         (Sealed, "")
     }
+    let index = response_json.number(doc, "index")
     let mut part = string.new()
     let mut signature = string.new()
     let mut format = string.new()
     if kind != Sealed {
-        if let Some(value) = response_json.optional_text(doc, key, at)? {
-            string.push(mut part, value)
-        }
-        if let Some(value) = response_json.optional_text(doc, "signature", at)? {
-            string.push(mut signature, value)
-        }
-        if let Some(value) = response_json.optional_text(doc, "format", at)? {
-            string.push(mut format, value)
-        }
-        reserve_detail(
-            mut progress,
-            string.byte_len(part) + string.byte_len(signature) + string.byte_len(format),
-        )?
-        let n = list.len(progress.details)
-        if n != 0 && !full_body {
-            let last = n - 1
-            if progress.details[last].kind == kind && progress.details[last].signature == "" {
-                string.push(mut progress.details[last].text, part)
-                string.push(mut progress.details[last].signature, signature)
-                if progress.details[last].format == "" {
-                    string.push(mut progress.details[last].format, format)
+        let more = response_json.optional_text(doc, key, at)?
+        let signed = response_json.optional_text(doc, "signature", at)?
+        let shape = response_json.optional_text(doc, "format", at)?
+        reserve_detail(mut progress, length(more) + length(signed) + length(shape))?
+        if !full_body {
+            if let Some(open) = continued(progress, kind, index) {
+                add(mut progress.details[open].text, more)
+                add(mut progress.details[open].signature, signed)
+                if progress.details[open].format == "" {
+                    add(mut progress.details[open].format, shape)
                 }
                 return Ok(())
             }
         }
-    } else if name == "reasoning.encrypted" {
-        // The API refuses a request that holds one ID twice.
-        if let Some(id) = response_json.optional_text(doc, "id", at)? {
-            if id != "" {
-                if map.get(progress.detail_ids, id) != None {
-                    return Ok(())
-                }
-                reserve_detail(mut progress, string.byte_len(id))?
-                let _ = map.insert(mut progress.detail_ids, string.from(id), true)
-            }
-        }
+        add(mut part, more)
+        add(mut signature, signed)
+        add(mut format, shape)
+        reserve_detail(mut progress, string.byte_len(name))?
     }
     let Obj(members) = doc else {
         return Error(Parse(at))
@@ -215,10 +235,31 @@ fn detail_part(
         reserve_detail(mut progress, string.byte_len(member) + string.byte_len(value))?
         list.push(mut rest, (string.from(member), take value))
     }
+    let position = list.len(progress.details)
+    if name == "reasoning.encrypted" {
+        // A stream may send an entry again as it is. The ID alone does not tell: another entry
+        // with the same ID stays.
+        if let Some(id) = response_json.optional_text(doc, "id", at)? {
+            if id != "" {
+                if let Some(earlier) = map.get(progress.detail_ids, id) {
+                    if progress.details[earlier].rest == rest {
+                        return Ok(())
+                    }
+                } else {
+                    reserve_detail(mut progress, string.byte_len(id))?
+                    let _ = map.insert(mut progress.detail_ids, string.from(id), position)
+                }
+            }
+        }
+    }
+    if let Some(value) = index {
+        let _ = map.insert(mut progress.detail_at, value, position)
+    }
     list.push(
         mut progress.details,
         Detail(
             kind,
+            index,
             text: take part,
             signature: take signature,
             format: take format,

@@ -61,6 +61,19 @@ fn reply(take blocks: List[llm.Block]) -> turns.Record {
     )
 }
 
+/// The message of a reply that was stored and read again by a new process.
+pub fn reopened(reply: llm.Reply) -> Result[llm.Message, String] {
+    let mut state = setup()?
+    let record = turns.from_reply(reply, turns.Blob(digest: "original", length: 122))
+    turns.apply(mut state, ReplyComplete(take record)) ?=> |_| "the turn was not stored"
+    checkpoint(mut state)?
+    let Some(take saved) = turns.record(state) else {
+        return Error("the stored turn is gone")
+    }
+    let turns.Record(message: take message, ..) = take saved
+    Ok(take message)
+}
+
 fn proposals() -> turns.Record {
     reply([call("a", "{}"), Text("also"), call("b", "{}"), call("c", "{}")])
 }

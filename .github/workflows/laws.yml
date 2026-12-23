@@ -61,6 +61,7 @@ jobs:
         hirsel.ai/llm@2/route_laws/schema_keywords_are_read_from_schema_positions
         hirsel.ai/llm@2/route_laws/strict_is_sent_only_when_asked
         hirsel.ai/llm@2/route_laws/strict_schemas_follow_the_published_rules
+        hirsel.ai/llm@2/route_laws/what_a_route_cannot_take_is_left_out_and_listed
         hirsel.ai/llm@2/sap_corpus/baml_basics
         hirsel.ai/llm@2/sap_corpus/baml_class
         hirsel.ai/llm@2/sap_corpus/baml_enum

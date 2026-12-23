@@ -75,8 +75,7 @@ pub type Error: send =
     | OtherForm(u64)
     /// The vector of this input has that many values.
     | Dimensions(u64, u64)
-    /// In the vector of this input, the value at that position is NaN, infinite or null. The
-    /// input is the entry's position when a bare NaN or Infinity ended the reading.
+    /// In the vector of this input, the value at that position is NaN, infinite or null.
     | NotFinite(u64, u64)
     /// The vector of this input is zero, in a space that claims `Unit`.
     | Zero(u64)
@@ -209,9 +208,7 @@ fn numbers(
     s: String,
     mut c: std.json.Cursor,
     dimensions: u64,
-    position: u64,
     mut entry: Entry,
-    mut refused: Option[Error],
 ) -> Result[(), std.json.Error] {
     let mut values: List[f64] = list.with_capacity(dimensions)
     let outcome = std.json.visit_array(
@@ -231,7 +228,6 @@ fn numbers(
                 first
             }
             if next == b'N' || next == b'I' {
-                refused = Some(NotFinite(position, at))
                 return Error(NotFinite(start))
             }
             if first == b'n' {
@@ -245,9 +241,8 @@ fn numbers(
                 Ok(value) => if at < dimensions {
                     list.push(mut values, value)
                 },
-                Error(NotFinite(spot)) => {
-                    refused = Some(NotFinite(position, at))
-                    return Error(NotFinite(spot))
+                Error(NotFinite(_)) => if entry.bad == None {
+                    entry.bad = Some(at)
                 },
                 Error(take issue) => return Error(take issue),
             }
@@ -378,14 +373,7 @@ fn read_entry(
                         entry.other = true
                         std.json.skip_value(input, mut inner)?
                     } else {
-                        numbers(
-                            input,
-                            mut inner,
-                            a.space.dimensions,
-                            position,
-                            mut entry,
-                            mut r.refused,
-                        )?
+                        numbers(input, mut inner, a.space.dimensions, mut entry)?
                     },
                     JsonString => if a.packed {
                         string.clear(mut r.scratch)
@@ -519,6 +507,91 @@ fn settle(mut r: Reading, b: llm.Bounds, mut told: Answer) -> Result[(), llm.Err
     Ok(())
 }
 
+fn holds(raw: Bytes, at: u64, word: String) -> bool {
+    let letters = string.as_bytes(word)
+    if list.len(letters) > list.len(raw) - at {
+        return false
+    }
+    for i in 0u64 .. list.len(letters) {
+        if raw[at + i] != letters[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The reply with each bare `NaN`, `Infinity` and `-Infinity` as `null`. They are no JSON, but
+/// some servers write them, and the usage may come after them.
+fn without_bare(input: String) -> String {
+    let raw = string.as_bytes(input)
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    let mut quoted = false
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let byte = raw[at]
+        if quoted {
+            if byte == b'\\' && at + 1 < list.len(raw) {
+                list.push(mut out, byte)
+                at += 1
+            } else if byte == b'"' {
+                quoted = false
+            }
+            list.push(mut out, raw[at])
+            at += 1
+            continue
+        }
+        let mut length = 0u64
+        for word in ["NaN", "Infinity", "-Infinity"] {
+            if holds(raw, at, word) {
+                length = string.byte_len(word)
+            }
+        }
+        if length == 0 {
+            quoted = byte == b'"'
+            list.push(mut out, byte)
+            at += 1
+        } else {
+            for letter in b"null" {
+                list.push(mut out, letter)
+            }
+            at += length
+        }
+    }
+    let Ok(take text) = string.from_utf8(take out) else {
+        fail("replaced whole ASCII words")
+    }
+    take text
+}
+
+fn reading(count: u64) -> Reading {
+    let mut r = Reading(
+        vectors: list.with_capacity(count),
+        seen: list.with_capacity(count),
+        data: false,
+        model: None,
+        id: None,
+        usage: None,
+        problem: None,
+        refused: None,
+        scratch: string.new(),
+        packed: list.new(),
+    )
+    for _ in 0u64 .. count {
+        list.push(mut r.vectors, list.new())
+        list.push(mut r.seen, false)
+    }
+    take r
+}
+
+fn read_reply(a: Ask, input: String, mut r: Reading) -> Result[(), std.json.Error] {
+    std.json.decode(
+        input,
+        scoped fn(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
+            read_document(a, s, mut c, mut r)
+        },
+    )
+}
+
 fn blank() -> Answer {
     Answer(usage: llm.usage(), receipt: llm.receipt())
 }
@@ -542,28 +615,12 @@ pub fn read(
         return Error(Reply(Parse(0)))
     }
     let count = list.len(a.inputs)
-    let mut r = Reading(
-        vectors: list.with_capacity(count),
-        seen: list.with_capacity(count),
-        data: false,
-        model: None,
-        id: None,
-        usage: None,
-        problem: None,
-        refused: None,
-        scratch: string.new(),
-        packed: list.new(),
-    )
-    for _ in 0u64 .. count {
-        list.push(mut r.vectors, list.new())
-        list.push(mut r.seen, false)
+    let mut r = reading(count)
+    let mut outcome = read_reply(a, input, mut r)
+    if let Error(NotFinite(_)) = outcome {
+        r = reading(count)
+        outcome = read_reply(a, without_bare(input), mut r)
     }
-    let outcome = std.json.decode(
-        input,
-        scoped fn(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
-            read_document(a, s, mut c, mut r)
-        },
-    )
     let mut told = blank()
     let settled = settle(mut r, b, mut told)
     answer = Some(take told)

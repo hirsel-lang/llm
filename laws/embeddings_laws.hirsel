@@ -223,6 +223,18 @@ fn a_wrong_reply_is_refused_by_name_and_keeps_its_cost() -> Result[(), String] {
             "[{\"index\":0,\"embedding\":\"AAAAPwAAAMA=\"},{\"index\":1,\"embedding\":[3,4]}]",
             "other form 0",
         ),
+        (
+            Raw,
+            false,
+            "[{\"note\":\"\\\"NaN\",\"index\":1,\"embedding\":[1,NaN]},{\"index\":0,\"embedding\":[-Infinity,4]}]",
+            "not finite 1 1",
+        ),
+        (
+            Raw,
+            false,
+            "[{\"index\":1,\"embedding\":[3,4]},{\"index\":0,\"embedding\":[1,1e999]}]",
+            "not finite 0 1",
+        ),
     ]
     for (normalization, packed, data, want) in cases {
         let mut answer: Option[embeddings.Answer] = None

@@ -357,3 +357,156 @@ pub fn continues(recorded: Route, now: Route) -> Result[(), Refused] {
     }
     Ok(())
 }
+
+/// Why part of a conversation did not go along to a route.
+pub type Reason: key + codec + send =
+/// The provider sealed it for a route that differs in this part.
+    OtherRoute(Part)
+    /// Reasoning text that the protocol takes back only with a seal.
+    | Unsealed
+    /// An encrypted Chat entry with the ID and data of an earlier one.
+    | Repeated
+
+/// `message` and `block` are positions in the conversation as it was given.
+pub type Left: key + codec + send {
+    message: u64,
+    block: u64,
+    reason: Reason
+}
+
+pub type Carried: codec + send {
+    messages: List[llm.Message],
+    left: List[Left]
+}
+
+/// The part that makes the seals of one route useless on the other. The dialect and the extra
+/// members do not: the same provider and model read the seal.
+fn parted(recorded: Route, now: Route) -> Option[Part] {
+    match continues(recorded, now) {
+        Error(Moved(Dialect)) => None,
+        Error(Moved(Extra)) => None,
+        Error(Moved(part)) => Some(part),
+        _ => None,
+    }
+}
+
+/// The seal of a Chat turn without the encrypted entries that `sent` already holds, or None if
+/// it has none of them.
+fn unrepeated(mut sent: Map[String, bool], token: String) -> Option[List[String]] {
+    region arena {
+        let Ok(Arr(entries)) = std.json.parse(arena, token) else {
+            return None
+        }
+        let mut kept: List[String] = list.new()
+        let mut repeated = false
+        for entry in entries {
+            if response_json.value(entry, "type") == Some("reasoning.encrypted") {
+                if let (
+                    Some(id),
+                    Some(data),
+                ) = (response_json.value(entry, "id"), response_json.value(entry, "data")) {
+                    let mut name = string.new()
+                    push_quoted(mut name, id)
+                    push_quoted(mut name, data)
+                    if id != "" && map.get(sent, name) != None {
+                        repeated = true
+                        continue
+                    }
+                    let _ = map.insert(mut sent, take name, true)
+                }
+            }
+            list.push(mut kept, response_json.compact(entry))
+        }
+        if repeated {
+            Some(take kept)
+        } else {
+            None
+        }
+    }
+}
+
+fn array(entries: List[String]) -> String {
+    let mut out = string.from("[")
+    for i in 0u64 .. list.len(entries) {
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, entries[i])
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+/// Whether the protocol takes the reasoning back without a seal.
+fn unsealed(api: llm.Api, thought: llm.Thought) -> bool {
+    api == Gemini && !thought.redacted
+}
+
+/// The conversation as `now` can take it, and every place that changed. Only reasoning and seals
+/// are ever left out: signed text becomes plain text, a call keeps everything but its seal, and
+/// a message is gone only if each of its blocks is in `left`. An empty `left` means that nothing
+/// changed. `prepare` leaves nothing out and refuses instead.
+///
+/// On the same route only `Repeated` entries go. ai-sdk-provider, OpenRouter's own client, reports
+/// that a conversation which names one item twice is refused with "Duplicate item found with id"
+/// (src/utils/reasoning-details-duplicate-tracker.ts, its issue 254). It takes out every entry
+/// with a known ID. Here an entry with other data stays, since it is not the same reasoning.
+pub fn carry(recorded: Route, now: Route, messages: List[llm.Message]) -> Carried {
+    let moved = parted(recorded, now)
+    let mut out = Carried(messages: list.new(), left: list.new())
+    let mut sent: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(messages) {
+        let mut blocks: List[llm.Block] = list.new()
+        for j in 0u64 .. list.len(messages[i].blocks) {
+            let mut reason: Option[Reason] = None
+            match messages[i].blocks[j] {
+                Thinking(thought) => if let Some(part) = moved {
+                    if option.is_some(thought.seal) || option.is_some(thought.item_id) {
+                        reason = Some(OtherRoute(part))
+                    } else if !unsealed(now.target.api, thought) {
+                        reason = Some(Unsealed)
+                    } else {
+                        list.push(mut blocks, Thinking(clone(thought)))
+                    }
+                } else {
+                    let mut same = clone(thought)
+                    let mut gone = false
+                    if let Some(mut seal) = same.seal {
+                        if seal.api == OpenAiChat {
+                            if let Some(kept) = unrepeated(mut sent, seal.token) {
+                                reason = Some(Repeated)
+                                gone = list.len(kept) == 0
+                                seal.token = array(kept)
+                            }
+                        }
+                    }
+                    if !gone {
+                        list.push(mut blocks, Thinking(take same))
+                    }
+                },
+                SignedText(value, seal) => if let Some(part) = moved {
+                    reason = Some(OtherRoute(part))
+                    list.push(mut blocks, Text(string.from(value)))
+                } else {
+                    list.push(mut blocks, SignedText(string.from(value), clone(seal)))
+                },
+                ToolCall(call) => {
+                    let mut same = clone(call)
+                    if let (Some(part), Some(_)) = (moved, call.seal) {
+                        reason = Some(OtherRoute(part))
+                        same.seal = None
+                    }
+                    list.push(mut blocks, ToolCall(take same))
+                },
+                other => list.push(mut blocks, clone(other)),
+            }
+            if let Some(why) = reason {
+                list.push(mut out.left, Left(message: i, block: j, reason: why))
+            }
+        }
+        if list.len(blocks) != 0 || list.len(messages[i].blocks) == 0 {
+            list.push(mut out.messages, llm.Message(role: messages[i].role, blocks: take blocks))
+        }
+    }
+    take out
+}

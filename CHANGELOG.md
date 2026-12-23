@@ -33,4 +33,5 @@ These changes break callers of 2.0.0.
   the turn with `Unsupported(Replay)`, and a route needs `Replay` for it.
 
 New: modules `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,
-`policy.Wait` and `policy.remaining_ms`.
+`policy.Wait`, `policy.remaining_ms` and `route.carry`, which takes a conversation to another route
+without the reasoning sealed for the first and lists what it left out.

@@ -570,12 +570,12 @@ fn anthropic_seal_survives_replay() -> Result[(), String] {
     }
 }
 
-/// The `reasoning_details` that the next request sends for a turn, "" for none, and whether
-/// another model refuses the turn.
+/// The `reasoning_details` that the next request sends for a turn after a restart, "" for none,
+/// and whether another model refuses the turn.
 fn details_sent_back(t: llm.Target, reply: llm.Reply) -> Result[(String, bool), String] {
     let mut r = llm.request("", 64)
     list.push(mut r.messages, llm.user("Two pairs?"))
-    list.push(mut r.messages, clone(reply.message))
+    list.push(mut r.messages, turns_laws.reopened(reply)?)
     let Ok(built) = wire.build(t, r, Whole) else {
         return Error("the turn was refused by its own model")
     }
@@ -684,10 +684,10 @@ fn chat_reasoning_details_go_back_with_the_turn() -> Result[(), String] {
         (
             "a server tool call and a type not known yet",
             [
-                "{\"reasoning_details\":[{\"type\":\"reasoning.server_tool_call\",\"tool_name\":\"maker:search\",\"arguments\":\"{\\\"q\\\":1}\",\"result\":\"{\\\"n\\\":2}\",\"tool_call_id\":null},{\"type\":\"reasoning.later\",\"seen\":[1,null]}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.server_tool_call\",\"tool_name\":\"maker:search\",\"arguments\":\"{\\\"q\\\":1}\",\"result\":\"{\\\"n\\\":2}\",\"tool_call_id\":null},{\"type\":\"reasoning.later\",\"seen\":[1.50,null]}]}",
                 "{\"content\":\"Four\"}",
             ],
-            "[{\"type\":\"reasoning.server_tool_call\",\"tool_name\":\"maker:search\",\"arguments\":\"{\\\"q\\\":1}\",\"result\":\"{\\\"n\\\":2}\",\"tool_call_id\":null},{\"type\":\"reasoning.later\",\"seen\":[1,null]}]",
+            "[{\"type\":\"reasoning.server_tool_call\",\"tool_name\":\"maker:search\",\"arguments\":\"{\\\"q\\\":1}\",\"result\":\"{\\\"n\\\":2}\",\"tool_call_id\":null},{\"type\":\"reasoning.later\",\"seen\":[1.50,null]}]",
         ),
         (
             "unsigned text that the provider refuses",
@@ -697,6 +697,32 @@ fn chat_reasoning_details_go_back_with_the_turn() -> Result[(), String] {
                 "{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}",
             ],
             "[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\",\"format\":\"anthropic-claude-v1\"}]",
+        ),
+        (
+            "entries that a stream sends by index",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"One\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two\",\"format\":\"anthropic-claude-v1\",\"index\":1}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\" more\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+                "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"s2\",\"format\":\"anthropic-claude-v1\",\"index\":1},{\"type\":\"reasoning.text\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+                "{\"content\":\"Four\"}",
+            ],
+            "[{\"type\":\"reasoning.text\",\"text\":\"One more\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0},{\"type\":\"reasoning.text\",\"text\":\"Two\",\"signature\":\"s2\",\"format\":\"anthropic-claude-v1\",\"index\":1}]",
+        ),
+        (
+            "a signed text in the chunk that starts the answer",
+            [
+                "{\"content\":\"Four\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Two pairs\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0}]}",
+            ],
+            "[{\"type\":\"reasoning.text\",\"text\":\"Two pairs\",\"signature\":\"s1\",\"format\":\"anthropic-claude-v1\",\"index\":0}]",
+        ),
+        (
+            "one ID with other data",
+            [
+                "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\"},{\"type\":\"reasoning.encrypted\",\"data\":\"e2\",\"id\":\"r1\"}]}",
+                "{\"content\":\"Four\"}",
+            ],
+            "[{\"type\":\"reasoning.encrypted\",\"data\":\"e1\",\"id\":\"r1\"},{\"type\":\"reasoning.encrypted\",\"data\":\"e2\",\"id\":\"r1\"}]",
         ),
         (
             "nothing that can go back",

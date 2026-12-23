@@ -354,6 +354,161 @@ fn a_conversation_stays_on_its_route() -> Result[(), String] {
     assert(result.is_ok(route.continues(first, next)), "a renewed grant ended the conversation")
 }
 
+fn thinking(token: String) -> llm.Block {
+    Thinking(llm.Thought(
+        text: "Hm",
+        seal: Some(llm.Seal(api: OpenAiChat, model: "maker/model", token: string.from(token))),
+        item_id: None,
+        summary: list.new(),
+        redacted: false,
+    ))
+}
+
+fn count_call(id: String, seal: Option[llm.Seal]) -> llm.Block {
+    ToolCall(llm.Call(
+        id: string.from(id),
+        name: "count",
+        args: "{}",
+        seal: clone(seal),
+        synthetic: false,
+    ))
+}
+
+fn counted(id: String) -> llm.Message {
+    let answer = llm.Outcome(
+        call_id: string.from(id),
+        name: "count",
+        text: "2",
+        images: list.new(),
+        failed: false,
+    )
+    llm.Message(role: User, blocks: [ToolResult(take answer)])
+}
+
+/// Two calls with a turn of nothing but reasoning between them.
+fn counting(first: String, alone: String, last: String) -> List[llm.Message] {
+    [
+        llm.user("Count both bins"),
+        llm.Message(role: Assistant, blocks: [thinking(first), count_call("a", None)]),
+        counted("a"),
+        llm.Message(role: Assistant, blocks: [thinking(alone)]),
+        llm.Message(
+            role: Assistant,
+            blocks: [thinking(last), Text("Now B"), count_call("b", None)],
+        ),
+        counted("b"),
+    ]
+}
+
+fn stored(messages: List[llm.Message]) -> Bytes {
+    let mut out: Bytes = list.new()
+    let Ok(_) = std.codec.encode(std.codec.of(), mut out, messages) else {
+        fail("turns have a stored form")
+    }
+    take out
+}
+
+/// bug: reasoning sealed for one model reaches another, or is left out unseen; a call or its
+/// result goes with it; a repeated item makes the provider refuse the tool loop; an entry that
+/// only shares its ID is lost.
+/// oracle: the expected conversations are written by hand.
+@test
+fn what_a_route_cannot_take_is_left_out_and_listed() -> Result[(), String] {
+    let one = "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e1\"}]"
+    let two = "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e2\"}]"
+    let later =
+        "[{\"type\": \"reasoning.encrypted\", \"id\": \"r2\", \"data\": \"e1\"}, {\"type\": \"reasoning.later\", \"seen\": 1.50}]"
+    let first = gateway(OpenAiChat, everything())
+    let given = counting(one, two, later)
+
+    // The same route, also with another grant or an extra member, changes no byte.
+    let mut renewed = clone(first)
+    renewed.credential = "models-2"
+    let mut extra = clone(first)
+    list.push(mut extra.target.extra, ("top_k", "3"))
+    for now in [clone(first), take renewed, take extra] {
+        let same = route.carry(first, now, given)
+        assert(stored(same.messages) == stored(given), "the same route changed the turns")?
+        assert(list.len(same.left) == 0, "an unchanged conversation has a list")?
+    }
+
+    // Another model or origin takes no seal. The calls keep their results.
+    let bare: List[
+        llm.Message,
+    ] = [
+        llm.user("Count both bins"),
+        llm.Message(role: Assistant, blocks: [count_call("a", None)]),
+        counted("a"),
+        llm.Message(role: Assistant, blocks: [Text("Now B"), count_call("b", None)]),
+        counted("b"),
+    ]
+    let mut model = clone(first)
+    model.target.model = "maker/other"
+    let mut origin = clone(first)
+    origin.origin = "https://example.com"
+    let mut others: List[(route.Route, route.Part)] = list.new()
+    list.push(mut others, (take model, Model))
+    list.push(mut others, (take origin, Origin))
+    for (now, part) in others {
+        let moved = route.carry(first, now, given)
+        assert(stored(moved.messages) == stored(bare), "a moved conversation is not the bare one")?
+        let gone: List[
+            route.Left,
+        ] = [
+            route.Left(message: 1, block: 0, reason: OtherRoute(part)),
+            route.Left(message: 3, block: 0, reason: OtherRoute(part)),
+            route.Left(message: 4, block: 0, reason: OtherRoute(part)),
+        ]
+        assert(moved.left == gone, "a moved seal is not listed")?
+        let mut q = llm.request("", 10)
+        q.messages = clone(moved.messages)
+        assert(result.is_ok(wire.build(now.target, q, Whole)), "the other route refused the rest")?
+        assert(list.len(route.carry(now, now, bare).left) == 0, "nothing was left to change")?
+    }
+
+    // Only the seal goes from signed text and from a call.
+    let seal = llm.Seal(api: OpenAiChat, model: "maker/model", token: "s")
+    let signed: List[
+        llm.Message,
+    ] = [
+        llm.Message(
+            role: Assistant,
+            blocks: [SignedText("A", clone(seal)), count_call("a", Some(seal))],
+        ),
+        counted("a"),
+    ]
+    let plain: List[
+        llm.Message,
+    ] = [llm.Message(role: Assistant, blocks: [Text("A"), count_call("a", None)]), counted("a")]
+    let mut other = clone(first)
+    other.gateway = None
+    let opened = route.carry(first, other, signed)
+    assert(stored(opened.messages) == stored(plain), "more than the seal went")?
+    let seals: List[
+        route.Left,
+    ] = [
+        route.Left(message: 0, block: 0, reason: OtherRoute(Provider)),
+        route.Left(message: 0, block: 1, reason: OtherRoute(Provider)),
+    ]
+    assert(opened.left == seals, "a seal went unseen")?
+
+    // The same item again goes, alone in its turn or beside another entry.
+    let both =
+        "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e1\"},{\"type\":\"reasoning.summary\",\"id\":\"r1\",\"summary\":\"B\"}]"
+    let rest = "[{\"type\":\"reasoning.summary\",\"id\":\"r1\",\"summary\":\"B\"}]"
+    let again = route.carry(first, first, counting(one, one, both))
+    let mut want = counting(one, one, rest)
+    let _ = list.remove(mut want, 3)
+    assert(stored(again.messages) == stored(want), "a repeated item stayed, or more went")?
+    let repeats: List[
+        route.Left,
+    ] = [
+        route.Left(message: 3, block: 0, reason: Repeated),
+        route.Left(message: 4, block: 0, reason: Repeated),
+    ]
+    assert(again.left == repeats, "a repeated item went unseen")
+}
+
 /// bug: a request one token over the window is sent, or the sum wraps and passes.
 /// oracle: input plus output is at most the window.
 @test
