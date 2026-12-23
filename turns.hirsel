@@ -38,6 +38,22 @@ pub type Record: codec + send {
     stop: llm.StopReason
 }
 
+/// Keep the support header distinct from the body ID. Empty means no raw stop was sent.
+pub fn from_reply(reply: llm.Reply, take raw: Blob) -> Record {
+    let stop = match reply.receipt.stop {
+        Some(value) => clone(value),
+        None => "",
+    }
+    Record(
+        request_id: clone(reply.receipt.request_id),
+        raw: take raw,
+        raw_stop: take stop,
+        message: clone(reply.message),
+        usage: clone(reply.usage),
+        stop: clone(reply.stop),
+    )
+}
+
 pub type Outcome: codec + send {
     call_id: String,
     name: String,
@@ -155,15 +171,24 @@ type Snapshot: codec + send {
 
 pub opaque type State: send {
     data: Snapshot,
-    limits: Limits
+    limits: Limits,
+    payload: u64,
+    by_id: Map[String, u64]
 }
 
-fn check_size[T: codec](data: T, limits: Limits) -> Result[(), Error] {
-    let n = std.codec.encoded_len(std.codec.of(), data) ?=> |_| Invalid
+fn size[T: codec](data: T) -> Result[u64, Error] {
+    Ok(std.codec.encoded_len(std.codec.of(), data) ?=> |_| Invalid)
+}
+
+fn allowed(n: u64, limits: Limits) -> Result[u64, Error] {
     if n > limits.record_bytes {
         return Error(Exceeded(RecordBytes, limits.record_bytes, n))
     }
-    Ok(())
+    Ok(n)
+}
+
+fn resized[T: codec](state: State, old: T, new: T) -> Result[u64, Error] {
+    allowed(state.payload - size(old)? + size(new)?, state.limits)
 }
 
 pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
@@ -173,7 +198,7 @@ pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
         || request.policy.input_digest == "" {
         return Error(Invalid)
     }
-    check_size(request, limits)?
+    let _ = allowed(size(request)?, limits)?
     let data = Snapshot(
         version: 1,
         generation: 1,
@@ -185,8 +210,8 @@ pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
         retired: list.new(),
         cancelled: false,
     )
-    check_size(data, limits)?
-    Ok(State(data: take data, limits: clone(limits)))
+    let n = allowed(size(data)?, limits)?
+    Ok(State(data: take data, limits: clone(limits), payload: n, by_id: map.new()))
 }
 
 pub fn record(state: State) -> Option[Record] {
@@ -317,17 +342,19 @@ fn same[T: codec](a: T, b: T) -> Result[(), Error] {
     Ok(())
 }
 
-fn complete(mut data: Snapshot, take reply: Record, limits: Limits) -> Result[(), Error] {
-    if let Some(old) = data.reply {
+fn complete(mut state: State, take reply: Record) -> Result[(), Error] {
+    if let Some(old) = state.data.reply {
         return same(old, reply)
     }
-    if let Ready = data.model {
+    if let Ready = state.data.model {
         return Error(NotReady)
     }
     if reply.message.role != Assistant || reply.raw.digest == "" {
         return Error(Invalid)
     }
-    check_size(reply, limits)?
+    let limits = view state.limits
+    let _ = allowed(size(reply)?, limits)?
+    let mut slots: List[Slot] = list.new()
     let mut seen: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(reply.message.blocks) {
         match reply.message.blocks[i] {
@@ -337,18 +364,15 @@ fn complete(mut data: Snapshot, take reply: Record, limits: Limits) -> Result[()
                     return Error(Invalid)
                 }
                 if let Some(old) = map.get(seen, call.id) {
-                    same(reply.message.blocks[old], reply.message.blocks[i])?
+                    same(reply.message.blocks[slots[old].block], reply.message.blocks[i])?
                     continue
                 }
-                let n = list.len(data.slots)
+                let n = list.len(slots)
                 if n >= limits.calls {
                     return Error(Exceeded(Calls, limits.calls, n + 1))
                 }
-                let _ = map.insert(mut seen, clone(call.id), i)
-                list.push(
-                    mut data.slots,
-                    Slot(block: i, decision: None, delivery: Ready, result: None),
-                )
+                let _ = map.insert(mut seen, clone(call.id), n)
+                list.push(mut slots, Slot(block: i, decision: None, delivery: Ready, result: None))
             },
             _ => (),
         }
@@ -357,25 +381,24 @@ fn complete(mut data: Snapshot, take reply: Record, limits: Limits) -> Result[()
         ToolUse => true,
         _ => false
     }
-    if tools != (list.len(data.slots) > 0) {
+    if tools != (list.len(slots) > 0) {
         return Error(Invalid)
     }
-    data.reply = Some(take reply)
+    let saved = Some(take reply)
+    let n = state.payload -
+        size(state.data.reply)? -
+        size(state.data.slots)?
+        + size(saved)?
+        + size(slots)?
+    state.payload = allowed(n, limits)?
+    state.data.reply = take saved
+    state.data.slots = take slots
+    state.by_id = take seen
     Ok(())
 }
 
-fn decide(mut data: Snapshot, id: String, take decision: Decision) -> Result[(), Error] {
-    for i in 0u64 .. list.len(data.slots) {
-        if proposed(data, data.slots[i]).id == id {
-            return decide_at(mut data, i, take decision)
-        }
-    }
-    Error(WrongKey)
-}
-
-fn decide_at(mut data: Snapshot, i: u64, take decision: Decision) -> Result[(), Error] {
-    let call = proposed(data, data.slots[i])
-    if let Some(old) = data.slots[i].decision {
+fn decide(mut slot: Slot, call: llm.Call, take decision: Decision) -> Result[(), Error] {
+    if let Some(old) = slot.decision {
         return same(old, decision)
     }
     match decision {
@@ -387,7 +410,7 @@ fn decide_at(mut data: Snapshot, i: u64, take decision: Decision) -> Result[(), 
                 images: list.new(),
                 failed: true,
             )
-            data.slots[i].result = Some(take denied)
+            slot.result = Some(take denied)
         },
         Approve(digest, policy) => {
             if digest == "" || policy.input_digest == "" || !llm.whole_object(call.args) {
@@ -400,7 +423,7 @@ fn decide_at(mut data: Snapshot, i: u64, take decision: Decision) -> Result[(), 
             }
         },
     }
-    data.slots[i].decision = Some(take decision)
+    slot.decision = Some(take decision)
     Ok(())
 }
 
@@ -441,33 +464,39 @@ fn mark(mut delivery: Delivery, generation: u64, take change: Mark) -> Result[()
     Ok(())
 }
 
-fn update(mut data: Snapshot, key: Key, take change: Mark) -> Result[(), Error] {
+fn update(mut state: State, key: Key, take change: Mark) -> Result[(), Error] {
     if let Model(_, _, _) = key {
-        if key != model_key(data) {
+        if key != model_key(state.data) {
             return Error(WrongKey)
         }
-        if let Some(_) = data.reply {
+        if let Some(_) = state.data.reply {
             return Error(Closed)
         }
-        return mark(mut data.model, data.generation, take change)
+        let mut delivery = clone(state.data.model)
+        mark(mut delivery, state.data.generation, take change)?
+        state.payload = resized(state, state.data.model, delivery)?
+        state.data.model = take delivery
+        return Ok(())
     }
-    let i = ordinal(data, key)?
-    if let Some(_) = data.slots[i].result {
+    let i = ordinal(state.data, key)?
+    if let Some(_) = state.data.slots[i].result {
         return Error(Closed)
     }
-    mark(mut data.slots[i].delivery, data.generation, take change)
+    let mut delivery = clone(state.data.slots[i].delivery)
+    mark(mut delivery, state.data.generation, take change)?
+    state.payload = resized(state, state.data.slots[i].delivery, delivery)?
+    state.data.slots[i].delivery = take delivery
+    Ok(())
 }
 
-fn finish(mut data: Snapshot, key: Key, take outcome: Outcome) -> Result[(), Error] {
-    let i = ordinal(data, key)?
-    let call = proposed(data, data.slots[i])
+fn finish(mut slot: Slot, call: llm.Call, take outcome: Outcome) -> Result[(), Error] {
     if outcome.call_id != call.id || outcome.name != call.name {
         return Error(WrongKey)
     }
-    if let Some(old) = data.slots[i].result {
+    if let Some(old) = slot.result {
         return same(old, outcome)
     }
-    if let Ready = data.slots[i].delivery {
+    if let Ready = slot.delivery {
         return Error(NotReady)
     }
     for image in outcome.images {
@@ -475,41 +504,59 @@ fn finish(mut data: Snapshot, key: Key, take outcome: Outcome) -> Result[(), Err
             return Error(Invalid)
         }
     }
-    data.slots[i].result = Some(take outcome)
+    slot.result = Some(take outcome)
     Ok(())
 }
 
-fn transition(mut data: Snapshot, take event: Event, limits: Limits) -> Result[(), Error] {
+fn transition(mut state: State, take event: Event) -> Result[(), Error] {
     if let Cancel = event {
-        data.cancelled = true
+        state.data.cancelled = true
         return Ok(())
     }
-    if data.cancelled {
+    if state.data.cancelled {
         return Error(Closed)
     }
-    if let Some(prefix) = data.partial {
+    if let Some(prefix) = state.data.partial {
         if let Interrupted(fragment) = event {
             return same(prefix, fragment)
         }
         return Error(Closed)
     }
     match take event {
-        Started(key) => update(mut data, key, Claim),
-        Unknown(key, take lookup) => update(mut data, key, Lost(take lookup)),
-        ReplyComplete(take reply) => complete(mut data, take reply, limits),
-        Decided(id, take decision) => decide(mut data, id, take decision),
-        Finished(key, take result) => finish(mut data, key, take result),
+        Started(key) => update(mut state, key, Claim),
+        Unknown(key, take lookup) => update(mut state, key, Lost(take lookup)),
+        ReplyComplete(take reply) => complete(mut state, take reply),
+        Decided(id, take decision) => {
+            let Some(i) = map.get(state.by_id, id) else {
+                return Error(WrongKey)
+            }
+            let mut slot = clone(state.data.slots[i])
+            decide(mut slot, proposed(state.data, state.data.slots[i]), take decision)?
+            state.payload = resized(state, state.data.slots[i], slot)?
+            state.data.slots[i] = take slot
+            Ok(())
+        },
+        Finished(key, take result) => {
+            let i = ordinal(state.data, key)?
+            let mut slot = clone(state.data.slots[i])
+            finish(mut slot, proposed(state.data, state.data.slots[i]), take result)?
+            state.payload = resized(state, state.data.slots[i], slot)?
+            state.data.slots[i] = take slot
+            Ok(())
+        },
         Interrupted(take fragment) => {
-            if let Ready = data.model {
+            if let Ready = state.data.model {
                 return Error(NotReady)
             }
-            if let Some(_) = data.reply {
+            if let Some(_) = state.data.reply {
                 return Error(Closed)
             }
-            if list.len(fragment) > limits.partial_bytes {
-                return Error(Exceeded(PartialBytes, limits.partial_bytes, list.len(fragment)))
+            if list.len(fragment) > state.limits.partial_bytes {
+                return Error(Exceeded(PartialBytes, state.limits.partial_bytes, list.len(fragment)))
             }
-            data.partial = Some(take fragment)
+            let saved = Some(take fragment)
+            state.payload = resized(state, state.data.partial, saved)?
+            state.data.partial = take saved
             Ok(())
         },
         Cancel => Ok(()),
@@ -530,11 +577,7 @@ pub fn apply_at(mut state: State, generation: u64, take event: Event) -> Result[
     if generation != state.data.generation {
         return Error(Stale)
     }
-    let mut candidate = clone(state.data)
-    transition(mut candidate, take event, state.limits)?
-    check_size(candidate, state.limits)?
-    state.data = take candidate
-    Ok(())
+    transition(mut state, take event)
 }
 
 pub fn apply(mut state: State, take event: Event) -> Result[(), Error] {
@@ -681,17 +724,23 @@ pub fn replace_unknown(
         _ => return Error(NotReady),
     }
     let old = attempt(state, key)?
-    let mut candidate = clone(state.data)
-    list.push(mut candidate.retired, take old)
-    candidate.generation = replacement
+    // List counts and generations are fixed width in the snapshot codec.
+    let active: Delivery = Active(replacement)
+    let extra = size(old)? + size(active)?
     if let Model(_, _, _) = key {
-        candidate.model = Active(replacement)
+        state.payload = allowed(state.payload - size(state.data.model)? + extra, state.limits)?
+        state.data.model = take active
     } else {
-        let i = ordinal(candidate, key)?
-        candidate.slots[i].delivery = Active(replacement)
+        let i = ordinal(state.data, key)?
+        state
+            .payload = allowed(
+            state.payload - size(state.data.slots[i].delivery)? + extra,
+            state.limits,
+        )?
+        state.data.slots[i].delivery = take active
     }
-    check_size(candidate, state.limits)?
-    state.data = take candidate
+    list.push(mut state.data.retired, take old)
+    state.data.generation = replacement
     Ok(())
 }
 
@@ -755,7 +804,7 @@ fn check_history(state: State, model_generation: u64) -> Result[(), Error] {
 }
 
 // Reconstruct the proposal index from the reply before using any stored block offset.
-fn validate(state: State) -> Result[(), Error] {
+fn validate(state: State) -> Result[Map[String, u64], Error] {
     let data = view state.data
     if data.generation == 0 {
         return Error(Damaged)
@@ -764,10 +813,10 @@ fn validate(state: State) -> Result[(), Error] {
     let model_generation = checked_generation(data.model, 1, data.generation)?
     base.data.model = clone(data.model)
     if let Some(reply) = data.reply {
-        complete(mut base.data, clone(reply), state.limits)?
+        complete(mut base, clone(reply))?
     }
     if let Some(prefix) = data.partial {
-        transition(mut base.data, Interrupted(clone(prefix)), state.limits)?
+        transition(mut base, Interrupted(clone(prefix)))?
     }
     if list.len(data.slots) != list.len(base.data.slots) {
         return Error(Damaged)
@@ -778,7 +827,7 @@ fn validate(state: State) -> Result[(), Error] {
             return Error(Damaged)
         }
         if let Some(decision) = slot.decision {
-            decide_at(mut base.data, i, clone(decision))?
+            decide(mut base.data.slots[i], proposed(data, slot), clone(decision))?
         }
         if let Some(Decline(_)) = slot.decision {
             same(slot, base.data.slots[i])?
@@ -786,16 +835,17 @@ fn validate(state: State) -> Result[(), Error] {
         }
         let started = checked_generation(slot.delivery, model_generation, data.generation)?
         if started != 0 {
-            let key = key_for(base.data, i)?
+            let _ = key_for(base.data, i)?
             base.data.slots[i].delivery = clone(slot.delivery)
             if let Some(result) = slot.result {
-                finish(mut base.data, key, clone(result))?
+                finish(mut base.data.slots[i], proposed(data, slot), clone(result))?
             }
         } else if let Some(_) = slot.result {
             return Error(Damaged)
         }
     }
-    check_history(state, model_generation)
+    check_history(state, model_generation)?
+    Ok(clone(base.by_id))
 }
 
 /// record_bytes limits the payload, excluding the four checksum bytes.
@@ -818,9 +868,12 @@ pub fn decode(wire: Bytes, limits: Limits) -> Result[State, Error] {
         return Error(UnsupportedVersion(version))
     }
     let data: Snapshot = std.codec.decode(std.codec.of(), list.slice(wire, 0, n)) ?=> |_| Damaged
-    let state = State(data: take data, limits: clone(limits))
+    let mut state = State(data: take data, limits: clone(limits), payload: n, by_id: map.new())
     match validate(state) {
-        Ok(()) => Ok(take state),
+        Ok(take index) => {
+            state.by_id = take index
+            Ok(take state)
+        },
         Error(Exceeded(which, allowed, asked)) => Error(Exceeded(which, allowed, asked)),
         Error(_) => Error(Damaged),
     }

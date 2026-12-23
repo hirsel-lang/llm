@@ -76,6 +76,8 @@ jobs:
         hirsel.ai/llm@2/turns_laws/provider_effect_reopen
         hirsel.ai/llm@2/turns_laws/provider_read_recovery_intersection
         hirsel.ai/llm@2/turns_laws/replacement_leaves_running_sibling_settleable
+        hirsel.ai/llm@2/turns_laws/receipt_preserves_transport_id_and_raw_stop
+        hirsel.ai/llm@2/turns_laws/event_budget_matches_wire_and_refuses_atomically
         hirsel.ai/llm@2/wire_laws/anthropic_request_matches_reference
         hirsel.ai/llm@2/wire_laws/anthropic_seal_survives_replay
         hirsel.ai/llm@2/wire_laws/anthropic_whole_equals_stream_and_any_split

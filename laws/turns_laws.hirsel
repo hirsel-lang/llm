@@ -776,3 +776,102 @@ fn replacement_leaves_running_sibling_settleable() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn receipt_preserves_transport_id_and_raw_stop() -> Result[(), String] {
+    let mut assembled = llm.assembler(llm.bounds())
+    let receipt = llm.Receipt(
+        id: Some("body"),
+        request_id: Some("header"),
+        stop: Some("end_turn"),
+        usage: [],
+    )
+    llm.push(mut assembled, TextDelta(0, "ok")) ?=> |_| "text"
+    llm.push(mut assembled, Receipt(take receipt)) ?=> |_| "receipt"
+    llm.push(mut assembled, Done(Stop)) ?=> |_| "done"
+    let mut reply = llm.finish(take assembled) ?=> |_| "assemble"
+    let raw = turns.Blob(digest: "body-hash", length: 92)
+    let mut state = setup()?
+    turns.apply(mut state, ReplyComplete(turns.from_reply(reply, clone(raw)))) ?=> |_| "commit"
+    checkpoint(mut state)?
+    let Some(record) = turns.record(state) else {
+        return Error("missing reply")
+    }
+    let Stop = record.stop else {
+        return Error("lost stop")
+    }
+    if record.request_id != Some("header") || record.raw_stop != "end_turn" || record.raw != raw {
+        return Error("lost provider receipt")
+    }
+    reply.receipt.request_id = None
+    reply.receipt.stop = None
+    let absent = turns.from_reply(reply, take raw)
+    if absent.request_id != None || absent.raw_stop != "" {
+        return Error("invented provider metadata")
+    }
+    Ok(())
+}
+
+fn sequence(mut state: turns.State) -> Result[(), turns.Error] {
+    turns.apply(
+        mut state,
+        ReplyComplete(reply([
+            call("a", "{}"),
+            call("a", "{}"),
+            Text("x"),
+            call("b", "{}"),
+            call("c", "{}"),
+        ])),
+    )?
+    turns.apply(mut state, Decided("b", Edit("{\"part\":2}", "edited", policy())))?
+    turns.apply(mut state, Decided("a", Approve("empty", policy())))?
+    turns.apply(mut state, Decided("c", Decline("denied")))?
+    turns.apply(mut state, Started(first()))?
+    turns.apply(mut state, Unknown(first(), Some("lookup")))?
+    turns.apply(mut state, Finished(first(), answer()))
+}
+
+@test
+fn event_budget_matches_wire_and_refuses_atomically() -> Result[(), String] {
+    let mut full = setup()?
+    sequence(mut full) ?=> |_| "control"
+    let wire = turns.encode(full) ?=> |_| "encode"
+    let n = list.len(wire) - 4
+    let initial = turns.encode(setup()?) ?=> |_| "initial"
+    let mut cap = limits()
+    cap.record_bytes = n
+    let mut exact = turns.decode(initial, cap) ?=> |_| "exact start"
+    sequence(mut exact) ?=> |_| "overcharged"
+    if (turns.encode(exact) ?=> |_| "exact") != wire {
+        return Error("wrong snapshot")
+    }
+    cap.record_bytes = n - 1
+    let mut short = turns.decode(initial, cap) ?=> |_| "short start"
+    let Error(Exceeded(RecordBytes, allowed, asked)) = sequence(mut short) else {
+        return Error("undercharged")
+    }
+    if allowed != n - 1 || asked != n {
+        return Error("wrong limit")
+    }
+    let saved = turns.encode(short) ?=> |_| "prior"
+    let mut restored = turns.decode(saved, cap) ?=> |_| "restore"
+    let Error(
+        Exceeded(RecordBytes, _, _),
+    ) = turns.apply(mut restored, Finished(first(), answer())) else {
+        return Error("lost limit")
+    }
+    if (turns.encode(restored) ?=> |_| "after") != saved {
+        return Error("mutated")
+    }
+    let actions = turns.next(restored)
+    let Settle(key) = actions[0] else {
+        return Error("lost claim")
+    }
+    let Run(_, other) = actions[1] else {
+        return Error("lost sibling")
+    }
+    if key != first() || other != second() {
+        return Error("wrong indexed call")
+    }
+    Ok(())
+}

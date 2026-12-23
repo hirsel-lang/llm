@@ -1,0 +1,209 @@
+fn limits() -> llm.turns.Limits {
+    llm.turns.Limits(calls: 2048, record_bytes: 4194304, partial_bytes: 64)
+}
+
+fn key(turn: u64, i: u64) -> llm.turns.Key {
+    Tool("job", turn, i, "id\(i)", "args")
+}
+
+fn approval(i: u64) -> llm.turns.Event {
+    Decided(
+        "id\(i)",
+        Approve("args", llm.turns.Policy(repeat: true, input_digest: "input", kind: Read)),
+    )
+}
+
+fn current() -> llm.turns.Current {
+    llm.turns.Current(
+        repeat: true,
+        authorized: true,
+        input_digest: "input",
+        request: None,
+        lookup: false,
+    )
+}
+
+fn claimed(turn: u64, count: u64, size: u64) -> llm.turns.State {
+    let request = llm.turns.Prepared(
+        job: "job",
+        turn: turn,
+        route: llm.route.Route(
+            origin: "https://example.org",
+            credential: "grant",
+            target: llm.chat_target("model", "/v1"),
+            allows: [Tools],
+            context: 16000,
+            max_output: 500,
+            gateway: None,
+        ),
+        schema_rev: "1",
+        parser_rev: "2",
+        request: llm.turns.Blob(digest: "question", length: 64),
+        policy: llm.turns.Policy(repeat: false, input_digest: "question", kind: Paid),
+    )
+    let mut state = result.unwrap(llm.turns.start(request, limits()))
+    result.unwrap(llm.turns.apply(mut state, Started(Model("job", turn, "question"))))
+    let mut text = string.new()
+    std.string.push_repeat(mut text, "x", size)
+    let mut blocks: List[llm.Block] = [Text(take text)]
+    for i in 0u64 .. count {
+        list.push(
+            mut blocks,
+            ToolCall(llm.Call(
+                id: "id\(i)",
+                name: "check",
+                args: "{}",
+                seal: None,
+                synthetic: false,
+            )),
+        )
+    }
+    let record = llm.turns.Record(
+        request_id: Some("r"),
+        raw: llm.turns.Blob(digest: "reply", length: size),
+        raw_stop: "tool_calls",
+        message: llm.Message(role: Assistant, blocks: take blocks),
+        usage: llm.usage(),
+        stop: ToolUse,
+    )
+    result.unwrap(llm.turns.apply(mut state, ReplyComplete(take record)))
+    for i in 0u64 .. count {
+        result.unwrap(llm.turns.apply(mut state, approval(i)))
+        result.unwrap(llm.turns.apply(mut state, Started(key(turn, i))))
+    }
+    take state
+}
+
+fn finish(mut state: llm.turns.State, turn: u64, i: u64) {
+    let result_row = llm.turns.Outcome(
+        call_id: "id\(i)",
+        name: "check",
+        text: "value\(turn)-\(i)",
+        images: [],
+        failed: false,
+    )
+    result.unwrap(llm.turns.apply(mut state, Finished(key(turn, i), take result_row)))
+}
+
+fn replay(turn: u64, count: u64, size: u64) -> u64 {
+    let mut state = claimed(turn, count, size)
+    for n in 0u64 .. count {
+        if n == count / 2 {
+            let wire = result.unwrap(llm.turns.encode(state))
+            state = result.unwrap(llm.turns.decode(wire, limits()))
+            assert(
+                result.unwrap(llm.turns.recover(state, Model("job", turn, "question"), current()))
+                    == Reuse,
+            )
+            for i in 0u64 .. count {
+                let mode = result.unwrap(llm.turns.recover(state, key(turn, i), current()))
+                assert(
+                    mode
+                        == if i < count - n {
+                            RepeatRead
+                        } else {
+                            Reuse
+                        },
+                )
+            }
+        }
+        let i = count - n - 1
+        finish(mut state, turn, i)
+    }
+    let wire = result.unwrap(llm.turns.encode(state))
+    let final_state = result.unwrap(llm.turns.decode(wire, limits()))
+    let actions = llm.turns.next(final_state)
+    assert(list.len(actions) == 1)
+    let Ask(message, rows) = actions[0] else {
+        fail("missing continuation")
+    }
+    assert(list.len(message.blocks) == count + 1 && list.len(rows) == count)
+    let Text(body) = message.blocks[0] else {
+        fail("missing body")
+    }
+    assert(string.byte_len(body) == size)
+    for i in 0u64 .. count {
+        let ToolCall(call) = message.blocks[i + 1] else {
+            fail("missing call")
+        }
+        assert(call.id == "id\(i)" && call.name == "check" && call.args == "{}")
+        assert(
+            rows[i].call_id == call.id
+                && rows[i].name == call.name
+                && !rows[i].failed
+                && list.len(rows[i].images) == 0
+                && rows[i].text == "value\(turn)-\(i)",
+        )
+        assert(result.unwrap(llm.turns.recover(final_state, key(turn, i), current())) == Reuse)
+    }
+    list.len(wire)
+}
+
+fn number(argv: Args, index: u64) -> u64 {
+    result.unwrap(int.parse_uint(option.unwrap(args.get(argv, index)), 10))
+}
+
+pub fn main(argv: Args, out: Stdout, err: Stderr, clock: Clock) -> Result[(), String] waits {
+    let name = string.from(option.unwrap(args.get(argv, 0)))
+    let rounds = number(argv, 1)
+    let count = number(argv, 2)
+    let size = number(argv, 3)
+    assert(rounds > 0 && count > 0)
+    let mut checkpoints = 0u64
+    let mut prior = 0u64
+    let mut start = host.mono_ns(clock)
+    let mut elapsed = 0u64
+    if name == "replay" {
+        for t in 0u64 .. rounds {
+            checkpoints += replay(t, count, size)
+        }
+        elapsed = host.mono_ns(clock) - start
+    } else {
+        let mut state = claimed(0, count, size)
+        let wire = result.unwrap(llm.turns.encode(state))
+        let last = key(0, count - 1)
+        let today = current()
+        prior = 1
+        for n in 0u64 .. (rounds + 1) {
+            if n == 1 {
+                start = host.mono_ns(clock)
+            }
+            if name == "encode" {
+                let saved = result.unwrap(llm.turns.encode(state))
+                assert(saved == wire)
+            } else if name == "decode" {
+                state = result.unwrap(llm.turns.decode(wire, limits()))
+                assert(result.unwrap(llm.turns.recover(state, last, today)) == RepeatRead)
+            } else if name == "finish" {
+                assert(rounds < count)
+                finish(mut state, 0, count - 1 - n)
+            } else if name == "recover" {
+                assert(result.unwrap(llm.turns.recover(state, last, today)) == RepeatRead)
+            } else if name == "event" {
+                result.unwrap(llm.turns.apply(mut state, approval(count - 1)))
+            } else {
+                return Error("unknown operation")
+            }
+        }
+        elapsed = host.mono_ns(clock) - start
+        let saved = result.unwrap(llm.turns.encode(state))
+        if name == "finish" {
+            let rows = llm.turns.outcomes(state)
+            assert(list.len(rows) == rounds + 1)
+            for i in 0u64 .. list.len(rows) {
+                let j = count - list.len(rows) + i
+                assert(rows[i].call_id == "id\(j)" && rows[i].text == "value0-\(j)")
+            }
+        } else {
+            assert(saved == wire)
+        }
+        checkpoints = list.len(saved)
+    }
+    let line = "\(name) \(rounds) \(count) \(size) \(checkpoints)\n"
+    result.unwrap(stdout.write(out, line))
+    result
+        .unwrap(stderr.write(
+        err, "hirsel-perf {\"helpers\":[],\"cache_hit\":false,\"prior_ops\":\(prior),\"elapsed_ns\":\(elapsed),\"returned_bytes\":\(string.byte_len(line))}\n",
+    ))
+    Ok(())
+}
