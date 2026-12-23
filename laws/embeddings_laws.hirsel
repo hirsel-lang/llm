@@ -241,6 +241,20 @@ fn a_wrong_reply_is_refused_by_name_and_keeps_its_cost() -> Result[(), String] {
         expect(list.len(told.receipt.usage) == 1, "not one usage object")?
     }
 
+    let mut unbilled: Option[embeddings.Answer] = None
+    let plain = "{\"model\":\"embed-1\",\"data\":[{\"index\":0,\"embedding\":[3,4]}]}"
+    expect(
+        outcome(ask(Raw, false, 1), string.from(plain), mut unbilled) == "ok",
+        "a reply without usage was refused",
+    )?
+    let Some(told) = unbilled else {
+        return Error("a reply without usage left no receipt")
+    }
+    expect(
+        told.usage == llm.usage() && list.len(told.receipt.usage) == 0,
+        "a reply without usage got a cost",
+    )?
+
     let whole: List[
         (bool, String, String),
     ] = [
