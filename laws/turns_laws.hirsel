@@ -605,11 +605,16 @@ fn damaged_snapshots_and_tighter_limits() -> Result[(), String] {
             return Error("missed damaged byte")
         }
     }
-    let mut future = clone(list.slice(wire, 0, n))
-    future[0] = 3
-    seal(mut future)
-    let Error(UnsupportedVersion(3)) = turns.decode(future, limits()) else {
-        return Error("unknown version")
+    for version in [1u8, 3u8] {
+        let mut other = clone(list.slice(wire, 0, n))
+        other[0] = version
+        seal(mut other)
+        let Error(UnsupportedVersion(found)) = turns.decode(other, limits()) else {
+            return Error("another version")
+        }
+        if found != int.widen(version) {
+            return Error("wrong version")
+        }
     }
     let mut invalid = clone(list.slice(wire, 0, n))
     invalid[8] = 0
@@ -642,6 +647,41 @@ fn damaged_snapshots_and_tighter_limits() -> Result[(), String] {
     smaller.partial_bytes = 2
     let Error(Exceeded(PartialBytes, 2, 3)) = turns.decode(cut, smaller) else {
         return Error("prefix budget")
+    }
+    Ok(())
+}
+
+@test
+fn a_late_receipt_is_bounded_and_belongs_to_one_claim() -> Result[(), String] {
+    let mut state = setup()?
+    turns.apply(mut state, Unknown(model(), None)) ?=> |_| "unknown"
+    turns.replace_unknown(mut state, model(), 1, 2, model_today()) ?=> |_| "replacement"
+    turns.apply_at(mut state, 2, ReplyComplete(proposals())) ?=> |_| "reply"
+    let before = turns.encode(state) ?=> |_| "before"
+    turns.apply_at(mut state, 2, Charged(1, bill("late", 5))) ?=> |_| "late receipt"
+    let wire = turns.encode(state) ?=> |_| "after"
+    let n = list.len(wire) - 4
+    let mut tight = limits()
+    tight.record_bytes = n - 1
+    let mut short = turns.decode(before, tight) ?=> |_| "tighter limit"
+    let Error(
+        Exceeded(RecordBytes, _, asked),
+    ) = turns.apply_at(mut short, 2, Charged(1, bill("late", 5))) else {
+        return Error("receipt past the limit")
+    }
+    if asked != n || (turns.encode(short) ?=> |_| "unchanged") != before {
+        return Error("size of a receipt")
+    }
+    // The empty list ends the record, so the receipt's claim takes the place of its end.
+    let at = list.len(before) - 4
+    let mut moved = clone(list.slice(wire, 0, n))
+    if moved[at] != 1 {
+        return Error("claim position")
+    }
+    moved[at] = 2
+    seal(mut moved)
+    let Error(Damaged) = turns.decode(moved, limits()) else {
+        return Error("two bills for one call")
     }
     Ok(())
 }
@@ -889,10 +929,6 @@ fn event_budget_matches_wire_and_refuses_atomically() -> Result[(), String] {
     Ok(())
 }
 
-/// A replaced and then cancelled turn, as the release before Unusable and Charged wrote it.
-const OLD_RECORDING: String =
-    "010000000000000002000000000000000900000077617265686f75736508000000000000001300000068747470733a2f2f6578616d706c652e6f7267050000006772616e7402000000050000006d6f64656c030000002f76310100000000000000150000006d61785f636f6d706c6574696f6e5f746f6b656e7300000000010000000000000100000000000000803e000000000000f4010000000000000000000001000000310100000032080000007175657374696f6e400000000000000000080000007175657374696f6e0300000001000000020000000000000001000000010000000100000072080000006f726967696e616c7a000000000000000a000000746f6f6c5f63616c6c73010000000400000002000000010000006105000000636865636b020000007b7d00000000000000000004000000616c736f02000000010000006205000000636865636b020000007b7d000000000002000000010000006305000000636865636b020000007b7d000000000000000000000000000000000000000000000000000000000002000000030000000000000000000000000000000000000000000000020000000000000000000000000000000000000003000000000000000000000000000000000000000000000001000000000000000900000077617265686f7573650800000000000000080000007175657374696f6e010000000000000001000000060000006c6f6f6b75700152397065"
-
 fn bill(id: String, tokens: u64) -> turns.Receipt {
     let mut usage = llm.usage()
     usage.output = Some(tokens)
@@ -1080,66 +1116,6 @@ fn an_unusable_reply_keeps_its_reason_and_receipt() -> Result[(), String] {
         turns.apply(mut state, Cancel) ?=> |_| "cancel"
         checkpoint(mut state)?
         expect_bills(state, "1:b/tool_calls/9 ")?
-    }
-    Ok(())
-}
-
-@test
-fn old_recordings_read_and_take_a_late_receipt() -> Result[(), String] {
-    let mut wire: Bytes = list.new()
-    if !std.hex.decode(mut wire, string.as_bytes(OLD_RECORDING)) {
-        return Error("fixture")
-    }
-    let mut state = turns.decode(wire, limits()) ?=> |_| "refused an old recording"
-    if (turns.encode(state) ?=> |_| "encode") != wire {
-        return Error("rewrote an old recording")
-    }
-    expect_bills(state, "1:unknown 2:no-id/tool_calls/0 ")?
-    turns.apply_at(mut state, 2, Charged(1, bill("late", 5))) ?=> |_| "late receipt"
-    checkpoint(mut state)?
-    expect_bills(state, "1:late/tool_calls/5 2:no-id/tool_calls/0 ")?
-    let newer = turns.encode(state) ?=> |_| "newer"
-    for i in 0u64 .. list.len(newer) {
-        let Error(Damaged) = turns.decode(list.slice(newer, 0, i), limits()) else {
-            return Error("accepted prefix")
-        }
-    }
-    // The header alone must not add or drop the part that follows an old payload.
-    let mut without = clone(list.slice(wire, 0, list.len(wire) - 4))
-    without[0] = 2
-    seal(mut without)
-    let Error(Damaged) = turns.decode(without, limits()) else {
-        return Error("version two without its part")
-    }
-    let mut hidden = clone(list.slice(newer, 0, list.len(newer) - 4))
-    hidden[0] = 1
-    seal(mut hidden)
-    let Error(Damaged) = turns.decode(hidden, limits()) else {
-        return Error("version one with a receipt")
-    }
-    // The receipt's claim is the first number after the empty refusal and the count.
-    let mut moved = clone(list.slice(newer, 0, list.len(newer) - 4))
-    let at = list.len(wire) - 4 + 4 + 4
-    if moved[at] != 1 {
-        return Error("claim position")
-    }
-    moved[at] = 2
-    seal(mut moved)
-    let Error(Damaged) = turns.decode(moved, limits()) else {
-        return Error("two bills for one call")
-    }
-    let mut tight = limits()
-    tight.record_bytes = list.len(newer) - 4
-    let _ = turns.decode(newer, tight) ?=> |_| "exact size"
-    tight.record_bytes -= 1
-    let mut short = turns.decode(wire, tight) ?=> |_| "old at a tighter limit"
-    let Error(
-        Exceeded(RecordBytes, _, asked),
-    ) = turns.apply_at(mut short, 2, Charged(1, bill("late", 5))) else {
-        return Error("receipt past the limit")
-    }
-    if asked != list.len(newer) - 4 {
-        return Error("size of a receipt")
     }
     Ok(())
 }

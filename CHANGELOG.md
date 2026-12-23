@@ -24,7 +24,7 @@ These changes break callers of 2.0.0.
 - A gateway error on a Chat choice now gives the status in its `code`, with or without a finish reason.
   It used to be status 200, or a finished turn.
 - A Chat turn that has calls but ended with `stop` or an unknown reason now has the stop reason
-  `ToolUse`, as with the other protocols. `turns` used to refuse it. The receipt keeps the raw reason.
+  `ToolUse`, as with the other protocols. The receipt keeps the raw reason.
 - A Chat turn whose text starts after a tool call is now read. It used to fail with `Parse`.
 - Chat calls that share one index but have different IDs stay separate once the earlier one is complete.
 - `sap.Refusal` has a case `NotStrict`.
@@ -32,11 +32,7 @@ These changes break callers of 2.0.0.
   back. They used to be dropped without an error. As on the other protocols, a different model refuses
   the turn with `Unsupported(Replay)`, and a route needs `Replay` for it
   unless the list came empty.
-- `turns.Event` has the cases `Unusable`, for a whole reply that `ReplyComplete` refused, and `Charged`,
-  for a receipt that comes after the call ended, as after `Cancel`. `turns.Action` and `turns.Recovery`
-  have a case `Unusable`. A state with one of these is stored as version 2, which older code refuses.
-  Other states keep their stored form.
 
-New: modules `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,
-`policy.Wait`, `turns.receipt`, `turns.bills`, `policy.remaining_ms` and `route.carry`, which takes a conversation to another route
+New: modules `turns`, `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,
+`policy.Wait`, `policy.remaining_ms` and `route.carry`, which takes a conversation to another route
 without the reasoning sealed for the first and lists what it left out.

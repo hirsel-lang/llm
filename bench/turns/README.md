@@ -6,7 +6,8 @@ on PATH and an empty working directory outside the repository:
 ```sh
 work=$(mktemp -d)
 cp bench/turns/main.hirsel "$work"
-hirsel pack . --frozen -o "$work/llm.hpkg" > "$work/package"
+hirsel pack . --frozen -o llm.hpkg > "$work/package"
+mv llm.hpkg "$work/"
 read -r name version root < "$work/package"
 sed "s/@LLM_ROOT@/$root/" bench/turns/hirsel.hdata.in > "$work/hirsel.hdata"
 cd "$work"
@@ -35,7 +36,7 @@ recorded completions even for reads that could repeat. No model or tool runs.
 The two restarts use serialized state in the same process. Storage and process
 reopen belong to the embedding application's benchmark.
 
-For this fixture the version 1 checkpoint has 319 fixed bytes plus the text,
+For this fixture the checkpoint has 327 fixed bytes, checksum included, plus the text,
 82 bytes plus the ID length for each claim, and 22 bytes plus the ID and value
 lengths per finished result. IDs are `idI`, values are `valueT-I`, with decimal
 turn T and call I starting at zero. Finish includes its one priming result.

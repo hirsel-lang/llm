@@ -191,7 +191,10 @@ type Snapshot: codec + send {
     slots: List[Slot],
     partial: Option[Bytes],
     retired: List[Attempt],
-    cancelled: bool
+    cancelled: bool,
+    refusal: Option[Refusal],
+    // In the order they came, at most one per model claim.
+    receipts: List[(u64, Receipt)]
 }
 
 type Refusal: codec + send {
@@ -200,16 +203,10 @@ type Refusal: codec + send {
     billed: bool
 }
 
-// Follows a Snapshot only when it holds something, so older recordings keep their bytes.
-// receipts are in the order they came, at most one per model claim.
-type Extra: codec + send {
-    refusal: Option[Refusal],
-    receipts: List[(u64, Receipt)]
-}
+const VERSION: u64 = 2
 
 pub opaque type State: send {
     data: Snapshot,
-    extra: Extra,
     limits: Limits,
     payload: u64,
     by_id: Map[String, u64]
@@ -239,7 +236,7 @@ pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
     }
     let _ = allowed(size(request)?, limits)?
     let data = Snapshot(
-        version: 1,
+        version: VERSION,
         generation: 1,
         request: clone(request),
         model: Ready,
@@ -248,39 +245,15 @@ pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
         partial: None,
         retired: list.new(),
         cancelled: false,
+        refusal: None,
+        receipts: list.new(),
     )
     let n = allowed(size(data)?, limits)?
-    Ok(State(
-        data: take data,
-        extra: no_extra(),
-        limits: clone(limits),
-        payload: n,
-        by_id: map.new(),
-    ))
-}
-
-fn no_extra() -> Extra {
-    Extra(refusal: None, receipts: list.new())
-}
-
-fn extra_size(extra: Extra) -> Result[u64, Error] {
-    if let None = extra.refusal {
-        if list.len(extra.receipts) == 0 {
-            return Ok(0)
-        }
-    }
-    size(extra)
-}
-
-fn add(mut state: State, take extra: Extra) -> Result[(), Error] {
-    let n = state.payload - extra_size(state.extra)? + extra_size(extra)?
-    state.payload = allowed(n, state.limits)?
-    state.extra = take extra
-    Ok(())
+    Ok(State(data: take data, limits: clone(limits), payload: n, by_id: map.new()))
 }
 
 fn charged(state: State, generation: u64) -> Option[Receipt] {
-    for (known, saved) in state.extra.receipts {
+    for (known, saved) in state.data.receipts {
         if known == generation {
             return Some(clone(saved))
         }
@@ -342,7 +315,7 @@ fn ended(state: State) -> bool {
     if let Some(_) = state.data.partial {
         return true
     }
-    if let Some(_) = state.extra.refusal {
+    if let Some(_) = state.data.refusal {
         return true
     }
     false
@@ -355,9 +328,11 @@ fn charge(mut state: State, generation: u64, take receipt: Receipt) -> Result[()
                 Known(_) => return Error(Closed),
                 Waiting => return Error(NotReady),
                 UsageUnknown => {
-                    let mut extra = clone(state.extra)
-                    list.push(mut extra.receipts, (generation, take receipt))
-                    return add(mut state, take extra)
+                    let mut receipts = clone(state.data.receipts)
+                    list.push(mut receipts, (generation, take receipt))
+                    state.payload = resized(state, state.data.receipts, receipts)?
+                    state.data.receipts = take receipts
+                    return Ok(())
                 },
             }
         }
@@ -372,7 +347,7 @@ fn refuse(
     take receipt: Option[Receipt],
 ) -> Result[(), Error] {
     let refusal = Refusal(raw: take raw, why: take why, billed: option.is_some(receipt))
-    if let Some(old) = state.extra.refusal {
+    if let Some(old) = state.data.refusal {
         same(old, refusal)?
         if old.billed {
             return same(charged(state, claim(state.data.model)?), receipt)
@@ -386,12 +361,20 @@ fn refuse(
     if refusal.raw.digest == "" || !refuses(refusal.why) {
         return Error(Invalid)
     }
-    let mut extra = clone(state.extra)
-    extra.refusal = Some(take refusal)
+    let saved = Some(take refusal)
+    let mut receipts = clone(state.data.receipts)
     if let Some(take known) = receipt {
-        list.push(mut extra.receipts, (generation, take known))
+        list.push(mut receipts, (generation, take known))
     }
-    add(mut state, take extra)
+    let n = state.payload -
+        size(state.data.refusal)? -
+        size(state.data.receipts)?
+        + size(saved)?
+        + size(receipts)?
+    state.payload = allowed(n, state.limits)?
+    state.data.refusal = take saved
+    state.data.receipts = take receipts
+    Ok(())
 }
 
 fn claim(delivery: Delivery) -> Result[u64, Error] {
@@ -471,7 +454,7 @@ pub fn next(state: State) -> List[Action] {
     if let Some(prefix) = data.partial {
         return [Partial(clone(prefix))]
     }
-    if let Some(refusal) = state.extra.refusal {
+    if let Some(refusal) = state.data.refusal {
         return [Unusable(clone(refusal.raw), clone(refusal.why))]
     }
     let Some(reply) = data.reply else {
@@ -721,7 +704,7 @@ fn transition(mut state: State, take event: Event) -> Result[(), Error] {
     if state.data.cancelled {
         return Error(Closed)
     }
-    if let Some(_) = state.extra.refusal {
+    if let Some(_) = state.data.refusal {
         if let Unusable(raw, why, receipt) = event {
             return refuse(mut state, clone(raw), clone(why), clone(receipt))
         }
@@ -876,7 +859,7 @@ pub fn recover(state: State, key: Key, today: Current) -> Result[Recovery, Error
         if let Some(_) = data.partial {
             return Ok(ShowPartial)
         }
-        if let Some(_) = state.extra.refusal {
+        if let Some(_) = state.data.refusal {
             return Ok(Unusable)
         }
         if data.cancelled {
@@ -962,16 +945,11 @@ pub fn replace_unknown(
     Ok(())
 }
 
-/// Deterministic payload followed by four little-endian CRC-32 bytes. It is version 2 with
-/// an unusable reply or a late receipt, and version 1 without. The checksum detects
+/// Deterministic payload followed by four little-endian CRC-32 bytes. The checksum detects
 /// accidents only. The host must authenticate records exposed to deliberate changes.
 pub fn encode(state: State) -> Result[Bytes, Error] {
     let mut wire: Bytes = list.new()
     std.codec.encode(std.codec.of(), mut wire, state.data) ?=> |_| Invalid
-    if extra_size(state.extra)? > 0 {
-        wire[0] = 2
-        std.codec.encode(std.codec.of(), mut wire, state.extra) ?=> |_| Invalid
-    }
     let crc = std.crc32.hash(wire)
     std.codec.put_u32(mut wire, crc)
     Ok(take wire)
@@ -1028,16 +1006,11 @@ fn check_history(state: State, model_generation: u64) -> Result[(), Error] {
 
 // Each receipt closes one ended claim, and a claim with a reply has its bill there.
 fn check_receipts(state: State) -> Result[(), Error] {
-    let extra = Extra(refusal: clone(state.extra.refusal), receipts: list.new())
-    let n = size(state.data)? + extra_size(extra)?
-    let mut bare = State(
-        data: clone(state.data),
-        extra: take extra,
-        limits: clone(state.limits),
-        payload: n,
-        by_id: map.new(),
-    )
-    for (generation, receipt) in state.extra.receipts {
+    let mut data = clone(state.data)
+    data.receipts = list.new()
+    let n = size(data)?
+    let mut bare = State(data: take data, limits: clone(state.limits), payload: n, by_id: map.new())
+    for (generation, receipt) in state.data.receipts {
         charge(mut bare, generation, clone(receipt)) ?=> |_| Damaged
     }
     Ok(())
@@ -1085,7 +1058,7 @@ fn validate(state: State) -> Result[Map[String, u64], Error] {
         }
     }
     check_history(state, model_generation)?
-    if let Some(refusal) = state.extra.refusal {
+    if let Some(refusal) = state.data.refusal {
         if refusal.raw.digest == "" || !refuses(refusal.why) || model_generation == 0 {
             return Error(Damaged)
         }
@@ -1119,30 +1092,16 @@ pub fn decode(wire: Bytes, limits: Limits) -> Result[State, Error] {
     }
     at = 0
     let version = std.codec.take_u64(wire, mut at) ?=> |_| Damaged
-    if version != 1 && version != 2 {
+    if version != VERSION {
         return Error(UnsupportedVersion(version))
     }
     let payload = list.slice(wire, 0, n)
     at = 0
-    let mut data: Snapshot = std.codec.take_with(payload, mut at, std.codec.of()) ?=> |_| Damaged
-    data.version = 1
-    let mut extra = no_extra()
-    if version == 2 {
-        extra = std.codec.take_with(payload, mut at, std.codec.of()) ?=> |_| Damaged
-        if extra_size(extra)? == 0 {
-            return Error(Damaged)
-        }
-    }
+    let data: Snapshot = std.codec.take_with(payload, mut at, std.codec.of()) ?=> |_| Damaged
     if at != n {
         return Error(Damaged)
     }
-    let mut state = State(
-        data: take data,
-        extra: take extra,
-        limits: clone(limits),
-        payload: n,
-        by_id: map.new(),
-    )
+    let mut state = State(data: take data, limits: clone(limits), payload: n, by_id: map.new())
     match validate(state) {
         Ok(take index) => {
             state.by_id = take index
