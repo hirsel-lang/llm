@@ -268,27 +268,26 @@ pub fn openai_usage(doc: std.json.Json, chat: bool) -> llm.Usage {
     } else {
         "output_tokens_details"
     }
-    let cached = match field(doc, input_detail_key) {
-        Some(details) => number(details, "cached_tokens"),
-        None => None,
+    let mut counts = llm.usage()
+    if let Some(details) = field(doc, input_detail_key) {
+        counts.cache_read = number(details, "cached_tokens")
+        counts.cache_write = number(details, "cache_write_tokens")
+        if let Some(lifetimes) = field(details, "cache_write_tokens_details") {
+            counts.cache_write_long = number(lifetimes, "ttl_12h_tokens")
+        }
     }
-    let reasoning = match field(doc, output_detail_key) {
-        Some(details) => number(details, "reasoning_tokens"),
-        None => None,
+    if let Some(details) = field(doc, output_detail_key) {
+        counts.reasoning = number(details, "reasoning_tokens")
     }
-    llm.Usage(
-        input: number(doc, input_key),
-        output: number(doc, output_key),
-        cache_read: cached,
-        cache_write: None,
-        reasoning,
-    )
+    counts.input = number(doc, input_key)
+    counts.output = number(doc, output_key)
+    counts
 }
 
 pub fn without_cache(raw: llm.Usage, at: u64) -> Result[llm.Usage, llm.Error] {
     let mut adjusted = raw
     if let Some(total) = raw.input {
-        let cached = zero(raw.cache_read)
+        let cached = int.saturating_add(zero(raw.cache_read), zero(raw.cache_write))
         if cached > total {
             return Error(Parse(at))
         }

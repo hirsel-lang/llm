@@ -4,6 +4,7 @@
 /// Something a request needs from its route. `Schema` is one JSON Schema keyword.
 pub type Need: key + codec + send =
     Tools
+    | StrictTools
     | ForcedCall
     | UserImages
     | ToolImages
@@ -52,6 +53,8 @@ pub type Part: key + codec + send = Origin | Protocol | Path | Model | Provider 
 pub type Refused: send =
 /// Every need the route does not allow, each at the first place that has it.
     Lacks(List[Needed])
+    /// Strict mode does not accept the schema of this tool, at its first fault.
+    | NotStrict(String, strict.Fault)
     /// The request asks for more output than the route's limit.
     | OverOutput(u64)
     /// Input and output together pass the route's limit.
@@ -183,6 +186,9 @@ pub fn needs(q: llm.Request) -> Result[List[Needed], llm.Error] {
     settings(mut found, q)
     for tool in q.tools {
         note(mut found, Tools, Tool(string.from(tool.name), ""))
+        if tool.strict {
+            note(mut found, StrictTools, Tool(string.from(tool.name), ""))
+        }
         region arena {
             let Ok(doc) = std.json.parse(arena, tool.schema) else {
                 return Error(Invalid("invalid tool schema"))
@@ -229,6 +235,13 @@ pub fn check(r: Route, q: llm.Request, input_tokens: Option[u64]) -> Result[(), 
     }
     if list.len(lacking) != 0 {
         return Error(Lacks(take lacking))
+    }
+    if let Error(take refusal) = strict.check_tools(r.target.api, q.tools) {
+        if r.target.api == Gemini {
+            return Error(Rejected(Unsupported(StrictTools)))
+        }
+        let (take name, take found) = take refusal
+        return Error(NotStrict(take name, take found))
     }
     if q.max_output > r.max_output {
         return Error(OverOutput(r.max_output))

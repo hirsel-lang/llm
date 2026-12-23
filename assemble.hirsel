@@ -10,11 +10,12 @@ pub opaque type Assembler: send {
     slots: List[Slot],
     text: u64,
     usage: Usage,
+    receipt: Option[Receipt],
     stop: Option[StopReason]
 }
 
 pub fn assembler(b: Bounds) -> Assembler {
-    Assembler(bounds: b, slots: list.new(), text: 0, usage: usage(), stop: None)
+    Assembler(bounds: b, slots: list.new(), text: 0, usage: usage(), receipt: None, stop: None)
 }
 
 fn charge_text(mut a: Assembler, n: u64) -> Result[(), Error] {
@@ -189,7 +190,29 @@ pub fn merge_usage(current: Usage, update: Usage) -> Usage {
         cache_read: last(current.cache_read, update.cache_read),
         cache_write: last(current.cache_write, update.cache_write),
         reasoning: last(current.reasoning, update.reasoning),
+        cache_write_long: last(current.cache_write_long, update.cache_write_long),
     )
+}
+
+fn length(value: Option[String]) -> u64 {
+    if let Some(content) = value {
+        string.byte_len(content)
+    } else {
+        0
+    }
+}
+
+fn keep_receipt(mut a: Assembler, value: Receipt) -> Result[(), Error] {
+    if let Some(_) = a.receipt {
+        return Error(Parse(list.len(a.slots)))
+    }
+    let mut size = int.saturating_add(length(value.id), length(value.stop))
+    for entry in value.usage {
+        size = int.saturating_add(size, string.byte_len(entry))
+    }
+    charge_text(mut a, size)?
+    a.receipt = Some(clone(value))
+    Ok(())
 }
 
 fn discard_incomplete(reason: StopReason) -> bool {
@@ -279,6 +302,7 @@ pub fn push(mut a: Assembler, e: Event) -> Result[(), Error] {
             a.usage = merge_usage(a.usage, update)
             Ok(())
         },
+        Receipt(value) => keep_receipt(mut a, value),
         Done(reason) => {
             if !discard_incomplete(reason) {
                 for i in 0u64 .. list.len(a.slots) {
@@ -317,11 +341,26 @@ fn message(take slots: List[Slot], include_partial: bool) -> Message {
 }
 
 pub fn finish(take a: Assembler) -> Result[Reply, Error] {
-    let Assembler(slots: take slots, usage: counts, stop: take stop, ..) = take a
+    let Assembler(
+        slots: take slots,
+        usage: counts,
+        receipt: take kept,
+        stop: take stop,
+        ..,
+    ) = take a
     let Some(take reason) = take stop else {
         return Error(Truncated)
     }
-    Ok(Reply(message: message(take slots, false), usage: counts, stop: take reason))
+    let told = match take kept {
+        Some(take value) => take value,
+        None => receipt(),
+    }
+    Ok(Reply(
+        message: message(take slots, false),
+        usage: counts,
+        receipt: take told,
+        stop: take reason,
+    ))
 }
 
 pub fn partial(take a: Assembler) -> Message {

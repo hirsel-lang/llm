@@ -17,7 +17,7 @@ fn definition(
     request_json.text(w, mut w_text, mut fields, "name", tool.name)
     request_json.text(w, mut w_text, mut fields, "description", tool.description)
     request_json.raw(w, mut w_text, mut fields, "parameters", tool.schema)
-    request_json.flag(w, mut w_text, mut fields, "strict", false)
+    request_json.flag(w, mut w_text, mut fields, "strict", tool.strict)
 }
 
 pub fn tools(

@@ -1,0 +1,695 @@
+//! Whether a provider's strict mode takes a tool's schema as it stands. Nothing is rewritten.
+
+/// Why strict mode refuses a schema. `Root`: the whole is no object schema. `Open`: an object
+/// does not set `additionalProperties` to false. `Optional`: this property is not in `required`.
+/// `Keyword`: this keyword is not accepted here. `Value`: this keyword is, but not with this
+/// value, or it is missing. `Recursive`: a definition contains itself. `Limit`: more than the
+/// provider or this package takes of `bytes`, `depth`, `schemas`, `nesting`, `properties`,
+/// `characters`, `enum values`, `enum characters` or `strict tools`.
+pub type Why: key + codec + send =
+    Root
+    | Open
+    | Optional(String)
+    | Keyword(String)
+    | Value(String)
+    | Recursive
+    | Limit(String)
+
+/// `at` is a JSON Pointer into the schema.
+pub type Fault: key + codec + send {
+    at: String,
+    why: Why
+}
+
+const MAX_BYTES: u64 = 1048576
+
+const MAX_DEPTH: u64 = 64
+
+const MAX_SCHEMAS: u64 = 20000
+
+const MAX_TOOLS: u64 = 256
+
+type Walk: send {
+    openai: bool,
+    path: String,
+    /// Each definition as a `$ref` spells it, and its number.
+    defined: Map[String, u64],
+    names: List[String],
+    inside: bool,
+    /// Which definitions each definition refers to: `refs` from `starts[i]` up to the next start.
+    starts: List[u64],
+    refs: List[u64],
+    schemas: u64,
+    properties: u64,
+    letters: u64,
+    values: u64
+}
+
+fn fault(at: String, take why: Why) -> Fault {
+    Fault(at: string.from(at), why: take why)
+}
+
+fn push_name(mut out: String, name: String) {
+    let mut tildes = string.new()
+    string.push_replaced(mut tildes, name, "~", "~0")
+    string.push(mut out, "/")
+    string.push_replaced(mut out, tildes, "/", "~1")
+}
+
+fn push_index(mut out: String, index: u64) {
+    string.push(mut out, "/")
+    string.push_uint(mut out, index, 10, 0, '0')
+}
+
+fn below(w: Walk, name: String, take why: Why) -> Fault {
+    let mut at = string.from(w.path)
+    push_name(mut at, name)
+    Fault(at: take at, why: take why)
+}
+
+fn has(members: IndexedSpan[std.json.Member], name: String) -> bool {
+    if let Some(_) = std.json.find(members, name) {
+        true
+    } else {
+        false
+    }
+}
+
+fn code_points(value: String) -> u64 {
+    let mut count = 0u64
+    for b in string.as_bytes(value) {
+        if b & 192u8 != 128u8 {
+            count += 1
+        }
+    }
+    count
+}
+
+fn spell(mut w: Walk, value: String) -> Result[(), Fault] {
+    w.letters += code_points(value)
+    if w.openai && w.letters > 120000 {
+        return Error(fault(w.path, Limit("characters")))
+    }
+    Ok(())
+}
+
+fn accepted(openai: bool, root: bool, keyword: String) -> bool {
+    match string.from(keyword) {
+        "type"
+            | "description"
+            | "properties"
+            | "required"
+            | "additionalProperties"
+            | "items"
+            | "enum"
+            | "const"
+            | "anyOf"
+            | "$ref"
+            | "format"
+            | "pattern"
+            | "minLength"
+            | "maxLength"
+            | "minItems" => true,
+        "$defs" => root,
+        "maxItems"
+            | "multipleOf"
+            | "maximum"
+            | "exclusiveMaximum"
+            | "minimum"
+            | "exclusiveMinimum" => openai,
+        "title" | "default" | "allOf" => !openai,
+        "definitions" => root && !openai,
+        _ => false,
+    }
+}
+
+fn accepted_format(openai: bool, name: String) -> bool {
+    match string.from(name) {
+        "date-time"
+            | "time"
+            | "date"
+            | "duration"
+            | "email"
+            | "hostname"
+            | "ipv4"
+            | "ipv6"
+            | "uuid" => true,
+        "uri" => !openai,
+        _ => false,
+    }
+}
+
+/// Whether a pattern stays clear of back references, look-around and word boundaries.
+fn plain_pattern(pattern: String) -> bool {
+    let raw = string.as_bytes(pattern)
+    let mut class = false
+    let mut i = 0u64
+    while i < list.len(raw) {
+        let c = raw[i]
+        if c == b'\\' {
+            i += 1
+            if i == list.len(raw) {
+                return false
+            }
+            let next = raw[i]
+            if std.int.is_ascii_digit(next) || next == b'b' || next == b'B' || next == b'k' {
+                return false
+            }
+        } else if class {
+            class = c != b']'
+        } else if c == b'[' {
+            class = true
+        } else if c == b'(' && i + 1 < list.len(raw) && raw[i + 1] == b'?' {
+            if i + 2 >= list.len(raw) || raw[i + 2] != b':' {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+type Kinds: key {
+    object: bool,
+    array: bool
+}
+
+fn one_kind(mut found: Kinds, name: String) -> bool {
+    match string.from(name) {
+        "object" => {
+            found.object = true
+            true
+        },
+        "array" => {
+            found.array = true
+            true
+        },
+        "string" | "number" | "integer" | "boolean" | "null" => true,
+        _ => false,
+    }
+}
+
+fn kinds(value: std.json.Json) -> Option[Kinds] {
+    let mut found = Kinds(object: false, array: false)
+    match value {
+        Str(name) => if !one_kind(mut found, text.as_string(name)) {
+            return None
+        },
+        Arr(names) => {
+            if seq.len(names) == 0 {
+                return None
+            }
+            for entry in names {
+                let name = std.json.as_text(entry)?
+                if !one_kind(mut found, name) {
+                    return None
+                }
+            }
+        },
+        _ => return None,
+    }
+    Some(found)
+}
+
+fn scalar(value: std.json.Json) -> bool {
+    match value {
+        Arr(_) => false,
+        Obj(_) => false,
+        _ => true,
+    }
+}
+
+fn closed(mut w: Walk, members: IndexedSpan[std.json.Member]) -> Result[(), Fault] {
+    if let Some(False) = std.json.find(members, "additionalProperties") {} else {
+        return Error(fault(w.path, Open))
+    }
+    let mut required: Map[String, bool] = map.new()
+    if let Some(value) = std.json.find(members, "required") {
+        let Arr(names) = value else {
+            return Error(below(w, "required", Value("required")))
+        }
+        for entry in names {
+            let Some(name) = std.json.as_text(entry) else {
+                return Error(below(w, "required", Value("required")))
+            }
+            if map.get(required, name) != None {
+                return Error(below(w, "required", Value("required")))
+            }
+            let _ = map.insert(mut required, string.from(name), true)
+        }
+    }
+    if let Some(value) = std.json.find(members, "properties") {
+        let Obj(fields) = value else {
+            return Error(below(w, "properties", Value("properties")))
+        }
+        for entry in fields {
+            let name = text.as_string(entry.key)
+            if map.get(required, name) != None {
+                let _ = map.remove(mut required, name)
+            } else if w.openai {
+                let mut at = string.from(w.path)
+                string.push(mut at, "/properties")
+                push_name(mut at, name)
+                return Error(Fault(at: take at, why: Optional(string.from(name))))
+            }
+        }
+    }
+    if map.len(required) != 0 {
+        return Error(below(w, "required", Value("required")))
+    }
+    Ok(())
+}
+
+fn each(
+    mut w: Walk,
+    values: std.json.Json,
+    keyword: String,
+    depth: u64,
+    nesting: u64,
+) -> Result[(), Fault] {
+    let Arr(parts) = values else {
+        return Error(fault(w.path, Value(string.from(keyword))))
+    }
+    if seq.len(parts) == 0 {
+        return Error(fault(w.path, Value(string.from(keyword))))
+    }
+    let back = string.byte_len(w.path)
+    let mut index = 0u64
+    for part in parts {
+        push_index(mut w.path, index)
+        schema(mut w, part, keyword, depth, nesting)?
+        string.truncate(mut w.path, back)
+        index += 1
+    }
+    Ok(())
+}
+
+fn agree(
+    mut w: Walk,
+    members: IndexedSpan[std.json.Member],
+    values: std.json.Json,
+) -> Result[(), Fault] {
+    let Arr(parts) = values else {
+        return Ok(())
+    }
+    let mut kind = match std.json.find(members, "type") {
+        Some(value) => response_json.compact(value),
+        None => string.new(),
+    }
+    let mut index = 0u64
+    for part in parts {
+        if let Obj(inner) = part {
+            let mut refused = seq.len(parts) > 1
+                && (has(inner, "$ref") || has(inner, "anyOf") || has(inner, "allOf"))
+            if let Some(value) = std.json.find(inner, "type") {
+                let other = response_json.compact(value)
+                refused = refused || kind != "" && kind != other
+                kind = take other
+            }
+            if refused {
+                push_index(mut w.path, index)
+                return Error(fault(w.path, Value("allOf")))
+            }
+        }
+        index += 1
+    }
+    Ok(())
+}
+
+fn choices(mut w: Walk, value: std.json.Json) -> Result[(), Fault] {
+    let Arr(options) = value else {
+        return Error(fault(w.path, Value("enum")))
+    }
+    if seq.len(options) == 0 {
+        return Error(fault(w.path, Value("enum")))
+    }
+    w.values += seq.len(options)
+    if w.openai && w.values > 1000 {
+        return Error(fault(w.path, Limit("enum values")))
+    }
+    let mut letters = 0u64
+    for option in options {
+        if !scalar(option) {
+            return Error(fault(w.path, Value("enum")))
+        }
+        if let Some(name) = std.json.as_text(option) {
+            letters += code_points(name)
+            spell(mut w, name)?
+        }
+    }
+    if w.openai && seq.len(options) > 250 && letters > 15000 {
+        return Error(fault(w.path, Limit("enum characters")))
+    }
+    Ok(())
+}
+
+fn refer(mut w: Walk, value: std.json.Json) -> Result[(), Fault] {
+    let Some(target) = std.json.as_text(value) else {
+        return Error(fault(w.path, Value("$ref")))
+    }
+    if target == "#" {
+        if w.openai {
+            return Ok(())
+        }
+        return Error(fault(w.path, Recursive))
+    }
+    let Some(number) = map.get(w.defined, target) else {
+        return Error(fault(w.path, Value("$ref")))
+    }
+    if w.inside {
+        list.push(mut w.refs, number)
+    }
+    Ok(())
+}
+
+fn definitions(mut w: Walk, values: std.json.Json, depth: u64) -> Result[(), Fault] {
+    let Obj(entries) = values else {
+        return Error(fault(w.path, Value("$defs")))
+    }
+    let outer = w.properties
+    let back = string.byte_len(w.path)
+    w.inside = true
+    for entry in entries {
+        let name = text.as_string(entry.key)
+        push_name(mut w.path, name)
+        spell(mut w, name)?
+        list.push(mut w.starts, list.len(w.refs))
+        w.properties = 0
+        schema(mut w, entry.value, "$defs", depth, 0)?
+        string.truncate(mut w.path, back)
+    }
+    w.inside = false
+    w.properties = outer
+    Ok(())
+}
+
+fn keyword(
+    mut w: Walk,
+    members: IndexedSpan[std.json.Member],
+    name: String,
+    value: std.json.Json,
+    depth: u64,
+    nesting: u64,
+) -> Result[(), Fault] {
+    let good = match string.from(name) {
+        "description" | "title" => if let Some(_) = std.json.as_text(value) {
+            true
+        } else {
+            false
+        },
+        "properties" => {
+            let Obj(fields) = value else {
+                return Error(fault(w.path, Value("properties")))
+            }
+            w.properties += seq.len(fields)
+            if w.openai && w.properties > 5000 {
+                return Error(fault(w.path, Limit("properties")))
+            }
+            let back = string.byte_len(w.path)
+            for entry in fields {
+                let property = text.as_string(entry.key)
+                push_name(mut w.path, property)
+                spell(mut w, property)?
+                schema(mut w, entry.value, "properties", depth + 1, nesting)?
+                string.truncate(mut w.path, back)
+            }
+            true
+        },
+        "items" => {
+            schema(mut w, value, "items", depth + 1, nesting)?
+            true
+        },
+        "enum" => {
+            choices(mut w, value)?
+            true
+        },
+        "const" => {
+            if let Some(constant) = std.json.as_text(value) {
+                spell(mut w, constant)?
+            }
+            scalar(value)
+        },
+        "anyOf" => {
+            if !w.openai {
+                for entry in members {
+                    match string.from(text.as_string(entry.key)) {
+                        "anyOf" | "title" | "description" | "default" => (),
+                        _ => return Error(fault(w.path, Keyword("anyOf"))),
+                    }
+                }
+            }
+            each(mut w, value, "anyOf", depth + 1, nesting)?
+            true
+        },
+        "allOf" => {
+            agree(mut w, members, value)?
+            each(mut w, value, "allOf", depth + 1, nesting)?
+            true
+        },
+        "$ref" => {
+            refer(mut w, value)?
+            true
+        },
+        "$defs" | "definitions" => {
+            definitions(mut w, value, depth + 1)?
+            true
+        },
+        "format" => match std.json.as_text(value) {
+            Some(format) => accepted_format(w.openai, format),
+            None => false,
+        },
+        "pattern" => match std.json.as_text(value) {
+            Some(pattern) => w.openai || plain_pattern(pattern),
+            None => false,
+        },
+        "minItems" => match std.json.as_u64(value) {
+            Some(n) => w.openai || n <= 1,
+            None => false,
+        },
+        "maxItems" | "minLength" | "maxLength" => if let Some(_) = std.json.as_u64(value) {
+            true
+        } else {
+            false
+        },
+        "multipleOf"
+            | "maximum"
+            | "exclusiveMaximum"
+            | "minimum"
+            | "exclusiveMinimum" => if let Num(_) = value {
+            true
+        } else {
+            false
+        },
+        _ => true,
+    }
+    if good {
+        Ok(())
+    } else {
+        Error(fault(w.path, Value(string.from(name))))
+    }
+}
+
+/// `within` is the keyword that holds this schema, "" for the whole.
+fn schema(
+    mut w: Walk,
+    doc: std.json.Json,
+    within: String,
+    depth: u64,
+    nesting: u64,
+) -> Result[(), Fault] {
+    let Obj(members) = doc else {
+        return Error(fault(w.path, Value(string.from(within))))
+    }
+    w.schemas += 1
+    if w.schemas > MAX_SCHEMAS {
+        return Error(fault(w.path, Limit("schemas")))
+    }
+    if depth > MAX_DEPTH {
+        return Error(fault(w.path, Limit("depth")))
+    }
+    let root = within == ""
+    let mut kind = Kinds(object: false, array: false)
+    if let Some(value) = std.json.find(members, "type") {
+        let Some(read) = kinds(value) else {
+            return Error(below(w, "type", Value("type")))
+        }
+        kind = read
+    } else if w.openai
+        && !has(members, "enum")
+        && !has(members, "const")
+        && !has(members, "anyOf")
+        && !has(members, "$ref") {
+        return Error(fault(w.path, Value("type")))
+    }
+    let level = if kind.object || kind.array {
+        nesting + 1
+    } else {
+        nesting
+    }
+    if w.openai && level > 10 {
+        return Error(fault(w.path, Limit("nesting")))
+    }
+    for entry in members {
+        let name = text.as_string(entry.key)
+        if !accepted(w.openai, root, name) {
+            return Error(below(w, name, Keyword(string.from(name))))
+        }
+    }
+    if kind.object
+        || has(members, "properties")
+        || has(members, "required")
+        || has(members, "additionalProperties") {
+        closed(mut w, members)?
+    }
+    if w.openai && kind.array && !has(members, "items") {
+        return Error(fault(w.path, Value("items")))
+    }
+    let back = string.byte_len(w.path)
+    for entry in members {
+        let name = text.as_string(entry.key)
+        push_name(mut w.path, name)
+        keyword(mut w, members, name, entry.value, depth, level)?
+        string.truncate(mut w.path, back)
+    }
+    Ok(())
+}
+
+/// A definition that contains itself, by number.
+fn cycle(w: Walk) -> Option[u64] {
+    let count = list.len(w.starts)
+    let mut state: Bytes = list.new()
+    list.fill(mut state, count, 0)
+    for first in 0u64 .. count {
+        if state[first] != 0 {
+            continue
+        }
+        let mut open: List[(u64, u64)] = list.new()
+        list.push(mut open, (first, w.starts[first]))
+        state[first] = 1
+        while list.len(open) != 0 {
+            let top = list.len(open) - 1
+            let (number, next) = open[top]
+            let end = if number + 1 == count {
+                list.len(w.refs)
+            } else {
+                w.starts[number + 1]
+            }
+            if next == end {
+                state[number] = 2
+                let _ = list.pop(mut open)
+                continue
+            }
+            open[top] = (number, next + 1)
+            let target = w.refs[next]
+            if state[target] == 1 {
+                return Some(target)
+            }
+            if state[target] == 0 {
+                state[target] = 1
+                list.push(mut open, (target, w.starts[target]))
+            }
+        }
+    }
+    None
+}
+
+fn define(mut w: Walk, members: IndexedSpan[std.json.Member]) -> Result[(), Fault] {
+    for entry in members {
+        let group = text.as_string(entry.key)
+        if group != "$defs" && group != "definitions" {
+            continue
+        }
+        let Obj(entries) = entry.value else {
+            continue
+        }
+        for definition in entries {
+            let mut name = string.from("#/")
+            string.push(mut name, group)
+            push_name(mut name, text.as_string(definition.key))
+            if map.get(w.defined, name) != None {
+                return Error(below(w, group, Value(string.from(group))))
+            }
+            let _ = map.insert(mut w.defined, string.from(name), list.len(w.names))
+            list.push(mut w.names, take name)
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a schema that strict mode does not accept, at its first fault. A keyword the
+/// provider's page does not name is refused too. Read on 2026-12-23:
+///
+/// - Chat and Responses follow "Supported schemas" in
+///   <https://developers.openai.com/api/docs/guides/structured-outputs>. The page does not say
+///   how it counts its 10 levels of nesting; here each object or array inside another is one.
+/// - Messages follows
+///   <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules>. It
+///   accepts `minLength` and `maxLength` but does not enforce them, and it can still find an
+///   accepted schema too complex.
+/// - Gemini has no strict tools.
+///
+/// The package's own limits come first: 1 MiB, 64 schemas inside one another, 20,000 in all.
+pub fn check(api: llm.Api, schema_text: String) -> Result[(), Fault] {
+    if api == Gemini {
+        return Error(fault("", Keyword("strict")))
+    }
+    if string.byte_len(schema_text) > MAX_BYTES {
+        return Error(fault("", Limit("bytes")))
+    }
+    let mut w = Walk(
+        openai: api != Anthropic,
+        path: "",
+        defined: map.new(),
+        names: list.new(),
+        inside: false,
+        starts: list.new(),
+        refs: list.new(),
+        schemas: 0,
+        properties: 0,
+        letters: 0,
+        values: 0,
+    )
+    region arena {
+        let doc = match std.json.parse(arena, schema_text) {
+            Ok(parsed) => parsed,
+            Error(Depth) => return Error(fault("", Limit("depth"))),
+            Error(_) => return Error(fault("", Root)),
+        }
+        let Obj(members) = doc else {
+            return Error(fault("", Root))
+        }
+        let Some(kind) = std.json.find(members, "type") else {
+            return Error(fault("", Root))
+        }
+        if std.json.as_text(kind) != Some("object") || w.openai && has(members, "anyOf") {
+            return Error(fault("", Root))
+        }
+        define(mut w, members)?
+        schema(mut w, doc, "", 1, 0)?
+    }
+    if !w.openai {
+        if let Some(number) = cycle(w) {
+            let name = view w.names[number]
+            return Error(fault(string.slice(name, 1, string.byte_len(name)), Recursive))
+        }
+    }
+    Ok(())
+}
+
+/// Checks each tool that asks for strict mode, and names the first one refused.
+pub fn check_tools(api: llm.Api, tools: List[llm.ToolDef]) -> Result[(), (String, Fault)] {
+    let mut count = 0u64
+    for tool in tools {
+        if !tool.strict {
+            continue
+        }
+        count += 1
+        if api == Anthropic && count > MAX_TOOLS {
+            return Error((string.from(tool.name), fault("", Limit("strict tools"))))
+        }
+        if let Error(take found) = check(api, tool.schema) {
+            return Error((string.from(tool.name), take found))
+        }
+    }
+    Ok(())
+}

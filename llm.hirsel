@@ -49,10 +49,13 @@ pub type Media: codec + send {
     data: Bytes
 }
 
+/// `strict` asks the provider to hold the model to the schema. It is sent as given, so
+/// `strict.check` must accept it for the protocol.
 pub type ToolDef: codec + send {
     name: String,
     description: String,
-    schema: String
+    schema: String,
+    strict: bool = false
 }
 
 pub type ToolChoice: codec + send = Auto | Required | Forbidden | Named(String)
@@ -84,12 +87,27 @@ pub type Request: codec + send {
     cache: Cache
 }
 
+/// Token counts, None where the provider sent none. `input` leaves out what was read from or
+/// written to the cache. `cache_write_long` is the part of `cache_write` with the provider's
+/// longer lifetime, and `reasoning` is part of `output`.
 pub type Usage: key + codec {
     input: Option[u64],
     output: Option[u64],
     cache_read: Option[u64],
     cache_write: Option[u64],
-    reasoning: Option[u64]
+    reasoning: Option[u64],
+    cache_write_long: Option[u64] = None
+}
+
+/// What the provider itself said about one attempt. `id` is the reply's ID from its body and
+/// `request_id` the one from a response header, for the provider's support. `stop` is the stop
+/// reason as spelled there. `usage` holds the usage objects as sent, with any cost: the last
+/// one, and before it the one that opened the reply if both count.
+pub type Receipt: codec + send {
+    id: Option[String],
+    request_id: Option[String],
+    stop: Option[String],
+    usage: List[String]
 }
 
 pub type StopReason: codec + send = Stop | Length | ToolUse | Refused | Filtered | Other(String)
@@ -106,11 +124,14 @@ pub type Event: codec + send =
     | ToolCallEnd(u64)
     | SyntheticCall(u64)
     | Usage(Usage)
+    /// Once for each attempt the provider answered, also a failed one, and before `Done`.
+    | Receipt(Receipt)
     | Done(StopReason)
 
 pub type Reply: send {
     message: Message,
     usage: Usage,
+    receipt: Receipt,
     stop: StopReason
 }
 
@@ -133,6 +154,7 @@ pub type Feature: key =
     | CacheKey
     | CacheHandle
     | Replay
+    | StrictTools
 
 /// Whether the provider lets a failed request be sent again.
 pub type Again: key + send =
@@ -218,7 +240,18 @@ pub fn bounds() -> Bounds {
 }
 
 pub fn usage() -> Usage {
-    Usage(input: None, output: None, cache_read: None, cache_write: None, reasoning: None)
+    Usage(
+        input: None,
+        output: None,
+        cache_read: None,
+        cache_write: None,
+        reasoning: None,
+        cache_write_long: None,
+    )
+}
+
+pub fn receipt() -> Receipt {
+    Receipt(id: None, request_id: None, stop: None, usage: list.new())
 }
 
 pub fn request(system: String, max_output: u64) -> Request {

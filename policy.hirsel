@@ -77,9 +77,14 @@ pub type Plan: send {
     wall_ms: Option[u64]
 }
 
+/// One failed attempt, with what it is known to have cost. `receipt` is None when the provider
+/// gave no answer. If the attempt had already delivered output, `on` saw the same usage and
+/// receipt, so count them only once.
 pub type Attempt: send {
     route: u64,
-    error: llm.Error
+    error: llm.Error,
+    usage: llm.Usage,
+    receipt: Option[llm.Receipt]
 }
 
 pub type Failed: send {
@@ -189,6 +194,24 @@ fn retry_is_bounded(p: Retry) -> bool {
     false
 }
 
+/// A wait to store and take up again after a restart, on the wall clock.
+pub type Wait: key + codec + send {
+    from_ms: u64,
+    wait_ms: u64
+}
+
+/// What is left of the wait at `now_ms`. A clock that went back never makes it longer than
+/// `wait_ms`, and one that jumped past the end leaves nothing.
+pub fn remaining_ms(w: Wait, now_ms: u64) -> u64 {
+    if now_ms <= w.from_ms {
+        return w.wait_ms
+    }
+    int.saturating_sub(w.wait_ms, now_ms - w.from_ms)
+}
+
+/// Tries the routes of `plan` until one delivers output, then stays with it. Usage and receipt
+/// of an attempt reach `on` only with that output. Those of an attempt that delivered none are in
+/// its `Attempt`.
 pub fn stream(
     clock: Clock,
     plan: Plan,
@@ -214,6 +237,8 @@ pub fn stream(
         }
         let current = view plan.routes[route]
         let mut delivered = false
+        let mut usage = llm.usage()
+        let mut receipt: Option[llm.Receipt] = None
         started += 1
         let wall_ms = if let Some(ms) = plan.wall_ms {
             Some(int.saturating_add(ms, (sending - begun) / 1000000))
@@ -229,7 +254,31 @@ pub fn stream(
             deadline_ns,
             wall_ms,
             scoped fn(event: llm.Event) -> live.Control waits {
-                delivered = true
+                match event {
+                    Usage(counts) => {
+                        usage = llm.merge_usage(usage, counts)
+                        if !delivered {
+                            return Continue
+                        }
+                    },
+                    Receipt(value) => {
+                        receipt = Some(clone(value))
+                        if !delivered {
+                            return Continue
+                        }
+                    },
+                    _ => if !delivered {
+                        delivered = true
+                        if usage != llm.usage() && on(Usage(usage)) == Stop {
+                            return Stop
+                        }
+                        if let Some(value) = receipt {
+                            if on(Receipt(clone(value))) == Stop {
+                                return Stop
+                            }
+                        }
+                    },
+                }
                 on(event)
             },
         )
@@ -239,17 +288,17 @@ pub fn stream(
         }
         let now = host.mono_ns(clock)
         if delivered || !falls_through(issue) {
-            list.push(mut attempts, Attempt(route, error: take issue))
+            list.push(mut attempts, Attempt(route, error: take issue, usage, receipt: take receipt))
             return Error(exhausted(take attempts, None))
         }
         if now >= deadline_ns {
-            list.push(mut attempts, Attempt(route, error: take issue))
+            list.push(mut attempts, Attempt(route, error: take issue, usage, receipt: take receipt))
             return Error(exhausted(take attempts, Some(Deadline)))
         }
         let left = (deadline_ns - now) / 1000000
         let retry = delay_ms(plan.retry, issue, started, now / 1000000, left, mut rng)
         let provider = hint(issue)
-        list.push(mut attempts, Attempt(route, error: take issue))
+        list.push(mut attempts, Attempt(route, error: take issue, usage, receipt: take receipt))
         if let Some(ms) = retry {
             if ms > 0 {
                 host.sleep_until(clock, std.clock.deadline_after_ms(now, ms))

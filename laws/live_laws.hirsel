@@ -14,13 +14,7 @@ fn serve_net(take work: (Tasks, Net, Clock, Served[NetOp])) waits {
     let _ = std.sim.net.serve(tasks, net, network, mut deterministic, clock, take port)
 }
 
-fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
-    let (take welcome, clock, take head_text, take payload, hold) = take work
-    let mut accepting = take welcome
-    let (take socket, _) = result.unwrap(host.accept(mut accepting, Never))
-    let (take source, take sink) = net.split(take socket)
-    let mut reader = take source
-    let mut writer = take sink
+fn read_request(mut reader: ReadHalf) -> bool waits {
     let mut request: Bytes = list.with_capacity(4096)
     let mut head = std.http1.head()
     loop {
@@ -30,7 +24,7 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
         let count = result
             .unwrap(host.recv_bounded(mut reader, mut request, 4096 - list.len(request), Never))
         if count == 0 {
-            return list.len(request) == 0
+            return false
         }
     }
     let mut body_length = 0u64
@@ -58,14 +52,27 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
             Never,
         ))
         if count == 0 {
-            return list.len(request) == 0
+            return false
         }
+    }
+    true
+}
+
+fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
+    let (take welcome, clock, take head_text, take payload, hold) = take work
+    let mut accepting = take welcome
+    let (take socket, _) = result.unwrap(host.accept(mut accepting, Never))
+    let (take source, take sink) = net.split(take socket)
+    let mut reader = take source
+    let mut writer = take sink
+    if !read_request(mut reader) {
+        return true
     }
     result.unwrap(std.http.write_wire(mut writer, head_text, payload, clock, 5000000000))
     if !hold {
         return true
     }
-    list.clear(mut request)
+    let mut request: Bytes = list.with_capacity(4096)
     match host.recv_bounded(mut reader, mut request, 4096, Never) {
         Ok(0) => true,
         Error(Reset) => true,
@@ -532,5 +539,207 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
         return Error("wrong destination saw request bytes")
     }
     let _ = std.task.cancel_join(take sim)
+    Ok(())
+}
+
+/// Answers one request after another and tells when each had arrived, in milliseconds.
+fn send_replies(take work: (Listener, Clock, Sender[u64], List[(Bytes, Bytes)])) waits {
+    let (take welcome, clock, take sent, take replies) = take work
+    let mut accepting = take welcome
+    for (head, body) in replies {
+        let (take socket, _) = result.unwrap(host.accept(mut accepting, Never))
+        let (take source, take sink) = net.split(take socket)
+        let mut reader = take source
+        let mut writer = take sink
+        if !read_request(mut reader) {
+            return
+        }
+        let _ = channel.send(sent, host.mono_ns(clock) / 1000000)
+        result.unwrap(std.http.write_wire(mut writer, head, body, clock, 60000000000))
+    }
+}
+
+type Planned: send {
+    clock: Clock,
+    plan: policy.Plan,
+    deadline_ms: u64
+}
+
+fn run_plan(take work: Planned) -> Result[(llm.Reply, List[policy.Attempt]), policy.Failed] waits {
+    let mut rng = std.rand.new(4038, 8)
+    policy.complete(
+        work.clock,
+        work.plan,
+        mut rng,
+        prompt(),
+        llm.bounds(),
+        work.deadline_ms * 1000000,
+    )
+}
+
+type Timeline: send {
+    sends: List[u64],
+    reply: Option[llm.Reply],
+    attempts: List[policy.Attempt]
+}
+
+/// Runs a plan with one route and two attempts from 1,000 ms on, and stops it at `cancel_ms`.
+fn timeline(
+    tasks: Tasks,
+    replies: List[(Bytes, Bytes)],
+    deadline_ms: u64,
+    cancel_ms: Option[u64],
+) -> Result[Timeline, String] waits {
+    let (take world, clock) = std.sim.world.new(4038, 1000000000, 1000)
+    let driver = task.spawn(tasks, bytes 65536, take world, std.sim.world.drive_until_cancelled)
+    let (net, take port) = provide.net(bytes 65536)
+    let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, PublicWeb1, settings()))
+    let (
+        take listener,
+        address,
+    ) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+    let (take sent, take times): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let script: List[(Bytes, Bytes)] = clone(replies)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        (take listener, clock, take sent, take script),
+        send_replies,
+    )
+    let mut origin = string.from("http://127.0.0.1:")
+    string.push_uint(mut origin, int.widen(address.port), 10, 0, '0')
+    let endpoint = result.unwrap(std.http_client.endpoint(std.http_client.handle(pool), origin))
+    let mut routes: List[policy.Route] = list.new()
+    list.push(mut routes, policy.Route(endpoint: take endpoint, key: None, target: route()))
+    let mut backoff = policy.fixed_backoff(100)
+    backoff.max_attempts = Some(2)
+    let retry = policy.Retry(backoff, retry_after_cap_ms: 10000)
+    let work = Planned(
+        clock,
+        plan: policy.Plan(routes: take routes, start: 0, retry: take retry, wall_ms: None),
+        deadline_ms,
+    )
+    let running = task.spawn(tasks, bytes 4194304, take work, run_plan)
+    let mut found = Timeline(sends: list.new(), reply: None, attempts: list.new())
+    if let Some(at) = cancel_ms {
+        host.sleep_until(clock, at * 1000000)
+        match std.task.cancel_join(take running) {
+            Error(Cancelled(_)) => (),
+            _ => return Error("the plan had ended before it was cancelled"),
+        }
+        host.sleep_until(clock, 9000000000)
+    } else {
+        match task.join(take running) {
+            Ok(Ok((take reply, take attempts))) => {
+                found.reply = Some(take reply)
+                found.attempts = take attempts
+            },
+            Ok(Error(take failed)) => {
+                let policy.Failed(attempts: take attempts, ..) = take failed
+                found.attempts = take attempts
+            },
+            Error(_) => return Error("the plan did not run"),
+        }
+    }
+    let _ = std.task.cancel_join(take server)
+    while let Ok(at) = channel.receive(times) {
+        list.push(mut found.sends, at)
+    }
+    let _ = std.task.cancel_join(take sim)
+    let _ = std.task.cancel_join(take driver)
+    Ok(take found)
+}
+
+fn expect(ok: bool, message: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(string.from(message))
+    }
+}
+
+/// bug: a request goes out again before the provider allows it, past the deadline, against its
+/// veto, after output or after a cancel, or a failed attempt loses its request ID or cost.
+/// oracle: the send times by hand from each header and deadline, seen by the server.
+@test
+fn provider_retry_boundaries(tasks: Tasks) -> Result[(), String] waits {
+    let answer: (
+        Bytes,
+        Bytes,
+    ) = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: q-2\r\nConnection: close\r\n\r\n",
+        b"data: {\"id\":\"r-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Four\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+    )
+    let wait: (
+        Bytes,
+        Bytes,
+    ) = (
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nX-Request-Id: q-1\r\nRetry-After-Ms: 1500\r\nConnection: close\r\n\r\n",
+        b"",
+    )
+    let reopened = timeline(tasks, [clone(wait), clone(answer)], 5000, None)?
+    expect(reopened.sends == [1000, 2500], "not sent again at the time the provider named")?
+    expect(list.len(reopened.attempts) == 1, "the refused attempt is not in the log")?
+    let Some(refused) = reopened.attempts[0].receipt else {
+        return Error("a refusal left no receipt")
+    }
+    expect(refused.request_id == Some("q-1"), "a refusal lost its request ID")?
+    let Some(reply) = reopened.reply else {
+        return Error("the second attempt gave no reply")
+    }
+    expect(
+        reply.receipt.request_id == Some("q-2") && reply.receipt.id == Some("r-2"),
+        "the reply has another attempt's IDs",
+    )?
+    expect(reply.usage.input == Some(7), "the reply lost its usage")?
+
+    let cancelled = timeline(tasks, [clone(wait), clone(answer)], 5000, Some(1200))?
+    expect(cancelled.sends == [1000], "sent again after a cancel")?
+
+    let mut cases: List[((Bytes, Bytes), u64, Option[u64], Option[String])] = list.new()
+    let late: (
+        Bytes,
+        Bytes,
+    ) = (
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 3\r\nConnection: close\r\n\r\n",
+        b"",
+    )
+    list.push(mut cases, (take late, 3500, None, None))
+    let vetoed: (
+        Bytes,
+        Bytes,
+    ) = (
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nX-Request-Id: q-1\r\nX-Should-Retry: false\r\nConnection: close\r\n\r\n",
+        b"",
+    )
+    list.push(mut cases, (take vetoed, 5000, None, None))
+    let partial: (
+        Bytes,
+        Bytes,
+    ) = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: q-2\r\nConnection: close\r\n\r\n",
+        b"data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fo\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1}}\n\n",
+    )
+    list.push(mut cases, (take partial, 5000, Some(7), Some("r-1")))
+    let silent: (
+        Bytes,
+        Bytes,
+    ) = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: q-2\r\nConnection: close\r\n\r\n",
+        b"data: {\"id\":\"r-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1}}\n\ndata: {\"error\":{\"code\":\"overloaded_error\"}}\n\n",
+    )
+    list.push(mut cases, (take silent, 5000, Some(7), Some("r-1")))
+    for (first, deadline_ms, input, id) in cases {
+        let found = timeline(tasks, [clone(first), clone(answer)], deadline_ms, None)?
+        expect(found.sends == [1000], "sent again where that is not allowed")?
+        expect(list.len(found.attempts) == 1, "not one attempt")?
+        expect(found.attempts[0].usage.input == input, "a failed attempt lost its cost")?
+        let Some(told) = found.attempts[0].receipt else {
+            return Error("an answered attempt left no receipt")
+        }
+        expect(told.id == id, "a failed attempt lost its reply ID")?
+    }
     Ok(())
 }

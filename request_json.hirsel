@@ -210,6 +210,13 @@ pub fn validate(
         }
         let _ = map.insert(mut names, string.from(tool.name), true)
     }
+    if let Error(refusal) = strict.check_tools(t.api, r.tools) {
+        if t.api == Gemini {
+            return Error(Unsupported(StrictTools))
+        }
+        let (name, found) = refusal
+        return Error(Invalid("strict mode refuses the schema of \(name) at \"\(found.at)\""))
+    }
     if let Named(name) = r.choice {
         if map.get(names, name) == None {
             return Error(Invalid("unknown tool choice"))

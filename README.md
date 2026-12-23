@@ -21,10 +21,16 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   allows them; the text of a failed one must be a JSON object with an `error` member.
   Messages takes no image in a failed result. `continues` refuses to move a conversation to a different endpoint,
   protocol, model or provider.
+- `strict` checks a tool's schema against the rules of strict tool use. Set `strict` on a
+  `ToolDef` to ask for it. The route must allow `StrictTools`, and a schema the provider does not
+  accept is refused before anything is sent, with the place of its first fault. The schema is
+  never rewritten: `sap.schema` writes members such as `$schema` that strict mode does not take.
+  Gemini has no strict tools.
 - `live` sends a request on a caller-provided `std.http_client.Endpoint`.
   Pass the absolute monotonic deadline and a `Secret` scoped to the
   endpoint. Set the pool's `decode` to false and `redirects` to `Return`.
-  Calls request identity encoding and reject unsupported response encodings.
+  Calls request identity encoding and reject unsupported response encodings. `exchange` sets
+  its `found` argument to the request ID of the response, also when that is an error.
 - `policy` adds retry and ordered routing. Bound its `Backoff` (from `fixed_backoff` or
   `exponential_backoff`) with `max_attempts` or `deadline_ms`.
   Retries follow the official clients: 408, 409, 429 and 5xx (Gemini: 408, 429, 500, 502,
@@ -34,6 +40,8 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   read (wrong content type or encoding, unknown content) also ends the plan: the model may
   have run. A failed stream first delivers any tool call still held back. Unknown POST
   delivery ends the attempt. An HTTP-date retry requires the caller's wall-time sample.
+  Each `Attempt` has the usage and receipt of a request that failed. A `Wait` can be stored, and
+  `remaining_ms` gives what is left of it after a restart.
 - `sap` prepares a schema from a caller-supplied `std.codec.Codec[T]`.
   Generate a tool's schema with `schema`, repair tool arguments with `parse`,
   or use `partial` with a caller-defined preview type. Final values pass
@@ -46,8 +54,14 @@ A successful `llm.finish` requires a provider terminal. Only a successful
 turn should be replayed or used to call a tool. A turn that ends at a length
 limit, a filter or a refusal omits tool calls whose arguments were cut off;
 `llm.partial` keeps them as unfinished blocks. Usage fields are optional
-snapshots. Input excludes cached tokens, and output includes reasoning
-tokens where the provider reports them.
+snapshots. Input excludes tokens read from or written to the cache, and
+output includes reasoning tokens where the provider reports them.
+
+Every attempt the provider answered gives one `Receipt`: the reply's ID, the
+request ID from the response headers, the stop reason as the provider spells
+it, and its usage objects as sent, with any cost. `Reply.receipt` holds the
+receipt of the attempt that answered. IDs, stop reason and usage count towards
+`Bounds.text_bytes`, except the request ID, which the HTTP head limits.
 
 Provider signatures and reasoning metadata stay on their original blocks.
 A signed replay checks the request's API and model. Chat targets expose an

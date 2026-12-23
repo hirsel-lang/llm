@@ -33,8 +33,10 @@ jobs:
         hirsel.ai/llm@2/live_laws/no_retry_after_delivery
         hirsel.ai/llm@2/live_laws/second_route_answers
         hirsel.ai/llm@2/live_laws/stop_closes_connection
+        hirsel.ai/llm@2/live_laws/provider_retry_boundaries
         hirsel.ai/llm@2/policy_laws/delay_decision
         hirsel.ai/llm@2/policy_laws/refusals_follow_the_official_clients
+        hirsel.ai/llm@2/policy_laws/a_stored_wait_never_grows
         hirsel.ai/llm@2/route_laws/a_conversation_stays_on_its_route
         hirsel.ai/llm@2/route_laws/a_gateway_request_is_held_to_one_provider
         hirsel.ai/llm@2/route_laws/budgets_hold_at_their_edges
@@ -42,6 +44,8 @@ jobs:
         hirsel.ai/llm@2/route_laws/provider_prompt_prefix_stable
         hirsel.ai/llm@2/route_laws/provider_route_preserves_tool_images
         hirsel.ai/llm@2/route_laws/schema_keywords_are_read_from_schema_positions
+        hirsel.ai/llm@2/route_laws/strict_is_sent_only_when_asked
+        hirsel.ai/llm@2/route_laws/strict_schemas_follow_the_published_rules
         hirsel.ai/llm@2/sap_corpus/baml_basics
         hirsel.ai/llm@2/sap_corpus/baml_class
         hirsel.ai/llm@2/sap_corpus/baml_enum
@@ -66,6 +70,12 @@ jobs:
         hirsel.ai/llm@2/turns_laws/refused_reply_leaves_room_for_terminal_answer
         hirsel.ai/llm@2/turns_laws/stale_attempt_leaves_active_claim
         hirsel.ai/llm@2/turns_laws/uncertain_delivery_keeps_its_identity
+        hirsel.ai/llm@2/turns_laws/damaged_snapshots_and_tighter_limits
+        hirsel.ai/llm@2/turns_laws/explicit_replacement_preserves_both_receipts_and_fences_old_workers
+        hirsel.ai/llm@2/turns_laws/prepared_request_binds_tool_schema_on_equal_route
+        hirsel.ai/llm@2/turns_laws/provider_effect_reopen
+        hirsel.ai/llm@2/turns_laws/provider_read_recovery_intersection
+        hirsel.ai/llm@2/turns_laws/replacement_leaves_running_sibling_settleable
         hirsel.ai/llm@2/wire_laws/anthropic_request_matches_reference
         hirsel.ai/llm@2/wire_laws/anthropic_seal_survives_replay
         hirsel.ai/llm@2/wire_laws/anthropic_whole_equals_stream_and_any_split
@@ -81,7 +91,10 @@ jobs:
         hirsel.ai/llm@2/wire_laws/responses_request_matches_reference
         hirsel.ai/llm@2/wire_laws/stream_errors_carry_their_documented_status
         hirsel.ai/llm@2/wire_laws/terminal_contracts_and_whole_stream_parity
-      floors: '{". --grant Tasks": 47}'
+        hirsel.ai/llm@2/wire_laws/provider_fragmented_tools
+        hirsel.ai/llm@2/wire_laws/provider_incomplete_turn_no_effect
+        hirsel.ai/llm@2/wire_laws/provider_usage_once
+      floors: '{". --grant Tasks": 69}'
 
   consumer:
     runs-on: ubuntu-24.04

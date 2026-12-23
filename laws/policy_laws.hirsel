@@ -103,3 +103,20 @@ fn refusals_follow_the_official_clients() -> Result[(), String] {
     }
     Ok(())
 }
+
+/// bug: a clock that was set back makes a stored wait longer than the provider asked for, or one
+/// that jumped ahead makes it wrap around.
+/// oracle: the wait and the time already gone, by hand.
+@test
+fn a_stored_wait_never_grows() -> Result[(), String] {
+    let wait = policy.Wait(from_ms: 1000, wait_ms: 1500)
+    let cases: List[
+        (u64, u64),
+    ] = [(1000, 1500), (2000, 500), (2500, 0), (90000, 0), (999, 1500), (0, 1500)]
+    for (now, left) in cases {
+        if policy.remaining_ms(wait, now) != left {
+            return Error("wrong rest of a wait")
+        }
+    }
+    Ok(())
+}

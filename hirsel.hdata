@@ -11,6 +11,8 @@ pkg_v1.Package(
         ("request_json.hirsel", "request_json"),
         ("framing.hirsel", "framing"),
         ("response_json.hirsel", "response_json"),
+        ("receipt.hirsel", "receipt"),
+        ("strict.hirsel", "strict"),
         ("retry_hint.hirsel", "retry_hint"),
         ("anthropic.hirsel", "anthropic"),
         ("anthropic_decode.hirsel", "anthropic"),

@@ -31,6 +31,7 @@ type State: send {
     blocks: u64,
     text_bytes: u64,
     counts: llm.Usage,
+    notes: receipt.Notes,
     terminal: bool
 }
 
@@ -49,6 +50,7 @@ fn state(b: llm.Bounds) -> State {
         blocks: 0,
         text_bytes: 0,
         counts: llm.usage(),
+        notes: receipt.notes(),
         terminal: false,
     )
 }
@@ -407,6 +409,26 @@ fn incomplete_reason(doc: std.json.Json, at: u64) -> Result[llm.StopReason, llm.
     Ok(Other(string.from(reason)))
 }
 
+fn account(mut progress: State, doc: std.json.Json) -> Result[(), llm.Error] {
+    let cap = progress.b.text_bytes
+    if let Some(id) = response_json.value(doc, "id") {
+        receipt.id(mut progress.notes, id, mut progress.text_bytes, cap)?
+    }
+    if let Some(counts) = response_json.field(doc, "usage") {
+        receipt.latest(mut progress.notes, counts, mut progress.text_bytes, cap)?
+        progress
+            .counts = llm.merge_usage(progress.counts, response_json.openai_usage(counts, false))
+    }
+    let mut stop = response_json.value(doc, "status")
+    if let Some(details) = response_json.field(doc, "incomplete_details") {
+        stop = response_json.value(details, "reason")
+    }
+    if let Some(reason) = stop {
+        receipt.stop(mut progress.notes, reason, mut progress.text_bytes, cap)?
+    }
+    Ok(())
+}
+
 fn final_response(
     t: llm.Target,
     mut progress: State,
@@ -439,10 +461,6 @@ fn final_response(
         }
         index += 1
     }
-    if let Some(counts) = response_json.field(doc, "usage") {
-        progress
-            .counts = llm.merge_usage(progress.counts, response_json.openai_usage(counts, false))
-    }
     let mut refusal = false
     for item in progress.items {
         for part in item.parts {
@@ -470,6 +488,7 @@ fn final_response(
         }
     }
     list.push(mut out, Usage(response_json.without_cache(progress.counts, at)?))
+    receipt.send(mut progress.notes, mut out)
     list.push(mut out, Done(take reason))
     progress.terminal = true
     Ok(())
@@ -502,6 +521,14 @@ fn reduce(
     if name != "message" && name != typ {
         return Error(Parse(at))
     }
+    if typ == "response.created" {
+        if let Some(reply) = response_json.field(doc, "response") {
+            if let Some(id) = response_json.value(reply, "id") {
+                receipt.id(mut progress.notes, id, mut progress.text_bytes, progress.b.text_bytes)?
+            }
+        }
+        return Ok(())
+    }
     if typ == "error" {
         return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
     }
@@ -509,6 +536,7 @@ fn reduce(
         let Some(reply) = response_json.field(doc, "response") else {
             return Error(Parse(at))
         }
+        account(mut progress, reply)?
         if typ == "response.failed" {
             return Error(response_json.openai_error(reply, 200, response_json.ACCEPTED))
         }
@@ -630,24 +658,53 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     framing.finish(mut d.sse)
 }
 
+/// Tells what a turn that will not finish is known to have cost.
+pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
+    abandon(mut d.state, mut out)
+}
+
+fn abandon(mut progress: State, mut out: List[llm.Event]) {
+    if !progress.notes.sent {
+        receipt.send_failed(
+            mut progress.notes,
+            response_json.without_cache(progress.counts, 0),
+            mut out,
+        )
+    }
+}
+
 pub fn whole(
     t: llm.Target,
     body: Bytes,
     b: llm.Bounds,
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
-    if list.len(body) > b.response_bytes {
+    let mut progress = state(b)
+    let outcome = read(t, mut progress, body, mut out)
+    if let Error(_) = outcome {
+        abandon(mut progress, mut out)
+    }
+    take outcome
+}
+
+fn read(
+    t: llm.Target,
+    mut progress: State,
+    body: Bytes,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    if list.len(body) > progress.b.response_bytes {
         return Error(TooLarge(ResponseBytes))
     }
     let Ok(input) = string.from_utf8(clone(body)) else {
         return Error(Parse(0))
     }
-    let mut progress = state(b)
     region arena {
         let Ok(doc) = std.json.parse(arena, input) else {
             return Error(Parse(0))
         }
         response_json.check(doc, 0)?
+        account(mut progress, doc)?
         if let Some(_) = response_json.field(doc, "error") {
             return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
         }

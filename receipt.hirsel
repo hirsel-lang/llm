@@ -1,0 +1,94 @@
+//! What one attempt's receipt holds while its reply is still being read.
+
+pub type Notes: send {
+    id: Option[String],
+    stop: Option[String],
+    opening: Option[String],
+    latest: Option[String],
+    sent: bool
+}
+
+pub fn notes() -> Notes {
+    Notes(id: None, stop: None, opening: None, latest: None, sent: false)
+}
+
+fn keep(
+    mut slot: Option[String],
+    take value: String,
+    mut used: u64,
+    cap: u64,
+) -> Result[(), llm.Error] {
+    let old = match slot {
+        Some(kept) => string.byte_len(kept),
+        None => 0u64,
+    }
+    let size = string.byte_len(value)
+    if size > cap - (used - old) {
+        return Error(TooLarge(TextBytes))
+    }
+    used = used - old + size
+    slot = Some(take value)
+    Ok(())
+}
+
+/// The first ID counts: a stream repeats it.
+pub fn id(mut n: Notes, value: String, mut used: u64, cap: u64) -> Result[(), llm.Error] {
+    if let Some(_) = n.id {
+        return Ok(())
+    }
+    keep(mut n.id, string.from(value), mut used, cap)
+}
+
+pub fn stop(mut n: Notes, value: String, mut used: u64, cap: u64) -> Result[(), llm.Error] {
+    keep(mut n.stop, string.from(value), mut used, cap)
+}
+
+/// Usage from the start of a reply, which later usage adds to.
+pub fn opening(
+    mut n: Notes,
+    value: std.json.Json,
+    mut used: u64,
+    cap: u64,
+) -> Result[(), llm.Error] {
+    keep(mut n.opening, response_json.compact(value), mut used, cap)
+}
+
+/// Usage that replaces what an earlier call of this function gave.
+pub fn latest(
+    mut n: Notes,
+    value: std.json.Json,
+    mut used: u64,
+    cap: u64,
+) -> Result[(), llm.Error] {
+    keep(mut n.latest, response_json.compact(value), mut used, cap)
+}
+
+pub fn send(mut n: Notes, mut out: List[llm.Event]) {
+    let mut usage: List[String] = list.new()
+    if let Some(take value) = replace(mut n.opening, None) {
+        list.push(mut usage, take value)
+    }
+    if let Some(take value) = replace(mut n.latest, None) {
+        list.push(mut usage, take value)
+    }
+    list.push(
+        mut out,
+        Receipt(llm.Receipt(
+            id: replace(mut n.id, None),
+            request_id: None,
+            stop: replace(mut n.stop, None),
+            usage: take usage,
+        )),
+    )
+    n.sent = true
+}
+
+/// Closes an attempt that failed, with the usage it is known to have cost.
+pub fn send_failed(mut n: Notes, counts: Result[llm.Usage, llm.Error], mut out: List[llm.Event]) {
+    if let Ok(known) = counts {
+        if known != llm.usage() {
+            list.push(mut out, Usage(known))
+        }
+    }
+    send(mut n, mut out)
+}

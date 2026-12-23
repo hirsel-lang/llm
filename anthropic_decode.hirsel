@@ -15,6 +15,7 @@ type Progress: send {
     ids: Map[String, bool],
     text_bytes: u64,
     counts: llm.Usage,
+    notes: receipt.Notes,
     /// A closed call with no argument text: a call without parameters, or one cut off before
     /// them. The next block or the stop reason tells which.
     bare: Option[u64],
@@ -30,6 +31,7 @@ fn progress(b: llm.Bounds) -> Progress {
         ids: map.new(),
         text_bytes: 0,
         counts: llm.usage(),
+        notes: receipt.notes(),
         bare: None,
         stop: None,
         started: false,
@@ -70,13 +72,37 @@ fn usage_snapshot(doc: std.json.Json) -> llm.Usage {
         cache_read: response_json.number(doc, "cache_read_input_tokens"),
         cache_write: response_json.number(doc, "cache_creation_input_tokens"),
         reasoning: None,
+        cache_write_long: match response_json.field(doc, "cache_creation") {
+            Some(lifetimes) => response_json.number(lifetimes, "ephemeral_1h_input_tokens"),
+            None => None,
+        },
     )
 }
 
-fn update_usage(mut state: Progress, doc: std.json.Json) {
-    if let Some(counts) = response_json.field(doc, "usage") {
+fn open(mut state: Progress, message: std.json.Json) -> Result[(), llm.Error] {
+    let cap = state.b.text_bytes
+    if let Some(id) = response_json.value(message, "id") {
+        receipt.id(mut state.notes, id, mut state.text_bytes, cap)?
+    }
+    if let Some(counts) = response_json.field(message, "usage") {
+        receipt.opening(mut state.notes, counts, mut state.text_bytes, cap)?
         state.counts = llm.merge_usage(state.counts, usage_snapshot(counts))
     }
+    Ok(())
+}
+
+fn stopped(mut state: Progress, value: String) -> Result[(), llm.Error] {
+    receipt.stop(mut state.notes, value, mut state.text_bytes, state.b.text_bytes)?
+    state.stop = Some(reason(value))
+    Ok(())
+}
+
+fn update_usage(mut state: Progress, doc: std.json.Json) -> Result[(), llm.Error] {
+    if let Some(counts) = response_json.field(doc, "usage") {
+        receipt.latest(mut state.notes, counts, mut state.text_bytes, state.b.text_bytes)?
+        state.counts = llm.merge_usage(state.counts, usage_snapshot(counts))
+    }
+    Ok(())
 }
 
 fn charge_text(mut state: Progress, n: u64) -> Result[(), llm.Error] {
@@ -310,6 +336,7 @@ fn commit(mut state: Progress, at: u64, mut events: List[llm.Event]) -> Result[(
         _ => end_bare(mut state, mut events),
     }
     list.push(mut events, Usage(state.counts))
+    receipt.send(mut state.notes, mut events)
     list.push(mut events, Done(take stop))
     state.terminal = true
     Ok(())
@@ -362,7 +389,7 @@ fn reduce(
         let Some(message) = response_json.field(doc, "message") else {
             return Error(Parse(at))
         }
-        update_usage(mut state, message)
+        open(mut state, message)?
         state.started = true
         return Ok(())
     }
@@ -399,10 +426,10 @@ fn reduce(
                 if let Some(_) = state.stop {
                     return Error(Parse(at))
                 }
-                state.stop = Some(reason(value))
+                stopped(mut state, value)?
             }
         }
-        update_usage(mut state, doc)
+        update_usage(mut state, doc)?
         return Ok(())
     }
     if kind == "message_stop" {
@@ -455,13 +482,38 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     framing.finish(mut d.sse)
 }
 
+/// Tells what a turn that will not finish is known to have cost.
+pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
+    abandon(mut d.state, mut out)
+}
+
+fn abandon(mut state: Progress, mut out: List[llm.Event]) {
+    if !state.notes.sent {
+        receipt.send_failed(mut state.notes, Ok(state.counts), mut out)
+    }
+}
+
 pub fn whole(
     t: llm.Target,
     body: Bytes,
     b: llm.Bounds,
     mut out: List[llm.Event],
 ) -> Result[(), llm.Error] {
-    if list.len(body) > b.response_bytes {
+    let mut state = progress(b)
+    let outcome = read(t, mut state, body, mut out)
+    if let Error(_) = outcome {
+        abandon(mut state, mut out)
+    }
+    take outcome
+}
+
+fn read(
+    t: llm.Target,
+    mut state: Progress,
+    body: Bytes,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    if list.len(body) > state.b.response_bytes {
         return Error(TooLarge(ResponseBytes))
     }
     if !string.is_utf8(body) {
@@ -470,12 +522,12 @@ pub fn whole(
     let Ok(input) = string.from_utf8(clone(body)) else {
         return Error(Parse(0))
     }
-    let mut state = progress(b)
     region arena {
         let Ok(doc) = std.json.parse(arena, input) else {
             return Error(Parse(0))
         }
         response_json.check(doc, 0)?
+        open(mut state, doc)?
         if let Some(_) = response_json.field(doc, "error") {
             return Error(provider_error(doc, 200, response_json.ACCEPTED))
         }
@@ -489,8 +541,7 @@ pub fn whole(
             close(t, mut state, index, 0, mut out)?
             index += 1
         }
-        update_usage(mut state, doc)
-        state.stop = Some(reason(stop))
+        stopped(mut state, stop)?
         commit(mut state, 0, mut out)
     }
 }

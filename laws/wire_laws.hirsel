@@ -22,6 +22,7 @@ fn assembler_keeps_signed_empty_thinking_and_usage_snapshots() -> Result[(), Str
         cache_read: None,
         cache_write: None,
         reasoning: None,
+        cache_write_long: None,
     )
     let last = llm.Usage(
         input: None,
@@ -29,6 +30,7 @@ fn assembler_keeps_signed_empty_thinking_and_usage_snapshots() -> Result[(), Str
         cache_read: Some(0),
         cache_write: None,
         reasoning: None,
+        cache_write_long: None,
     )
     if let Error(_) = llm.push(mut a, ThinkingDelta(0, "")) {
         return Error("empty thinking")
@@ -709,4 +711,480 @@ fn stream_errors_carry_their_documented_status() -> Result[(), String] {
         assert(!policy.retryable(issue), kind)?
     }
     Ok(())
+}
+
+/// Two calls whose fragments overlap, as Chat streams them.
+fn split_calls() -> Bytes {
+    string.into_bytes(
+        ": waiting\n\ndata: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"p-1\",\"function\":{\"name\":\"measure\",\"arguments\":\"{\\\"\\\":\\\"Größ\"}},{\"index\":1,\"id\":\"p-2\",\"function\":{\"name\":\"count\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"bin\\\"\"}}]}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"e 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}},{\"index\":1,\"function\":{\"arguments\":\":\\\"C-2\\\"}\"}}]}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":15}}}\n\ndata: [DONE]\n\n",
+    )
+}
+
+fn check_parts(reply: llm.Reply) -> Result[(), String] {
+    let mut calls: List[(String, String, String)] = list.new()
+    for block in reply.message.blocks {
+        let ToolCall(call) = block else {
+            return Error("something other than a call")
+        }
+        list.push(mut calls, (string.from(call.id), string.from(call.name), string.from(call.args)))
+    }
+    let wanted: List[
+        (String, String, String),
+    ] = [
+        ("p-1", "measure", "{\"\":\"Größe 🔩\",\"bin\":\"B-7\"}"),
+        ("p-2", "count", "{\"bin\":\"C-2\"}"),
+    ]
+    assert(calls == wanted, "calls lost, joined or out of order")?
+    let ToolUse = reply.stop else {
+        return Error("wrong end of the turn")
+    }
+    assert(reply.receipt.id == Some("r-1"), "the reply lost its ID")?
+    assert(
+        reply.usage.input == Some(25)
+            && reply.usage.cache_read == Some(15)
+            && reply.usage.output == Some(12),
+        "wrong usage",
+    )
+}
+
+/// bug: a split inside a frame, a line end or a character loses, joins or reorders the arguments
+/// of parallel calls, or usage after the last choice is lost.
+/// oracle: calls and counts set by hand, and the SSE rule that chunks carry no meaning.
+@test
+fn provider_fragmented_tools() -> Result[(), String] {
+    let cases: List[
+        (llm.Target, Bytes),
+    ] = [
+        (llm.chat_target("maker/model", "/v1"), split_calls()),
+        (
+            llm.openai_target("model"),
+            string.into_bytes(
+                ": waiting\n\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r-1\",\"status\":\"in_progress\",\"output\":[]}}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f-1\",\"call_id\":\"p-1\",\"name\":\"measure\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"f-2\",\"call_id\":\"p-2\",\"name\":\"count\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"f-2\",\"output_index\":1,\"delta\":\"{\\\"bin\\\"\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"f-1\",\"output_index\":0,\"delta\":\"{\\\"\\\":\\\"Größ\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"f-2\",\"output_index\":1,\"delta\":\":\\\"C-2\\\"}\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"f-1\",\"output_index\":0,\"delta\":\"e 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f-1\",\"call_id\":\"p-1\",\"name\":\"measure\",\"arguments\":\"{\\\"\\\":\\\"Größe 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"f-2\",\"call_id\":\"p-2\",\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-1\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"f-1\",\"call_id\":\"p-1\",\"name\":\"measure\",\"arguments\":\"{\\\"\\\":\\\"Größe 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"},{\"type\":\"function_call\",\"id\":\"f-2\",\"call_id\":\"p-2\",\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}],\"usage\":{\"input_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":15},\"output_tokens\":12}}}\n\n",
+            ),
+        ),
+        (
+            llm.anthropic_target("model"),
+            string.into_bytes(
+                ": waiting\n\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-1\",\"name\":\"measure\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"\\\":\\\"Größ\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"e 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-2\",\"name\":\"count\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"bin\\\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\":\\\"C-2\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ),
+    ]
+    for (t, raw) in cases {
+        let size = list.len(raw)
+        for cut in 0u64 .. size + 2 {
+            let mut d = wire.decoder(t, llm.bounds())
+            let mut out: List[llm.Event] = list.new()
+            let mut from = 0u64
+            while from < size {
+                let to = if cut > size {
+                    from + 1
+                } else if from < cut {
+                    cut
+                } else {
+                    size
+                }
+                if let Error(_) = wire.feed(mut d, list.slice(raw, from, to), mut out) {
+                    return Error("a split was refused")
+                }
+                from = to
+            }
+            if let Error(_) = wire.finish(mut d, mut out) {
+                return Error("a whole turn did not finish")
+            }
+            check_parts(assemble_events(out)?)?
+        }
+    }
+    let full = string.into_bytes(
+        "{\"id\":\"r-1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"p-1\",\"type\":\"function\",\"function\":{\"name\":\"measure\",\"arguments\":\"{\\\"\\\":\\\"Größe 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}},{\"id\":\"p-2\",\"type\":\"function\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":15}}}",
+    )
+    let mut out: List[llm.Event] = list.new()
+    if let Error(
+        _,
+    ) = wire.whole(llm.chat_target("maker/model", "/v1"), full, llm.bounds(), mut out) {
+        return Error("the buffered reply was refused")
+    }
+    check_parts(assemble_events(out)?)
+}
+
+/// Every event of a stream that fails, with what `release` adds, and its error.
+fn failure(t: llm.Target, raw: Bytes) -> Result[(List[llm.Event], llm.Error), String] {
+    let mut d = wire.decoder(t, llm.bounds())
+    let mut out: List[llm.Event] = list.new()
+    let mut outcome = wire.feed(mut d, raw, mut out)
+    if let Ok(_) = outcome {
+        outcome = wire.finish(mut d, mut out)
+    }
+    let Error(take issue) = take outcome else {
+        return Error("an incomplete turn finished")
+    }
+    wire.release(mut d, mut out)
+    Ok((take out, take issue))
+}
+
+/// bug: a turn that was cut off, reported as failed, or that names a call twice or not at all
+/// becomes a reply, and its calls run.
+/// oracle: each provider ends a turn with `[DONE]`, `message_stop`, `response.completed` or a
+/// `finishReason`. The gateway's finish reason `error` is a failure after its 200, which must
+/// not be sent again.
+@test
+fn provider_incomplete_turn_no_effect() -> Result[(), String] {
+    let Some(at) = list.find_byte(split_calls(), 0, list.len(split_calls()), 195u8) else {
+        return Error("the stream lost its two-byte character")
+    }
+    let cut = at + 1
+    let cases: List[
+        (llm.Target, Bytes),
+    ] = [
+        (llm.chat_target("maker/model", "/v1"), clone(list.slice(split_calls(), 0, cut))),
+        (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"p-1\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            ),
+        ),
+        (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"p-1\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}]}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ),
+        (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"p-1\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}},{\"index\":1,\"id\":\"p-1\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ),
+        (
+            llm.anthropic_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-1\",\"name\":\"measure\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"\\\":\\\"Größ\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"e 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-2\",\"name\":\"count\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"bin\\\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\":\\\"C-2\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            ),
+        ),
+        (
+            llm.anthropic_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-1\",\"name\":\"measure\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"\\\":\\\"Größ\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"e 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p-1\",\"name\":\"measure\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ),
+        (
+            llm.anthropic_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":15,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ),
+        (
+            llm.openai_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f-1\",\"call_id\":\"p-1\",\"name\":\"measure\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f-1\",\"call_id\":\"p-1\",\"name\":\"measure\",\"arguments\":\"{\\\"\\\":\\\"Größe 🔩\\\",\\\"bin\\\":\\\"B-7\\\"}\"}}\n\n",
+            ),
+        ),
+        (
+            llm.openai_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"f-9\",\"output_index\":4,\"delta\":\"{\\\"bin\\\":\\\"C-2\\\"}\"}\n\n",
+            ),
+        ),
+        (
+            llm.gemini_target("model"),
+            string.into_bytes(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"p-1\",\"name\":\"count\",\"args\":{\"bin\":\"C-2\"}}}]}}]}\n\n",
+            ),
+        ),
+    ]
+    for (t, raw) in cases {
+        let (events, issue) = failure(t, raw)?
+        match issue {
+            Truncated => (),
+            Parse(_) => (),
+            Provider(200, _, Never) => (),
+            _ => return Error("an incomplete turn may be sent again"),
+        }
+        let mut assembled = llm.assembler(llm.bounds())
+        let mut receipts = 0u64
+        for event in events {
+            if let Receipt(_) = event {
+                receipts += 1
+            }
+            if let Error(_) = llm.push(mut assembled, event) {
+                return Error("the events of a failed turn do not assemble")
+            }
+        }
+        assert(receipts == 1, "a failed turn needs one receipt")?
+        if let Ok(_) = llm.finish(take assembled) {
+            return Error("a failed turn became a reply")
+        }
+    }
+    Ok(())
+}
+
+/// bug: usage that a provider repeats is added up, cached tokens count twice, a missing count
+/// becomes zero, a failed turn loses what it cost, or the provider's own numbers are respelled.
+/// oracle: counts worked out by hand from each provider's description: Chat, Responses and
+/// Gemini count cached tokens inside the input, Messages beside it. Chat and Gemini repeat the
+/// usage of the whole turn.
+@test
+fn provider_usage_once() -> Result[(), String] {
+    let cases: List[
+        (llm.Target, Bytes, bool, llm.Usage, llm.Receipt),
+    ] = [
+        (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Four\"}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}}\n\ndata: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}}\n\ndata: [DONE]\n\n",
+            ),
+            true,
+            llm.Usage(
+                input: Some(20),
+                output: Some(9),
+                cache_read: Some(30),
+                cache_write: Some(50),
+                reasoning: Some(4),
+                cache_write_long: Some(20),
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: Some("stop"),
+                usage: [
+                    "{\"prompt_tokens\":100,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}",
+                ],
+            ),
+        ),
+        (
+            llm.anthropic_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":50,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20},\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Four\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            true,
+            llm.Usage(
+                input: Some(20),
+                output: Some(9),
+                cache_read: Some(30),
+                cache_write: Some(50),
+                reasoning: None,
+                cache_write_long: Some(20),
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: Some("end_turn"),
+                usage: [
+                    "{\"input_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":50,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20},\"output_tokens\":1}",
+                    "{\"output_tokens\":9}",
+                ],
+            ),
+        ),
+        (
+            llm.openai_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-1\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"m-1\",\"content\":[{\"type\":\"output_text\",\"text\":\"Four\"}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"output_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}}}\n\n",
+            ),
+            true,
+            llm.Usage(
+                input: Some(20),
+                output: Some(9),
+                cache_read: Some(30),
+                cache_write: Some(50),
+                reasoning: Some(4),
+                cache_write_long: Some(20),
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: Some("completed"),
+                usage: [
+                    "{\"input_tokens\":100,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"output_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}",
+                ],
+            ),
+        ),
+        (
+            llm.gemini_target("model"),
+            string.into_bytes(
+                "data: {\"responseId\":\"r-1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Four\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":1,\"thoughtsTokenCount\":4}}\n\ndata: {\"responseId\":\"r-1\",\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":4}}\n\n",
+            ),
+            true,
+            llm.Usage(
+                input: Some(70),
+                output: Some(9),
+                cache_read: Some(30),
+                cache_write: None,
+                reasoning: Some(4),
+                cache_write_long: None,
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: Some("STOP"),
+                usage: [
+                    "{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":4}",
+                ],
+            ),
+        ),
+        (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n",
+            ),
+            true,
+            llm.Usage(
+                input: Some(3),
+                output: Some(0),
+                cache_read: Some(0),
+                cache_write: None,
+                reasoning: None,
+                cache_write_long: None,
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: Some("stop"),
+                usage: [
+                    "{\"prompt_tokens\":3,\"completion_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+                ],
+            ),
+        ),
+        (
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Four\"}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}}\n\n",
+            ),
+            false,
+            llm.Usage(
+                input: Some(20),
+                output: Some(5),
+                cache_read: Some(30),
+                cache_write: Some(50),
+                reasoning: Some(4),
+                cache_write_long: Some(20),
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: None,
+                usage: [
+                    "{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}",
+                ],
+            ),
+        ),
+        (
+            llm.anthropic_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r-1\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":50,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20},\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Four\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            ),
+            false,
+            llm.Usage(
+                input: Some(20),
+                output: Some(1),
+                cache_read: Some(30),
+                cache_write: Some(50),
+                reasoning: None,
+                cache_write_long: Some(20),
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: None,
+                usage: [
+                    "{\"input_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":50,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20},\"output_tokens\":1}",
+                ],
+            ),
+        ),
+        (
+            llm.openai_target("model"),
+            string.into_bytes(
+                "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r-1\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"output_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}}}\n\n",
+            ),
+            false,
+            llm.Usage(
+                input: Some(20),
+                output: Some(9),
+                cache_read: Some(30),
+                cache_write: Some(50),
+                reasoning: Some(4),
+                cache_write_long: Some(20),
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: Some("failed"),
+                usage: [
+                    "{\"input_tokens\":100,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"output_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}",
+                ],
+            ),
+        ),
+        (
+            llm.gemini_target("model"),
+            string.into_bytes(
+                "data: {\"responseId\":\"r-1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Four\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":1,\"thoughtsTokenCount\":4}}\n\n",
+            ),
+            false,
+            llm.Usage(
+                input: Some(70),
+                output: Some(5),
+                cache_read: Some(30),
+                cache_write: None,
+                reasoning: Some(4),
+                cache_write_long: None,
+            ),
+            llm.Receipt(
+                id: Some("r-1"),
+                request_id: None,
+                stop: None,
+                usage: [
+                    "{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":1,\"thoughtsTokenCount\":4}",
+                ],
+            ),
+        ),
+    ]
+    for (t, raw, finishes, usage, receipt) in cases {
+        let mut events: List[llm.Event] = list.new()
+        if finishes {
+            let mut d = wire.decoder(t, llm.bounds())
+            if let Error(_) = wire.feed(mut d, raw, mut events) {
+                return Error("a turn was refused")
+            }
+            if let Error(_) = wire.finish(mut d, mut events) {
+                return Error("a turn did not finish")
+            }
+            wire.release(mut d, mut events)
+        } else {
+            let (take failed, _) = failure(t, raw)?
+            events = take failed
+        }
+        let mut counted = llm.usage()
+        let mut told: List[llm.Receipt] = list.new()
+        for event in events {
+            match event {
+                Usage(counts) => {
+                    counted = llm.merge_usage(counted, counts)
+                },
+                Receipt(value) => list.push(mut told, clone(value)),
+                _ => (),
+            }
+        }
+        assert(counted == usage, "wrong usage")?
+        assert(list.len(told) == 1, "not one receipt")?
+        let kept = view told[0]
+        assert(
+            kept.id == receipt.id && kept.stop == receipt.stop && kept.usage == receipt.usage,
+            "the receipt changed what the provider said",
+        )?
+    }
+    let mut small = llm.bounds()
+    small.text_bytes = 64
+    let mut d = wire.decoder(llm.chat_target("maker/model", "/v1"), small)
+    let mut out: List[llm.Event] = list.new()
+    if let Error(
+        TooLarge(TextBytes),
+    ) = wire.feed(
+        mut d,
+        string.into_bytes(
+            "data: {\"id\":\"r-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Four\"}}]}\n\ndata: {\"id\":\"r-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":50,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":20}},\"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00012000}}\n\n",
+        ),
+        mut out,
+    ) {
+        Ok(())
+    } else {
+        Error("usage is not counted towards the limit")
+    }
 }

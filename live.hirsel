@@ -156,6 +156,21 @@ fn retry_headers(head: std.http_client.ResponseHead) -> List[(String, String)] {
     take headers
 }
 
+fn request_id(head: std.http_client.ResponseHead) -> Option[String] {
+    for expected in [b"request-id", b"x-request-id", b"x-amzn-requestid"] {
+        for index in 0u64 .. std.http_client.field_count(head) {
+            if let Some((name, value)) = std.http_client.field_at(head, index) {
+                if std.http1.equal_ascii(name, expected) {
+                    if let Some(text) = string.view_utf8(value) {
+                        return Some(string.from(text))
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 // Reserve a prefix in the fixed scratch buffer when this read can accept less than
 // its capacity. fetch_read fills only spare capacity and never grows the buffer.
 fn window(mut scratch: Bytes, permitted: u64) -> u64 {
@@ -219,22 +234,29 @@ fn read_response(
     }
 }
 
-fn exchange_attempt(
+fn send(
     e: std.http_client.Endpoint,
     key: Option[Secret[Bytes]],
     w: llm.Wire,
     b: llm.Bounds,
-    api: Option[llm.Api],
-    mode: llm.Mode,
     deadline_ns: u64,
-    wall_ms: Option[u64],
-    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
-) -> Result[End, llm.Error] waits {
+) -> Result[std.http_client.Response, llm.Error] waits {
     if b.chunk_bytes == 0 {
         return Error(Invalid("chunk capacity must be positive"))
     }
     let call = request(w, key)?
-    let mut response = std.http_client.call(e, call, deadline_ns) ?=> cast_error
+    let response = std.http_client.call(e, call, deadline_ns) ?=> cast_error
+    Ok(take response)
+}
+
+fn receive(
+    mut response: std.http_client.Response,
+    b: llm.Bounds,
+    api: Option[llm.Api],
+    mode: llm.Mode,
+    wall_ms: Option[u64],
+    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
+) -> Result[End, llm.Error] waits {
     let status = std.http_client.status(std.http_client.fetch_head(response))
     let mut scratch: Bytes = list.with_capacity(b.chunk_bytes)
     if status < 200 || status >= 300 {
@@ -244,12 +266,16 @@ fn exchange_attempt(
     read_response(mut response, mut scratch, b, on)
 }
 
+/// Sends one request and hands over the body of its reply as it arrives. `found` becomes the
+/// request ID from the response headers. It is set before the first call of `on`, also when the
+/// provider answered with an error.
 pub fn exchange(
     e: std.http_client.Endpoint,
     key: Option[Secret[Bytes]],
     w: llm.Wire,
     b: llm.Bounds,
     deadline_ns: u64,
+    mut found: Option[String],
     on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
 ) -> Result[End, llm.Error] waits {
     let mut mode: llm.Mode = Whole
@@ -258,16 +284,24 @@ pub fn exchange(
             mode = Stream
         }
     }
-    exchange_attempt(e, key, w, b, None, mode, deadline_ns, None, on)
+    found = None
+    let mut response = send(e, key, w, b, deadline_ns)?
+    found = request_id(std.http_client.fetch_head(response))
+    receive(mut response, b, None, mode, None, on)
 }
 
 fn deliver(
     mut batch: List[llm.Event],
+    request: Option[String],
     mut terminal: bool,
     mut stopped: bool,
     on: scoped fn(llm.Event) -> Control waits,
 ) -> Control waits {
-    for event in batch {
+    for index in 0u64 .. list.len(batch) {
+        if let Receipt(mut told) = batch[index] {
+            told.request_id = clone(request)
+        }
+        let event = view batch[index]
         if let Done(_) = event {
             terminal = true
         }
@@ -284,6 +318,8 @@ fn deliver(
     }
 }
 
+/// Streams one attempt. Every attempt the provider answered gives one `Receipt`, also when this
+/// returns an error, unless `on` stopped the stream before it.
 pub fn stream_at(
     e: std.http_client.Endpoint,
     key: Option[Secret[Bytes]],
@@ -295,22 +331,21 @@ pub fn stream_at(
     on: scoped fn(llm.Event) -> Control waits,
 ) -> Result[End, llm.Error] waits {
     let w = wire.build(t, r, Stream)?
+    let mut response = send(e, key, w, b, deadline_ns)?
+    let request = request_id(std.http_client.fetch_head(response))
     let mut decoder = wire.decoder(t, b)
     let mut batch: List[llm.Event] = list.new()
     let mut terminal = false
     let mut stopped = false
-    let mut outcome = exchange_attempt(
-        e,
-        key,
-        w,
+    let mut outcome = receive(
+        mut response,
         b,
         Some(t.api),
         Stream,
-        deadline_ns,
         wall_ms,
         scoped fn(chunk: Bytes) -> Result[Control, llm.Error] waits {
             let fed = wire.feed(mut decoder, chunk, mut batch)
-            let next = deliver(mut batch, mut terminal, mut stopped, on)
+            let next = deliver(mut batch, request, mut terminal, mut stopped, on)
             fed?
             Ok(next)
         },
@@ -324,7 +359,7 @@ pub fn stream_at(
         if let Error(_) = outcome {
             wire.release(mut decoder, mut batch)
         }
-        let _ = deliver(mut batch, mut terminal, mut stopped, on)
+        let _ = deliver(mut batch, request, mut terminal, mut stopped, on)
     }
     if let Error(Unsupported(_)) = outcome {
         return Error(unreadable(200, "unsupported response content"))

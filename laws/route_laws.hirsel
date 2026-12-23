@@ -16,7 +16,12 @@ fn with_tool(schema: String) -> llm.Request {
     let mut q = plain()
     list.push(
         mut q.tools,
-        llm.ToolDef(name: "count", description: "Count parts", schema: string.from(schema)),
+        llm.ToolDef(
+            name: "count",
+            description: "Count parts",
+            schema: string.from(schema),
+            strict: false,
+        ),
     )
     take q
 }
@@ -65,6 +70,7 @@ fn gateway(api: llm.Api, allows: List[route.Need]) -> route.Route {
 fn everything() -> List[route.Need] {
     [
         Tools,
+        StrictTools,
         ForcedCall,
         UserImages,
         ToolImages,
@@ -78,6 +84,7 @@ fn everything() -> List[route.Need] {
         CacheKey,
         CacheHandle,
         Schema("pattern"),
+        Schema("additionalProperties"),
     ]
 }
 
@@ -99,7 +106,15 @@ fn each_need_is_refused_by_name() -> Result[(), String] {
             ),
         ),
     )
-    let mut q = with_tool(object)
+    let closed = "{\"type\":\"object\",\"additionalProperties\":false}"
+    list.push(
+        mut cases,
+        (Schema("additionalProperties"), Tool("count", "/additionalProperties"), with_tool(closed)),
+    )
+    let mut q = with_tool(closed)
+    q.tools[0].strict = true
+    list.push(mut cases, (StrictTools, Tool("count", ""), take q))
+    q = with_tool(object)
     q.choice = Named("count")
     list.push(mut cases, (ForcedCall, Settings, take q))
     q = with_tool(object)
@@ -596,4 +611,237 @@ fn provider_prompt_prefix_stable() -> Result[(), String] {
         }
     }
     Ok(())
+}
+
+/// bug: strict mode is asked for with a schema the provider refuses, a schema it accepts is
+/// refused here, or a hostile schema exhausts the stack.
+/// oracle: the rules on the two pages that `strict.check` names, applied by hand.
+@test
+fn strict_schemas_follow_the_published_rules() -> Result[(), String] {
+    let cases: List[
+        (llm.Api, String, Option[strict.Fault]),
+    ] = [
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"bin\":{\"type\":\"string\",\"enum\":[\"A\",\"B\"]},\"count\":{\"type\":[\"integer\",\"null\"]}},\"required\":[\"bin\",\"count\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"bin\":{\"type\":\"string\",\"enum\":[\"A\",\"B\"]},\"count\":{\"type\":[\"integer\",\"null\"]}},\"required\":[\"bin\",\"count\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            OpenAiResponses,
+            "{\"type\":\"object\",\"properties\":{\"bin\":{\"type\":\"string\",\"enum\":[\"A\",\"B\"]},\"count\":{\"type\":[\"integer\",\"null\"]}},\"required\":[\"bin\",\"count\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (Anthropic, "{\"type\":\"object\"}", Some(strict.Fault(at: "", why: Open))),
+        (OpenAiChat, "{\"type\":\"object\"}", Some(strict.Fault(at: "", why: Open))),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":true}",
+            Some(strict.Fault(at: "", why: Open)),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":true}",
+            Some(strict.Fault(at: "", why: Open)),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}",
+            Some(strict.Fault(at: "", why: Root)),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}",
+            Some(strict.Fault(at: "", why: Root)),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"anyOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "", why: Root)),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b/c\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/b~1c", why: Optional("b/c"))),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b/c\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\",\"z\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/required", why: Value("required"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\",\"z\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/required", why: Value("required"))),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-unit\":\"mm\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/x-unit", why: Keyword("x-unit"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-unit\":\"mm\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/x-unit", why: Keyword("x-unit"))),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"not\":{\"type\":\"string\"}}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/not", why: Keyword("not"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"not\":{\"type\":\"string\"}}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/not", why: Keyword("not"))),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"allOf\":[{\"type\":\"string\"}]}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/minimum", why: Keyword("minimum"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/minItems", why: Value("minItems"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"anyOf\":[{\"type\":\"null\"},{\"$ref\":\"#/$defs/part\"}]}},\"required\":[\"a\"],\"additionalProperties\":false,\"$defs\":{\"part\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/part\"}},\"required\":[\"next\"],\"additionalProperties\":false}}}",
+            None,
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"anyOf\":[{\"type\":\"null\"},{\"$ref\":\"#/$defs/part\"}]}},\"required\":[\"a\"],\"additionalProperties\":false,\"$defs\":{\"part\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/part\"}},\"required\":[\"next\"],\"additionalProperties\":false}}}",
+            Some(strict.Fault(at: "/$defs/part", why: Recursive)),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"https://parts.example/schema\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/$ref", why: Value("$ref"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"https://parts.example/schema\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(at: "/properties/a/$ref", why: Value("$ref"))),
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            None,
+        ),
+        (
+            OpenAiChat,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            Some(strict.Fault(
+                at: "/properties/a/properties/a/properties/a/properties/a/properties/a/properties/a/properties/a/properties/a/properties/a/properties/a",
+                why: Limit("nesting"),
+            )),
+        ),
+        (
+            Anthropic,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}},\"required\":[\"a\"],\"additionalProperties\":false}",
+            None,
+        ),
+    ]
+    for (api, schema, wanted) in cases {
+        let found = match strict.check(api, schema) {
+            Ok(()) => None,
+            Error(take fault) => Some(take fault),
+        }
+        assert(found == wanted, schema)?
+    }
+    let mut deep = string.from(
+        "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":",
+    )
+    for _ in 0u64 .. 100000 {
+        string.push(mut deep, "{\"anyOf\":[")
+    }
+    let mut nested = string.from("{\"type\":\"string\"}")
+    for _ in 0u64 .. 80 {
+        let mut outer = string.from("{\"type\":\"array\",\"items\":")
+        string.push(mut outer, nested)
+        string.push(mut outer, "}")
+        nested = take outer
+    }
+    let mut closed = string.from(
+        "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"a\"],\"properties\":{\"a\":",
+    )
+    string.push(mut closed, nested)
+    string.push(mut closed, "}}")
+    for hostile in [take deep, take closed] {
+        let Error(fault) = strict.check(Anthropic, hostile) else {
+            return Error("a hostile schema was accepted")
+        }
+        assert(fault.why == Limit("depth"), "a hostile schema was refused for something else")?
+    }
+    Ok(())
+}
+
+/// bug: the request drops the caller's wish for strict mode, asks for it unasked, sends another
+/// schema than the one checked, or sends one the provider refuses.
+/// oracle: the `strict` member of a function in Chat and Responses and of a tool in Messages.
+/// Gemini documents none.
+@test
+fn strict_is_sent_only_when_asked() -> Result[(), String] {
+    let good =
+        "{\"type\":\"object\",\"properties\":{\"bin\":{\"type\":\"string\",\"enum\":[\"A\",\"B\"]},\"count\":{\"type\":[\"integer\",\"null\"]}},\"required\":[\"bin\",\"count\"],\"additionalProperties\":false}"
+    let apis: List[llm.Api] = [Anthropic, OpenAiChat, OpenAiResponses]
+    for api in apis {
+        let r = gateway(api, everything())
+        let mut q = with_tool(good)
+        for asked in [false, true] {
+            q.tools[0].strict = asked
+            let Ok(w) = wire.build(r.target, q, Stream) else {
+                return Error("an accepted schema was refused")
+            }
+            let Some(body) = string.view_utf8(w.body) else {
+                return Error("the request is not UTF-8")
+            }
+            assert(
+                string.contains(body, "\"strict\":true") == asked,
+                "strict mode is not what the caller asked for",
+            )?
+            assert(string.contains(body, good), "the schema was rewritten")?
+        }
+        let mut open = with_tool("{\"type\":\"object\"}")
+        open.tools[0].strict = true
+        if let Error(Invalid(_)) = wire.build(r.target, open, Stream) {} else {
+            return Error("a schema strict mode refuses was sent")
+        }
+        let Error(NotStrict(name, fault)) = route.check(r, open, None) else {
+            return Error("the route accepted a schema strict mode refuses")
+        }
+        assert(name == "count" && fault.why == Open, "the refusal names something else")?
+    }
+    let mut q = with_tool(good)
+    q.tools[0].strict = true
+    if let Error(Unsupported(StrictTools)) = wire.build(llm.gemini_target("model"), q, Stream) {
+        Ok(())
+    } else {
+        Error("Gemini has no strict tools")
+    }
 }

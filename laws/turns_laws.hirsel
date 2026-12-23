@@ -532,6 +532,7 @@ fn prepared_request_binds_tool_schema_on_equal_route() -> Result[(), String] {
         name: "check",
         description: "Stock",
         schema: "{\"type\":\"object\"}",
+        strict: false,
     )
     let mut original = prepared()
     original.schema_rev = clone(definition.schema)

@@ -346,6 +346,9 @@ fn tools(w: std.json.Writer, mut w_text: String, mut items: std.json.Items, r: l
                             tool.description,
                         )
                         request_json.raw(obj, mut obj_text, mut fields, "input_schema", tool.schema)
+                        if tool.strict {
+                            request_json.flag(obj, mut obj_text, mut fields, "strict", true)
+                        }
                         if i + 1 == list.len(r.tools) && request_json.marked(r.cache, AfterTools) {
                             cache_control(obj, mut obj_text, mut fields, r.cache.ttl)
                         }

@@ -40,14 +40,20 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
     }
 }
 
-/// Emits output held back for a turn that has failed: Chat names its calls only once the turn
-/// ends. Call it after an error from `feed` or `finish`, or when the transport drops the stream.
+/// Emits what is left of a turn that has failed: the calls Chat names only once the turn ends,
+/// the usage known so far, and the receipt. Call it after an error from `feed` or `finish`, or
+/// when the transport drops the stream.
 pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
-    if let ChatDecoder(mut state) = d {
-        openai_chat.release(mut state, mut out)
+    match d {
+        MessagesDecoder(mut state) => anthropic.release(mut state, mut out),
+        ResponsesDecoder(mut state) => openai_responses.release(mut state, mut out),
+        ChatDecoder(mut state) => openai_chat.release(mut state, mut out),
+        GeminiDecoder(mut state) => gemini.release(mut state, mut out),
     }
 }
 
+/// Reads a buffered reply. After an error, `out` ends with the usage known so far and the
+/// receipt. No receipt from this module has a `request_id`: the transport saw the header.
 pub fn whole(
     t: llm.Target,
     body: Bytes,
