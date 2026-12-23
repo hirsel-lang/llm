@@ -21,6 +21,8 @@ type State: send {
     b: llm.Bounds,
     model: String,
     details: List[Detail],
+    /// Whether the reply had a `reasoning_details` list, even an empty one.
+    has_details: bool,
     /// The latest entry of each `index`, and the first encrypted entry of each ID.
     detail_at: Map[u64, u64],
     detail_ids: Map[String, u64],
@@ -48,6 +50,7 @@ fn state(t: llm.Target, b: llm.Bounds) -> State {
         b,
         model: string.from(t.model),
         details: list.new(),
+        has_details: false,
         detail_at: map.new(),
         detail_ids: map.new(),
         detail_bytes: 0,
@@ -277,8 +280,11 @@ fn details(
 ) -> Result[(), llm.Error] {
     match response_json.field(doc, "reasoning_details") {
         None => (),
-        Some(Arr(entries)) => for entry in entries {
-            detail_part(mut progress, entry, full_body, at)?
+        Some(Arr(entries)) => {
+            progress.has_details = true
+            for entry in entries {
+                detail_part(mut progress, entry, full_body, at)?
+            }
         },
         Some(_) => return Error(Parse(at)),
     }
@@ -298,7 +304,8 @@ fn replayable(item: Detail) -> bool {
 }
 
 /// Seals the turn's `reasoning_details` onto its reasoning, or onto an empty block if the
-/// dialect reads no reasoning text.
+/// dialect reads no reasoning text. A list that came empty is sealed too: ai-sdk-provider reports
+/// 4xx errors on the next turn without it (its pull request 487).
 fn seal_details(mut progress: State, mut out: List[llm.Event]) -> Result[(), llm.Error] {
     let mut kept = 0u64
     for item in progress.details {
@@ -306,7 +313,7 @@ fn seal_details(mut progress: State, mut out: List[llm.Event]) -> Result[(), llm
             kept += 1
         }
     }
-    if kept == 0 {
+    if kept == 0 && (!progress.has_details || list.len(progress.details) != 0) {
         return Ok(())
     }
     let mut token = string.new()

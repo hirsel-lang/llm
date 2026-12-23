@@ -733,6 +733,11 @@ fn chat_reasoning_details_go_back_with_the_turn() -> Result[(), String] {
             ],
             "",
         ),
+        (
+            "an empty list",
+            ["{\"content\":\"Four\"}", "{\"content\":\"\",\"reasoning_details\":[]}"],
+            "[]",
+        ),
     ]
     for plain in [false, true] {
         let mut t = llm.chat_target("maker/model", "/v1")

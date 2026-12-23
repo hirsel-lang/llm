@@ -24,7 +24,7 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   protocol, model or provider. To go on there without the reasoning that only the first one can
   read, use `carry`: it keeps text, calls, results and images, and `left` lists the place and
   reason of everything it left out. On the same route it only takes out an encrypted Chat entry
-  that repeats the ID and data of an earlier one.
+  that repeats the ID of an earlier one.
 - `strict` checks a tool's schema against the rules of strict tool use. Set `strict` on a
   `ToolDef` to ask for it. The route must allow `StrictTools`, and a schema the provider does not
   accept is refused before anything is sent, with the place of its first fault. The schema is
@@ -84,7 +84,8 @@ A Chat reply's `reasoning_details` (signed, encrypted or summarised reasoning) a
 the seal of its `Thinking` block and go back with the turn. That block has no text
 unless the target's `reasoning_field` is set. Text that Anthropic or Gemini left
 unsigned is not kept there, because they refuse it. Pieces of a stream are joined by
-their `index`, and entries of an unknown type are kept as they are. Reasoning without
+their `index`, and entries of an unknown type are kept as they are. A list that came
+empty goes back empty, and a route needs no `Replay` for it. Reasoning without
 a seal cannot be replayed over Chat: `Unsupported(Replay)`.
 
 ## Bedrock Converse

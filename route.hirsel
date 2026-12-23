@@ -200,7 +200,9 @@ pub fn needs(q: llm.Request) -> Result[List[Needed], llm.Error] {
         for block in q.messages[i].blocks {
             match block {
                 Image(_) => note(mut found, UserImages, Message(i)),
-                Thinking(_) => note(mut found, Replay, Message(i)),
+                Thinking(thought) => if !blank(thought) {
+                    note(mut found, Replay, Message(i))
+                },
                 SignedText(_, _) => note(mut found, Replay, Message(i)),
                 ToolCall(call) => {
                     note(mut found, Tools, Message(i))
@@ -364,7 +366,7 @@ pub type Reason: key + codec + send =
     OtherRoute(Part)
     /// Reasoning text that the protocol takes back only with a seal.
     | Unsealed
-    /// An encrypted Chat entry with the ID and data of an earlier one.
+    /// An encrypted Chat entry with the ID of an earlier one.
     | Repeated
 
 /// `message` and `block` are positions in the conversation as it was given.
@@ -390,8 +392,8 @@ fn parted(recorded: Route, now: Route) -> Option[Part] {
     }
 }
 
-/// The seal of a Chat turn without the encrypted entries that `sent` already holds, or None if
-/// it has none of them.
+/// The seal of a Chat turn without the encrypted entries whose ID `sent` already holds, or None
+/// if it has none of them.
 fn unrepeated(mut sent: Map[String, bool], token: String) -> Option[List[String]] {
     region arena {
         let Ok(Arr(entries)) = std.json.parse(arena, token) else {
@@ -401,18 +403,14 @@ fn unrepeated(mut sent: Map[String, bool], token: String) -> Option[List[String]
         let mut repeated = false
         for entry in entries {
             if response_json.value(entry, "type") == Some("reasoning.encrypted") {
-                if let (
-                    Some(id),
-                    Some(data),
-                ) = (response_json.value(entry, "id"), response_json.value(entry, "data")) {
-                    let mut name = string.new()
-                    push_quoted(mut name, id)
-                    push_quoted(mut name, data)
-                    if id != "" && map.get(sent, name) != None {
-                        repeated = true
-                        continue
+                if let Some(id) = response_json.value(entry, "id") {
+                    if id != "" {
+                        if map.get(sent, id) != None {
+                            repeated = true
+                            continue
+                        }
+                        let _ = map.insert(mut sent, string.from(id), true)
                     }
-                    let _ = map.insert(mut sent, take name, true)
                 }
             }
             list.push(mut kept, response_json.compact(entry))
@@ -437,6 +435,14 @@ fn array(entries: List[String]) -> String {
     take out
 }
 
+/// Whether the block is only the empty `reasoning_details` list of a Chat reply.
+fn blank(thought: llm.Thought) -> bool {
+    match thought.seal {
+        Some(seal) => seal.api == OpenAiChat && seal.token == "[]" && thought.text == "",
+        None => false,
+    }
+}
+
 /// Whether the protocol takes the reasoning back without a seal.
 fn unsealed(api: llm.Api, thought: llm.Thought) -> bool {
     api == Gemini && !thought.redacted
@@ -448,9 +454,9 @@ fn unsealed(api: llm.Api, thought: llm.Thought) -> bool {
 /// changed. `prepare` leaves nothing out and refuses instead.
 ///
 /// On the same route only `Repeated` entries go. ai-sdk-provider, OpenRouter's own client, reports
-/// that a conversation which names one item twice is refused with "Duplicate item found with id"
-/// (src/utils/reasoning-details-duplicate-tracker.ts, its issue 254). It takes out every entry
-/// with a known ID. Here an entry with other data stays, since it is not the same reasoning.
+/// that a conversation which names one ID twice is refused with "Duplicate item found with id"
+/// (src/utils/reasoning-details-duplicate-tracker.ts, its issue 254). As there, the first entry of
+/// an ID stays and later ones go, also with other data. No live request has confirmed the refusal.
 pub fn carry(recorded: Route, now: Route, messages: List[llm.Message]) -> Carried {
     let moved = parted(recorded, now)
     let mut out = Carried(messages: list.new(), left: list.new())

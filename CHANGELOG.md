@@ -30,7 +30,8 @@ These changes break callers of 2.0.0.
 - `sap.Refusal` has a case `NotStrict`.
 - A Chat reply with `reasoning_details` now has a sealed `Thinking` block, which the next request sends
   back. They used to be dropped without an error. As on the other protocols, a different model refuses
-  the turn with `Unsupported(Replay)`, and a route needs `Replay` for it.
+  the turn with `Unsupported(Replay)`, and a route needs `Replay` for it
+  unless the list came empty.
 
 New: modules `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,
 `policy.Wait`, `policy.remaining_ms` and `route.carry`, which takes a conversation to another route

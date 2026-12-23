@@ -196,7 +196,19 @@ fn each_need_is_refused_by_name() -> Result[(), String] {
             list.push(mut covered, clone(need))
         }
     }
-    assert(list.len(covered) == list.len(everything()), "a need has no case")
+    assert(list.len(covered) == list.len(everything()), "a need has no case")?
+
+    // A Chat reply can carry an empty list of reasoning, also from a model that does not reason.
+    q = plain()
+    let mut empty = thinking("[]")
+    if let Thinking(mut thought) = empty {
+        thought.text = ""
+    }
+    list.push(mut q.messages, llm.Message(role: Assistant, blocks: [take empty]))
+    assert(
+        result.is_ok(route.check(gateway(OpenAiChat, list.new()), q, None)),
+        "an empty list was taken for reasoning",
+    )
 }
 
 /// bug: a property that is named like a keyword is refused, or a keyword inside a nested schema
@@ -409,13 +421,13 @@ fn stored(messages: List[llm.Message]) -> Bytes {
 }
 
 /// bug: reasoning sealed for one model reaches another, or is left out unseen; a call or its
-/// result goes with it; a repeated item makes the provider refuse the tool loop; an entry that
-/// only shares its ID is lost.
+/// result goes with it; an ID sent twice makes the provider refuse the tool loop; an entry that
+/// only shares its data is lost.
 /// oracle: the expected conversations are written by hand.
 @test
 fn what_a_route_cannot_take_is_left_out_and_listed() -> Result[(), String] {
     let one = "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e1\"}]"
-    let two = "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e2\"}]"
+    let two = "[{\"type\":\"reasoning.encrypted\",\"id\":\"r3\",\"data\":\"e2\"}]"
     let later =
         "[{\"type\": \"reasoning.encrypted\", \"id\": \"r2\", \"data\": \"e1\"}, {\"type\": \"reasoning.later\", \"seen\": 1.50}]"
     let first = gateway(OpenAiChat, everything())
@@ -492,11 +504,13 @@ fn what_a_route_cannot_take_is_left_out_and_listed() -> Result[(), String] {
     ]
     assert(opened.left == seals, "a seal went unseen")?
 
-    // The same item again goes, alone in its turn or beside another entry.
+    // The first entry of an ID stays. A later one goes, also with other data, alone in its turn or
+    // beside another entry.
+    let changed = "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e2\"}]"
     let both =
         "[{\"type\":\"reasoning.encrypted\",\"id\":\"r1\",\"data\":\"e1\"},{\"type\":\"reasoning.summary\",\"id\":\"r1\",\"summary\":\"B\"}]"
     let rest = "[{\"type\":\"reasoning.summary\",\"id\":\"r1\",\"summary\":\"B\"}]"
-    let again = route.carry(first, first, counting(one, one, both))
+    let again = route.carry(first, first, counting(one, changed, both))
     let mut want = counting(one, one, rest)
     let _ = list.remove(mut want, 3)
     assert(stored(again.messages) == stored(want), "a repeated item stayed, or more went")?
