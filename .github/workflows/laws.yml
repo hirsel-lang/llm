@@ -59,6 +59,13 @@ jobs:
         hirsel.ai/llm@2/sap_laws/streamed_arguments_agree_at_every_byte
         hirsel.ai/llm@2/sap_laws/strict_json_is_fixed_point
         hirsel.ai/llm@2/sap_laws/ties_are_refused
+        hirsel.ai/llm@2/turns_laws/cancellation_keeps_committed_results
+        hirsel.ai/llm@2/turns_laws/conflicts_are_atomic
+        hirsel.ai/llm@2/turns_laws/independent_calls_return_in_proposal_order
+        hirsel.ai/llm@2/turns_laws/interruption_preserves_every_prefix
+        hirsel.ai/llm@2/turns_laws/refused_reply_leaves_room_for_terminal_answer
+        hirsel.ai/llm@2/turns_laws/stale_attempt_leaves_active_claim
+        hirsel.ai/llm@2/turns_laws/uncertain_delivery_keeps_its_identity
         hirsel.ai/llm@2/wire_laws/anthropic_request_matches_reference
         hirsel.ai/llm@2/wire_laws/anthropic_seal_survives_replay
         hirsel.ai/llm@2/wire_laws/anthropic_whole_equals_stream_and_any_split

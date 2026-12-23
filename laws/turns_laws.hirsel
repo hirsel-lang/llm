@@ -1,0 +1,394 @@
+fn policy() -> turns.Policy {
+    turns.Policy(repeat: true, input_digest: "inventory-v4", kind: Read)
+}
+
+fn prepared() -> turns.Prepared {
+    turns.Prepared(
+        job: "warehouse",
+        turn: 8,
+        route: route.Route(
+            origin: "https://example.org",
+            credential: "grant",
+            target: llm.chat_target("model", "/v1"),
+            allows: [Tools],
+            context: 16000,
+            max_output: 500,
+            gateway: None,
+        ),
+        schema_rev: "1",
+        parser_rev: "2",
+        request: turns.Blob(digest: "question", length: 64),
+        policy: turns.Policy(repeat: false, input_digest: "question", kind: Paid),
+    )
+}
+
+fn model() -> turns.Key {
+    Model("warehouse", 8, "question")
+}
+
+fn setup() -> Result[turns.State, String] {
+    let mut state = turns.start(
+        prepared(),
+        turns.Limits(calls: 3, record_bytes: 4096, partial_bytes: 8),
+    )
+        ?=> |_| "start"
+    let actions = turns.next(state)
+    let Send(key) = actions[0] else {
+        return Error("missing model intent")
+    }
+    if key != model() {
+        return Error("model key")
+    }
+    turns.apply(mut state, Started(clone(key))) ?=> |_| "model start"
+    Ok(take state)
+}
+
+fn call(id: String, args: String) -> llm.Block {
+    ToolCall(llm.Call(
+        id: clone(id),
+        name: "check",
+        args: clone(args),
+        seal: None,
+        synthetic: false,
+    ))
+}
+
+fn reply(take blocks: List[llm.Block]) -> turns.Record {
+    turns.Record(
+        request_id: Some("r"),
+        raw: turns.Blob(digest: "original", length: 122),
+        raw_stop: "tool_calls",
+        message: llm.Message(role: Assistant, blocks: take blocks),
+        usage: llm.usage(),
+        stop: ToolUse,
+    )
+}
+
+fn proposals() -> turns.Record {
+    reply([call("a", "{}"), Text("also"), call("b", "{}"), call("c", "{}")])
+}
+
+fn first() -> turns.Key {
+    Tool("warehouse", 8, 0, "a", "empty")
+}
+
+fn second() -> turns.Key {
+    Tool("warehouse", 8, 1, "b", "edited")
+}
+
+fn answer() -> turns.Outcome {
+    turns.Outcome(
+        call_id: "a",
+        name: "check",
+        text: "picture",
+        images: [
+            turns.ImageRef(mime: "image/jpeg", blob: turns.Blob(digest: "photo", length: 70000)),
+        ],
+        failed: false,
+    )
+}
+
+fn approved() -> Result[turns.State, String] {
+    let mut state = setup()?
+    turns.apply(mut state, ReplyComplete(proposals())) ?=> |_| "reply"
+    let actions = turns.next(state)
+    if list.len(actions) != 3 {
+        return Error("missing proposal")
+    }
+    let Decide(last) = actions[2] else {
+        return Error("ran without decision")
+    }
+    if last.id != "c" {
+        return Error("proposal order")
+    }
+    turns.apply(mut state, Decided("a", Approve("empty", policy()))) ?=> |_| "approve"
+    turns.apply(mut state, Decided("b", Edit("{\"part\":2}", "edited", policy()))) ?=> |_| "edit"
+    turns.apply(mut state, Decided("c", Decline("denied"))) ?=> |_| "decline"
+    Ok(take state)
+}
+
+/// A slow first call must not block a sibling or put its result last.
+@test
+fn independent_calls_return_in_proposal_order() -> Result[(), String] {
+    let mut state = approved()?
+    turns.apply(mut state, Started(first())) ?=> |_| "first"
+    let actions = turns.next(state)
+    if list.len(actions) != 2 {
+        return Error("sibling blocked")
+    }
+    let Settle(a) = actions[0] else {
+        return Error("duplicate dispatch")
+    }
+    let Run(b, key) = actions[1] else {
+        return Error("second unavailable")
+    }
+    if a != first() || key != second() || b.args != "{\"part\":2}" {
+        return Error("key or edit")
+    }
+    turns.apply(mut state, Started(second())) ?=> |_| "second"
+    let error = turns.Outcome(
+        call_id: "b",
+        name: "check",
+        text: "missing",
+        images: [],
+        failed: true,
+    )
+    turns.apply(mut state, Finished(second(), take error)) ?=> |_| "failed result"
+    let pending = turns.pending(state)
+    if list.len(pending) != 1 || pending[0].id != "a" {
+        return Error("pending")
+    }
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "last result"
+    let ready = turns.next(state)
+    let Ask(original, results) = ready[0] else {
+        return Error("no continuation")
+    }
+    let ToolCall(before) = original.blocks[2] else {
+        return Error("lost proposal")
+    }
+    if before.args != "{}"
+        || list.len(results) != 3
+        || results[0].call_id != "a"
+        || results[0].images[0].blob.digest != "photo"
+        || results[0].failed
+        || results[1].call_id != "b"
+        || !results[1].failed
+        || results[1].text != "missing"
+        || results[2].call_id != "c"
+        || !results[2].failed
+        || results[2].text != "denied" {
+        return Error("ordered answer or audit history")
+    }
+    Ok(())
+}
+
+/// Conflicting redelivery cannot change the first accepted reply, decision or result.
+@test
+fn conflicts_are_atomic() -> Result[(), String] {
+    let mut state = setup()?
+    let bad = reply([call("a", "{}"), call("a", "{\"part\":3}")])
+    let Error(Conflict) = turns.apply(mut state, ReplyComplete(take bad)) else {
+        return Error("different arguments")
+    }
+    if let Some(_) = turns.record(state) {
+        return Error("committed refused reply")
+    }
+    let repeated = reply([call("a", "{}"), call("a", "{}")])
+    turns.apply(mut state, ReplyComplete(clone(repeated))) ?=> |_| "identical proposals"
+    turns.apply(mut state, ReplyComplete(take repeated)) ?=> |_| "reply redelivery"
+    if list.len(turns.next(state)) != 1 {
+        return Error("duplicate claim")
+    }
+    let Error(Conflict) = turns.apply(mut state, ReplyComplete(proposals())) else {
+        return Error("replaced frozen reply")
+    }
+    turns.apply(mut state, Decided("a", Approve("empty", policy()))) ?=> |_| "decision"
+    turns.apply(mut state, Decided("a", Approve("empty", policy()))) ?=> |_| "decision redelivery"
+    let Error(Conflict) = turns.apply(mut state, Decided("a", Decline("no"))) else {
+        return Error("replaced decision")
+    }
+    let Error(NotReady) = turns.apply(mut state, Finished(first(), answer())) else {
+        return Error("unclaimed result")
+    }
+    turns.apply(mut state, Started(first())) ?=> |_| "started"
+    let Error(AlreadyStarted) = turns.apply(mut state, Started(first())) else {
+        return Error("second start")
+    }
+    let wrong: turns.Key = Tool("warehouse", 8, 0, "a", "other")
+    let Error(WrongKey) = turns.apply(mut state, Finished(take wrong, answer())) else {
+        return Error("wrong arguments")
+    }
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "finished"
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "result redelivery"
+    let mut other = answer()
+    other.images[0].blob.length = 99
+    let Error(Conflict) = turns.apply(mut state, Finished(first(), take other)) else {
+        return Error("replaced result")
+    }
+    let actions = turns.next(state)
+    let Ask(message, results) = actions[0] else {
+        return Error("missing continuation")
+    }
+    let Some(raw) = turns.record(state) else {
+        return Error("no reply")
+    }
+    if list.len(raw.message.blocks) != 2
+        || list.len(message.blocks) != 1
+        || list.len(results) != 1 {
+        return Error("duplicate in continuation or lost original")
+    }
+    let saved = turns.outcomes(state)
+    if saved[0].images[0].blob.length != 70000 {
+        return Error("damaged reference")
+    }
+    Ok(())
+}
+
+/// A racing completion from a replaced worker must leave the active claim intact.
+@test
+fn stale_attempt_leaves_active_claim() -> Result[(), String] {
+    let mut state = setup()?
+    turns.advance(mut state, 2) ?=> |_| "new generation"
+    let Error(Stale) = turns.apply(mut state, Unknown(model(), None)) else {
+        return Error("late failure")
+    }
+    let Error(Stale) = turns.apply_at(mut state, 1, ReplyComplete(proposals())) else {
+        return Error("late reply")
+    }
+    turns.apply_at(mut state, 2, ReplyComplete(proposals())) ?=> |_| "active reply"
+    turns.apply_at(mut state, 2, Decided("a", Approve("empty", policy()))) ?=> |_| "approve"
+    turns.apply_at(mut state, 2, Started(first())) ?=> |_| "claim"
+    turns.advance(mut state, 4) ?=> |_| "generation four"
+    turns.advance(mut state, 5) ?=> |_| "generation five"
+    let Error(Stale) = turns.apply_at(mut state, 4, Finished(first(), answer())) else {
+        return Error("late result")
+    }
+    let Error(Stale) = turns.advance(mut state, 4) else {
+        return Error("regressed generation")
+    }
+    let actions = turns.next(state)
+    let Settle(key) = actions[0] else {
+        return Error("claim lost")
+    }
+    if key != first() || list.len(turns.outcomes(state)) != 0 {
+        return Error("claim changed")
+    }
+    turns.apply_at(mut state, 5, Finished(first(), answer())) ?=> |_| "active result"
+    Ok(())
+}
+
+@test
+fn cancellation_keeps_committed_results() -> Result[(), String] {
+    let mut state = approved()?
+    turns.apply(mut state, Started(first())) ?=> |_| "start"
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "result"
+    turns.apply(mut state, Cancel) ?=> |_| "cancel"
+    let Error(Closed) = turns.apply(mut state, Started(second())) else {
+        return Error("started after cancellation")
+    }
+    let actions = turns.next(state)
+    let Cancelled = actions[0] else {
+        return Error("not cancelled")
+    }
+    let results = turns.outcomes(state)
+    if list.len(actions) != 1
+        || list.len(results) != 2
+        || results[0].call_id != "a"
+        || results[1].call_id != "c" {
+        return Error("lost committed results")
+    }
+    Ok(())
+}
+
+/// Every prefix, even at a UTF-8 split or just after a complete object, is observational.
+@test
+fn interruption_preserves_every_prefix() -> Result[(), String] {
+    let source = b"{\"\xc3\xa9\":1}"
+    let mut prefix: Bytes = list.new()
+    for i in 0u64 .. (list.len(source) + 1) {
+        let mut state = setup()?
+        let Error(
+            Exceeded(PartialBytes, 8, 9),
+        ) = turns.apply(mut state, Interrupted(b"123456789")) else {
+            return Error("partial limit")
+        }
+        turns.apply(mut state, Interrupted(clone(prefix))) ?=> |_| "interruption"
+        let Error(Closed) = turns.apply(mut state, ReplyComplete(proposals())) else {
+            return Error("resumed")
+        }
+        let actions = turns.next(state)
+        let Partial(output) = actions[0] else {
+            return Error("missing partial")
+        }
+        if list.len(actions) != 1 || output != prefix || list.len(turns.pending(state)) != 0 {
+            return Error("partial dispatch")
+        }
+        if i < list.len(source) {
+            list.push(mut prefix, source[i])
+        }
+    }
+    Ok(())
+}
+
+@test
+fn refused_reply_leaves_room_for_terminal_answer() -> Result[(), String] {
+    let mut state = setup()?
+    let many = reply([call("a", "{}"), call("b", "{}"), call("c", "{}"), call("d", "{}")])
+    let Error(Exceeded(Calls, 3, 4)) = turns.apply(mut state, ReplyComplete(take many)) else {
+        return Error("call limit")
+    }
+    let mut cut = proposals()
+    cut.stop = Length
+    let Error(Invalid) = turns.apply(mut state, ReplyComplete(take cut)) else {
+        return Error("truncated tools")
+    }
+    let mut large = string.new()
+    for i in 0u64 .. 512 {
+        string.push(mut large, "12345678")
+    }
+    let Error(
+        Exceeded(RecordBytes, 4096, _),
+    ) = turns.apply(mut state, ReplyComplete(reply([Text(take large)]))) else {
+        return Error("record limit")
+    }
+    let mut done = reply([Text("all counted")])
+    done.stop = Stop
+    done.raw_stop = "stop"
+    done.usage.cache_read = Some(27)
+    turns.apply(mut state, ReplyComplete(take done)) ?=> |_| "final answer"
+    let actions = turns.next(state)
+    let Done(message) = actions[0] else {
+        return Error("not terminal")
+    }
+    let Text(output) = message.blocks[0] else {
+        return Error("lost text")
+    }
+    let Some(record) = turns.record(state) else {
+        return Error("lost record")
+    }
+    if output != "all counted"
+        || record.usage.cache_read != Some(27)
+        || record.raw_stop != "stop"
+        || record.request_id != Some("r")
+        || record.raw.digest != "original" {
+        return Error("record loss")
+    }
+    Ok(())
+}
+
+@test
+fn uncertain_delivery_keeps_its_identity() -> Result[(), String] {
+    let mut state = setup()?
+    turns.apply(mut state, Unknown(model(), Some("receipt"))) ?=> |_| "uncertain model"
+    let Error(Conflict) = turns.apply(mut state, Unknown(model(), Some("other"))) else {
+        return Error("replaced receipt")
+    }
+    let actions = turns.next(state)
+    let Settle(key) = actions[0] else {
+        return Error("resent request")
+    }
+    if key != model() {
+        return Error("wrong settlement")
+    }
+    turns.apply(mut state, ReplyComplete(reply([call("a", "{")]))) ?=> |_| "observed reply"
+    let Error(Invalid) = turns.apply(mut state, Decided("a", Approve("empty", policy()))) else {
+        return Error("approved broken arguments")
+    }
+    turns.apply(mut state, Decided("a", Edit("{}", "empty", policy()))) ?=> |_| "validated repair"
+    turns.apply(mut state, Started(first())) ?=> |_| "tool start"
+    turns.apply(mut state, Unknown(first(), None)) ?=> |_| "unknown delivery"
+    let Error(AlreadyStarted) = turns.apply(mut state, Started(first())) else {
+        return Error("tool retried")
+    }
+    let mut wrong = answer()
+    wrong.call_id = "other"
+    let Error(WrongKey) = turns.apply(mut state, Finished(first(), take wrong)) else {
+        return Error("accepted different call ID")
+    }
+    turns.apply(mut state, Finished(first(), answer())) ?=> |_| "observed result"
+    let final_actions = turns.next(state)
+    let Ask(_, _) = final_actions[0] else {
+        return Error("lost result")
+    }
+    Ok(())
+}

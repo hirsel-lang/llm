@@ -1,0 +1,492 @@
+//! One model request and its proposed calls. The host commits each accepted event before
+//! acting on it. Send and Run are proposals. Only a fresh Started can claim either one.
+
+pub type Blob: key + codec + send {
+    digest: String,
+    length: u64
+}
+
+pub type ImageRef: key + codec + send {
+    mime: String,
+    blob: Blob
+}
+
+pub type Kind: key + codec + send = Read | LocalWrite | RemoteWrite | Paid
+
+pub type Policy: key + codec + send {
+    repeat: bool,
+    input_digest: String,
+    kind: Kind
+}
+
+pub type Prepared: codec + send {
+    job: String,
+    turn: u64,
+    route: route.Route,
+    schema_rev: String,
+    parser_rev: String,
+    request: Blob,
+    policy: Policy
+}
+
+pub type Record: codec + send {
+    request_id: Option[String],
+    raw: Blob,
+    raw_stop: String,
+    message: llm.Message,
+    usage: llm.Usage,
+    stop: llm.StopReason
+}
+
+pub type Outcome: codec + send {
+    call_id: String,
+    name: String,
+    text: String,
+    images: List[ImageRef],
+    failed: bool
+}
+
+/// Tool keys use the position among calls, independent of intervening text or reasoning.
+pub type Key: key + codec + send =
+    Model(String, u64, String)
+    | Tool(String, u64, u64, String, String)
+
+/// The host supplies the digest of the validated arguments, after any edit.
+pub type Decision: key + codec + send =
+    Approve(String, Policy)
+    | Edit(String, String, Policy)
+    | Decline(String)
+
+pub type Event: send =
+    Started(Key)
+    | ReplyComplete(Record)
+    | Decided(String, Decision)
+    | Finished(Key, Outcome)
+    | Unknown(Key, Option[String])
+    | Interrupted(Bytes)
+    | Cancel
+
+pub type Action: send =
+    Send(Key)
+    | Decide(llm.Call)
+    | Run(llm.Call, Key)
+    | Settle(Key)
+    | Ask(llm.Message, List[Outcome])
+    | Done(llm.Message)
+    | Partial(Bytes)
+    | Cancelled
+
+pub type Limits: key + codec + send {
+    calls: u64,
+    record_bytes: u64,
+    partial_bytes: u64
+}
+
+pub type Limit: key + send = Calls | RecordBytes | PartialBytes
+
+pub type Error: key + send =
+    Exceeded(Limit, u64, u64)
+    | Invalid
+    | Conflict
+    | WrongKey
+    | NotReady
+    | AlreadyStarted
+    | Stale
+    | Closed
+
+type Delivery: codec + send = Ready | Active | Uncertain(Option[String])
+
+type Slot: codec + send {
+    block: u64,
+    decision: Option[Decision],
+    delivery: Delivery,
+    result: Option[Outcome]
+}
+
+type Snapshot: codec + send {
+    version: u64,
+    generation: u64,
+    request: Prepared,
+    model: Delivery,
+    reply: Option[Record],
+    slots: List[Slot],
+    partial: Option[Bytes],
+    cancelled: bool
+}
+
+pub opaque type State: send {
+    data: Snapshot,
+    limits: Limits
+}
+
+fn check_size[T: codec](data: T, limits: Limits) -> Result[(), Error] {
+    let n = std.codec.encoded_len(std.codec.of(), data) ?=> |_| Invalid
+    if n > limits.record_bytes {
+        return Error(Exceeded(RecordBytes, limits.record_bytes, n))
+    }
+    Ok(())
+}
+
+pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
+    if request.job == ""
+        || request.request.digest == ""
+        || request.policy.kind != Paid
+        || request.policy.input_digest == "" {
+        return Error(Invalid)
+    }
+    check_size(request, limits)?
+    let data = Snapshot(
+        version: 1,
+        generation: 1,
+        request: clone(request),
+        model: Ready,
+        reply: None,
+        slots: list.new(),
+        partial: None,
+        cancelled: false,
+    )
+    check_size(data, limits)?
+    Ok(State(data: take data, limits: clone(limits)))
+}
+
+pub fn record(state: State) -> Option[Record] {
+    clone(state.data.reply)
+}
+
+fn model_key(data: Snapshot) -> Key {
+    Model(clone(data.request.job), data.request.turn, clone(data.request.request.digest))
+}
+
+fn tool_key(data: Snapshot, ordinal: u64, id: String, digest: String) -> Key {
+    Tool(clone(data.request.job), data.request.turn, ordinal, clone(id), clone(digest))
+}
+
+fn proposed(data: Snapshot, slot: Slot) -> View[llm.Call] in data {
+    if let Some(reply) = data.reply {
+        if let ToolCall(call) = reply.message.blocks[slot.block] {
+            return view call
+        }
+    }
+    fail("invalid call slot")
+}
+
+fn effective(data: Snapshot, slot: Slot) -> llm.Call {
+    let mut call = clone(proposed(data, slot))
+    if let Some(Edit(args, _, _)) = slot.decision {
+        call.args = clone(args)
+    }
+    take call
+}
+
+pub fn pending(state: State) -> List[llm.Call] {
+    let mut calls: List[llm.Call] = list.new()
+    for slot in state.data.slots {
+        if let None = slot.result {
+            list.push(mut calls, effective(state.data, slot))
+        }
+    }
+    take calls
+}
+
+fn key_for(data: Snapshot, ordinal: u64) -> Result[Key, Error] {
+    let slot = view data.slots[ordinal]
+    let call = proposed(data, slot)
+    let id = view call.id
+    match slot.decision {
+        Some(Approve(digest, _)) => Ok(tool_key(data, ordinal, id, digest)),
+        Some(Edit(_, digest, _)) => Ok(tool_key(data, ordinal, id, digest)),
+        _ => Error(NotReady),
+    }
+}
+
+pub fn next(state: State) -> List[Action] {
+    let data = view state.data
+    if data.cancelled {
+        return [Cancelled]
+    }
+    if let Some(prefix) = data.partial {
+        return [Partial(clone(prefix))]
+    }
+    let Some(reply) = data.reply else {
+        if let Ready = data.model {
+            return [Send(model_key(data))]
+        }
+        return [Settle(model_key(data))]
+    }
+    if list.len(data.slots) == 0 {
+        return [Done(clone(reply.message))]
+    }
+    let mut actions: List[Action] = list.new()
+    let mut index = 0u64
+    for slot in data.slots {
+        if let None = slot.result {
+            let action: Action = match key_for(data, index) {
+                Error(_) => Decide(clone(proposed(data, slot))),
+                Ok(take key) => match slot.delivery {
+                    Ready => Run(effective(data, slot), take key),
+                    _ => Settle(take key),
+                },
+            }
+            list.push(mut actions, take action)
+        }
+        index += 1
+    }
+    if list.len(actions) > 0 {
+        return take actions
+    }
+    // A continuation needs exactly one tool block per result. The record retains every block.
+    let mut blocks: List[llm.Block] = list.new()
+    let mut ordinal = 0u64
+    for i in 0u64 .. list.len(reply.message.blocks) {
+        if let ToolCall(_) = reply.message.blocks[i] {
+            if ordinal >= list.len(data.slots) || data.slots[ordinal].block != i {
+                continue
+            }
+            ordinal += 1
+        }
+        list.push(mut blocks, clone(reply.message.blocks[i]))
+    }
+    [Ask(llm.Message(role: Assistant, blocks: take blocks), outcomes(state))]
+}
+
+/// Committed results remain inspectable after cancellation, in proposal order.
+pub fn outcomes(state: State) -> List[Outcome] {
+    let mut results: List[Outcome] = list.new()
+    for slot in state.data.slots {
+        if let Some(outcome) = slot.result {
+            list.push(mut results, clone(outcome))
+        }
+    }
+    take results
+}
+
+fn same[T: codec](a: T, b: T) -> Result[(), Error] {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let left = std.codec.encoded_len(c, a) ?=> |_| Invalid
+    let right = std.codec.encoded_len(c, b) ?=> |_| Invalid
+    if left != right {
+        return Error(Conflict)
+    }
+    let mut x: Bytes = list.new()
+    let mut y: Bytes = list.new()
+    std.codec.encode(c, mut x, a) ?=> |_| Invalid
+    std.codec.encode(c, mut y, b) ?=> |_| Invalid
+    if x != y {
+        return Error(Conflict)
+    }
+    Ok(())
+}
+
+fn complete(mut data: Snapshot, take reply: Record, limits: Limits) -> Result[(), Error] {
+    if let Some(old) = data.reply {
+        return same(old, reply)
+    }
+    if let Ready = data.model {
+        return Error(NotReady)
+    }
+    if reply.message.role != Assistant || reply.raw.digest == "" {
+        return Error(Invalid)
+    }
+    check_size(reply, limits)?
+    let mut seen: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(reply.message.blocks) {
+        match reply.message.blocks[i] {
+            ToolResult(_) => return Error(Invalid),
+            ToolCall(call) => {
+                if call.id == "" || call.name == "" {
+                    return Error(Invalid)
+                }
+                if let Some(old) = map.get(seen, call.id) {
+                    same(reply.message.blocks[old], reply.message.blocks[i])?
+                    continue
+                }
+                let n = list.len(data.slots)
+                if n >= limits.calls {
+                    return Error(Exceeded(Calls, limits.calls, n + 1))
+                }
+                let _ = map.insert(mut seen, clone(call.id), i)
+                list.push(
+                    mut data.slots,
+                    Slot(block: i, decision: None, delivery: Ready, result: None),
+                )
+            },
+            _ => (),
+        }
+    }
+    let tools = match reply.stop {
+        ToolUse => true,
+        _ => false
+    }
+    if tools != (list.len(data.slots) > 0) {
+        return Error(Invalid)
+    }
+    data.reply = Some(take reply)
+    Ok(())
+}
+
+fn decide(mut data: Snapshot, id: String, take decision: Decision) -> Result[(), Error] {
+    for i in 0u64 .. list.len(data.slots) {
+        let call = proposed(data, data.slots[i])
+        if call.id != id {
+            continue
+        }
+        if let Some(old) = data.slots[i].decision {
+            return same(old, decision)
+        }
+        match decision {
+            Decline(reason) => {
+                let denied = Outcome(
+                    call_id: clone(id),
+                    name: clone(call.name),
+                    text: clone(reason),
+                    images: list.new(),
+                    failed: true,
+                )
+                data.slots[i].result = Some(take denied)
+            },
+            Approve(digest, policy) => {
+                if digest == "" || policy.input_digest == "" || !llm.whole_object(call.args) {
+                    return Error(Invalid)
+                }
+            },
+            Edit(args, digest, policy) => {
+                if digest == "" || policy.input_digest == "" || !llm.whole_object(args) {
+                    return Error(Invalid)
+                }
+            },
+        }
+        data.slots[i].decision = Some(take decision)
+        return Ok(())
+    }
+    Error(WrongKey)
+}
+
+fn ordinal(data: Snapshot, key: Key) -> Result[u64, Error] {
+    let Tool(_, _, i, _, _) = key else {
+        return Error(WrongKey)
+    }
+    if i >= list.len(data.slots) || key_for(data, i)? != key {
+        return Error(WrongKey)
+    }
+    Ok(i)
+}
+
+fn mark(mut delivery: Delivery, take change: Delivery) -> Result[(), Error] {
+    match change {
+        Active => {
+            if let Ready = delivery {
+                delivery = Active
+                return Ok(())
+            }
+            return Error(AlreadyStarted)
+        },
+        Uncertain(_) => match delivery {
+            Ready => return Error(NotReady),
+            Uncertain(_) => return same(delivery, change),
+            Active => (),
+        },
+        Ready => return Error(Invalid),
+    }
+    delivery = take change
+    Ok(())
+}
+
+fn update(mut data: Snapshot, key: Key, take change: Delivery) -> Result[(), Error] {
+    if let Model(_, _, _) = key {
+        if key != model_key(data) {
+            return Error(WrongKey)
+        }
+        if let Some(_) = data.reply {
+            return Error(Closed)
+        }
+        return mark(mut data.model, take change)
+    }
+    let i = ordinal(data, key)?
+    if let Some(_) = data.slots[i].result {
+        return Error(Closed)
+    }
+    mark(mut data.slots[i].delivery, take change)
+}
+
+fn finish(mut data: Snapshot, key: Key, take outcome: Outcome) -> Result[(), Error] {
+    let i = ordinal(data, key)?
+    let call = proposed(data, data.slots[i])
+    if outcome.call_id != call.id || outcome.name != call.name {
+        return Error(WrongKey)
+    }
+    if let Some(old) = data.slots[i].result {
+        return same(old, outcome)
+    }
+    if let Ready = data.slots[i].delivery {
+        return Error(NotReady)
+    }
+    for image in outcome.images {
+        if image.blob.digest == "" || image.mime == "" {
+            return Error(Invalid)
+        }
+    }
+    data.slots[i].result = Some(take outcome)
+    Ok(())
+}
+
+fn transition(mut data: Snapshot, take event: Event, limits: Limits) -> Result[(), Error] {
+    if let Cancel = event {
+        data.cancelled = true
+        return Ok(())
+    }
+    if data.cancelled {
+        return Error(Closed)
+    }
+    if let Some(prefix) = data.partial {
+        if let Interrupted(fragment) = event {
+            return same(prefix, fragment)
+        }
+        return Error(Closed)
+    }
+    match take event {
+        Started(key) => update(mut data, key, Active),
+        Unknown(key, take lookup) => update(mut data, key, Uncertain(take lookup)),
+        ReplyComplete(take reply) => complete(mut data, take reply, limits),
+        Decided(id, take decision) => decide(mut data, id, take decision),
+        Finished(key, take result) => finish(mut data, key, take result),
+        Interrupted(take fragment) => {
+            if let Ready = data.model {
+                return Error(NotReady)
+            }
+            if let Some(_) = data.reply {
+                return Error(Closed)
+            }
+            if list.len(fragment) > limits.partial_bytes {
+                return Error(Exceeded(PartialBytes, limits.partial_bytes, list.len(fragment)))
+            }
+            data.partial = Some(take fragment)
+            Ok(())
+        },
+        Cancel => Ok(()),
+    }
+}
+
+/// The initial worker owns generation one. A replacement claims the next generation in
+/// the same transaction that fences the old worker. A claim never restarts any effect.
+pub fn advance(mut state: State, generation: u64) -> Result[(), Error] {
+    if generation <= state.data.generation {
+        return Error(Stale)
+    }
+    state.data.generation = generation
+    Ok(())
+}
+
+pub fn apply_at(mut state: State, generation: u64, take event: Event) -> Result[(), Error] {
+    if generation != state.data.generation {
+        return Error(Stale)
+    }
+    let mut candidate = clone(state.data)
+    transition(mut candidate, take event, state.limits)?
+    check_size(candidate, state.limits)?
+    state.data = take candidate
+    Ok(())
+}
+
+pub fn apply(mut state: State, take event: Event) -> Result[(), Error] {
+    apply_at(mut state, 1, take event)
+}
