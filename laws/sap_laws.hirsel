@@ -12,6 +12,21 @@ pub type Tie: codec = A(Sample) | B(Sample)
 
 pub type Reversed: codec = B(Sample) | A(Sample)
 
+fn std_text[T: codec](format: std.json.Format[T], item: T) -> Result[String, String] {
+    let mut binary: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut binary, item) ?=> |_| "std codec refused"
+    let mut raw: Bytes = list.new()
+    let _ = std.json.write_typed(
+        format,
+        binary,
+        scoped fn(c: u8) {
+            list.push(mut raw, c)
+        },
+    )
+        ?=> |_| "std writer refused"
+    Ok(string.from_utf8(raw) ?=> |_| "std writer left UTF-8")
+}
+
 @test
 fn strict_json_is_fixed_point() -> Result[(), String] {
     let codec: std.codec.Codec[Weather] = std.codec.of()
@@ -29,11 +44,7 @@ fn strict_json_is_fixed_point() -> Result[(), String] {
     }
     for count in 0u64 .. 32 {
         let item = Weather(city: "Oslo", count, unit: "C")
-        let mut raw = string.new()
-        let mut scratch: Bytes = list.new()
-        if let Error(_) = std.json.push_typed(mut raw, format, item, mut scratch) {
-            return Error("std writer refused")
-        }
+        let raw = std_text(format, item)?
         let Ok(decoded) = sap.parse(t, raw, sap.limits()) else {
             return Error("canonical value refused")
         }
@@ -713,11 +724,7 @@ fn streamed_arguments_agree_at_every_byte() -> Result[(), String] {
         return Error("std format refused")
     }
     for item in generated() {
-        let mut written = string.new()
-        let mut scratch: Bytes = list.new()
-        if let Error(_) = std.json.push_typed(mut written, format, item, mut scratch) {
-            return Error("std writer refused")
-        }
+        let written = std_text(format, item)?
         for nulls in [false, true] {
             let lay = layout(item, nulls)
             if !nulls && written != lay.text {
