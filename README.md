@@ -2,7 +2,7 @@
 
 `hirsel.ai/llm@2.0.0` builds requests and reads replies for Anthropic
 Messages, OpenAI Responses, OpenAI-compatible Chat Completions, Gemini
-GenerateContent and buffered Amazon Bedrock Converse. It depends on
+GenerateContent and Amazon Bedrock Converse and ConverseStream. It depends on
 toolchain `std@1` and `hirsel.ai/aws_sigv4@1`. The application owns its
 HTTP pool, endpoints, credentials, tools, and conversation history.
 
@@ -86,12 +86,13 @@ including `ToolImages`, `ToolErrors` and `Replay`. Results must follow the
 order of calls. An unambiguous JSON object in result text becomes a
 `json` part, other text stays text, and images follow in the same result.
 Signed reasoning and redacted bytes replay only on the same API and model.
-Streaming, cache controls, reasoning settings and extra fields are refused.
+Cache controls, reasoning settings and extra fields are refused.
 
 Build a `bedrock.FinalRequest` from the exact method, target path, empty
 query, public headers and body. Include the host of the regional HTTPS
 endpoint, e.g. `bedrock-runtime.us-east-1.amazonaws.com`. Besides host and
-JSON content type, the signer accepts JSON accept and identity encoding.
+JSON content type, the signer accepts the matching JSON or EventStream
+Accept header and identity encoding.
 Call `bedrock.sign(credentials, now_ms, region, take request)` with
 `std.cred.Credentials` and Unix milliseconds. The signer checks expiry
 and the host, signs the final payload, and escapes the encoded model
@@ -108,6 +109,25 @@ the header ID against the text budget. With just the body, use `wire.whole`.
 Only a successful answer with `Done` can authorize further processing.
 Throttling and service unavailability respect retry hints. Unknown delivery
 including timeouts after sending must never trigger an automatic repeat.
+
+For ConverseStream use `Stream` in the same route. Sign the resulting
+`/converse-stream` target. For a failed HTTP status use `bedrock.answer`.
+On success pass the actual response headers to
+`bedrock.decoder(target, bounds, headers)`. The first feed or finish checks
+for `application/vnd.amazon.eventstream` before decoding. The body-only
+`wire.decoder` assumes this check already passed and has no request ID.
+
+Pass each read to `bedrock.feed(mut decoder, bytes, mut events)` and call
+`bedrock.finish(mut decoder, mut events)` at clean EOF. On cancellation or
+a transport error call `bedrock.release(mut decoder, mut events)`. Drain the
+events even on failure. Only successful finish emits `Done`. A tool block
+alone never authorizes execution. Each attempt emits one receipt, including
+the stop and usage when known. A missing metadata event leaves usage unknown.
+The decoder rejects trailing bytes, bad checksums, malformed headers,
+exceptions and incomplete frames. It skips validated unknown event types.
+`event_bytes` bounds one complete frame including both checksums,
+`response_bytes` the entire stream and `args_bytes` each tool's input
+before and after compaction.
 
 ## Verification
 

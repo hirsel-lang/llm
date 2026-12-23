@@ -325,7 +325,9 @@ pub fn wire(
         mut headers,
         (
             "accept",
-            if mode == Stream {
+            if mode == Stream && t.api == Bedrock {
+                "application/vnd.amazon.eventstream"
+            } else if mode == Stream {
                 "text/event-stream"
             } else {
                 "application/json"

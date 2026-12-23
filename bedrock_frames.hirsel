@@ -1,0 +1,127 @@
+// Amazon EventStream integers are big-endian. Only the fixed prelude is
+// buffered until its checksum, lengths and both caller budgets have passed.
+type Frame: send {
+    data: Bytes,
+    size: u64,
+    offset: u64
+}
+
+fn word(data: Bytes, at: u64) -> u64 {
+    let mut n = 0u64
+    for i in at .. at + 4 {
+        n = n * 256 + int.widen(data[i])
+    }
+    n
+}
+
+fn collect(mut f: Frame, input: Bytes, b: llm.Bounds) -> Result[u64, llm.Error] {
+    let mut at = 0u64
+    if f.size == 0 {
+        if b.response_bytes - f.offset < 16 {
+            return Error(TooLarge(ResponseBytes))
+        }
+        if b.event_bytes < 16 {
+            return Error(TooLarge(EventBytes))
+        }
+        at = order.min(12 - list.len(f.data), list.len(input))
+        let _ = list.append(mut f.data, list.slice(input, 0, at))
+        if list.len(f.data) < 12 {
+            return Ok(at)
+        }
+        if int.widen(std.crc32.update(0u32, f.data, 0, 8)) != word(f.data, 8) {
+            return Error(Parse(f.offset + 8))
+        }
+        let size = word(f.data, 0)
+        if size < 16 || word(f.data, 4) > size - 16 {
+            return Error(Parse(f.offset))
+        }
+        if size > b.event_bytes {
+            return Error(TooLarge(EventBytes))
+        }
+        if size > b.response_bytes - f.offset {
+            return Error(TooLarge(ResponseBytes))
+        }
+        f.size = size
+    }
+    let end = at + order.min(f.size - list.len(f.data), list.len(input) - at)
+    let _ = list.append(mut f.data, list.slice(input, at, end))
+    if list.len(f.data) == f.size {
+        let last = f.size - 4
+        if int.widen(std.crc32.update(0u32, f.data, 0, last)) != word(f.data, last) {
+            return Error(Parse(f.offset + last))
+        }
+    }
+    Ok(end)
+}
+
+// Walk every header, including extensions. A future type has no known
+// width, so it cannot safely be skipped even in an otherwise unknown event.
+fn event_name(data: Bytes, offset: u64) -> Result[String, llm.Error] {
+    let mut names: Map[String, bool] = map.new()
+    let mut message = string.new()
+    let mut event = string.new()
+    let mut at = 0u64
+    let end = list.len(data)
+    while at < end {
+        let n: u64 = int.widen(data[at])
+        at += 1
+        if n == 0 || n >= end - at {
+            return Error(Parse(offset + at))
+        }
+        let Some(name) = string.view_utf8(list.slice(data, at, at + n)) else {
+            return Error(Parse(offset + at))
+        }
+        if map.get(names, name) != None {
+            return Error(Parse(offset + at))
+        }
+        let _ = map.insert(mut names, string.from(name), true)
+        at += n
+        let tag = data[at]
+        at += 1
+        let width: u64 = match tag {
+            0 | 1 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 4,
+            5 | 8 => 8,
+            9 => 16,
+            6 | 7 => {
+                if end - at < 2 {
+                    return Error(Parse(offset + at))
+                }
+                let length: u64 = int.widen(data[at]) * 256 + int.widen(data[at + 1])
+                at += 2
+                length
+            },
+            _ => return Error(Parse(offset + at - 1)),
+        }
+        if width > end - at {
+            return Error(Parse(offset + at))
+        }
+        if tag == 7 {
+            let Some(value) = string.view_utf8(list.slice(data, at, at + width)) else {
+                return Error(Parse(offset + at))
+            }
+            if name == ":message-type" {
+                message = string.from(value)
+            } else if name == ":event-type" {
+                event = string.from(value)
+            }
+        } else if name == ":message-type"
+            || name == ":event-type"
+            || name == ":content-type"
+            || name == ":exception-type"
+            || name == ":error-code"
+            || name == ":error-message" {
+            return Error(Parse(offset + at))
+        }
+        at += width
+    }
+    if message == "exception" || message == "error" {
+        return Error(Provider(200, "Bedrock stream exception", Never))
+    }
+    if message != "event" || event == "" {
+        return Error(Parse(offset))
+    }
+    Ok(take event)
+}

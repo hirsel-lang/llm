@@ -26,10 +26,17 @@ fn valid_model(model: String) -> bool {
     true
 }
 
-fn path(model: String) -> String {
+fn path(model: String, mode: llm.Mode) -> String {
     let mut out = string.from("/model/")
     std.uri.encode(mut out, string.as_bytes(model), Unreserved)
-    string.push(mut out, "/converse")
+    string.push(
+        mut out,
+        if mode == Stream {
+            "/converse-stream"
+        } else {
+            "/converse"
+        },
+    )
     take out
 }
 
@@ -266,9 +273,6 @@ fn tools(mut out: String, q: llm.Request) {
 }
 
 pub fn build(t: llm.Target, q: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
-    if mode == Stream {
-        return Error(Invalid("ConverseStream is unsupported"))
-    }
     admit(t, q)?
     let mut out = string.from("{\"messages\":[")
     for i in 0u64 .. list.len(q.messages) {
@@ -307,5 +311,5 @@ pub fn build(t: llm.Target, q: llm.Request, mode: llm.Mode) -> Result[llm.Wire, 
         string.push(mut out, "]")
     }
     string.push(mut out, "}}")
-    request_json.wire(t, path(t.model), mode, take out)
+    request_json.wire(t, path(t.model, mode), mode, take out)
 }

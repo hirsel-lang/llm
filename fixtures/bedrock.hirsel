@@ -1,0 +1,132 @@
+// Synthetic Amazon EventStream recording, per the Smithy binary format.
+// All named fields are short enough for a one-byte length.
+fn word(mut data: Bytes, n: u64) {
+    list.push(mut data, int.truncate(n >> 24))
+    list.push(mut data, int.truncate(n >> 16))
+    list.push(mut data, int.truncate(n >> 8))
+    list.push(mut data, int.truncate(n))
+}
+
+pub fn prelude(size: u64, headers: u64) -> Bytes {
+    let mut data: Bytes = list.new()
+    word(mut data, size)
+    word(mut data, headers)
+    let crc = std.crc32.hash(data)
+    word(mut data, int.widen(crc))
+    take data
+}
+
+fn field(mut headers: Bytes, key: String, value: String) {
+    list.push(mut headers, int.narrow(string.byte_len(key)))
+    let _ = list.append(mut headers, string.as_bytes(key))
+    let _ = list.append(mut headers, b"\x07\x00")
+    list.push(mut headers, int.narrow(string.byte_len(value)))
+    let _ = list.append(mut headers, string.as_bytes(value))
+}
+
+pub fn frame(mut data: Bytes, message: String, name: String, payload: String, extra: Bytes) {
+    let mut headers = clone(extra)
+    field(mut headers, ":message-type", message)
+    field(
+        mut headers,
+        if message == "exception" {
+            ":exception-type"
+        } else {
+            ":event-type"
+        },
+        name,
+    )
+    field(mut headers, ":content-type", "application/json")
+    let at = list.len(data)
+    let _ = list.append(
+        mut data,
+        prelude(16 + list.len(headers) + string.byte_len(payload), list.len(headers)),
+    )
+    let _ = list.append(mut data, headers)
+    let _ = list.append(mut data, string.as_bytes(payload))
+    let crc = std.crc32.update(0u32, data, at, list.len(data))
+    word(mut data, int.widen(crc))
+}
+
+pub fn event(mut data: Bytes, name: String, payload: String) {
+    frame(mut data, "event", name, payload, b"")
+}
+
+pub fn transcript() -> Bytes {
+    let mut data: Bytes = list.new()
+    event(mut data, "messageStart", "{\"role\":\"assistant\",\"id\":\"reply\"}")
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"AQ==\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"AgM=\"}}}",
+    )
+    event(mut data, "contentBlockStop", "{\"contentBlockIndex\":0}")
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"text\":\"lo\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"text\":\"ok\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"signature\":\"sig\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"signature\":\"ned\"}}}",
+    )
+    event(mut data, "contentBlockStop", "{\"contentBlockIndex\":1}")
+    event(mut data, "contentBlockDelta", "{\"contentBlockIndex\":2,\"delta\":{\"text\":\"Re\"}}")
+    event(mut data, "contentBlockDelta", "{\"contentBlockIndex\":2,\"delta\":{\"text\":\"ady\"}}")
+    event(mut data, "contentBlockStop", "{\"contentBlockIndex\":2}")
+    event(
+        mut data,
+        "contentBlockStart",
+        "{\"contentBlockIndex\":3,\"start\":{\"toolUse\":{\"toolUseId\":\"z\",\"name\":\"inspect\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":3,\"delta\":{\"toolUse\":{\"input\":\"{ \\\"n\\\" \"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":3,\"delta\":{\"toolUse\":{\"input\":\": 2 }\"}}}",
+    )
+    event(mut data, "contentBlockStop", "{\"contentBlockIndex\":3}")
+    event(
+        mut data,
+        "contentBlockStart",
+        "{\"contentBlockIndex\":4,\"start\":{\"toolUse\":{\"toolUseId\":\"a\",\"name\":\"inspect\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":4,\"delta\":{\"toolUse\":{\"input\":\"{\"}}}",
+    )
+    event(
+        mut data,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":4,\"delta\":{\"toolUse\":{\"input\":\"}\"}}}",
+    )
+    event(mut data, "contentBlockStop", "{\"contentBlockIndex\":4}")
+    event(mut data, "messageStop", "{\"stopReason\":\"tool_use\"}")
+    event(
+        mut data,
+        "metadata",
+        "{\"usage\":{\"inputTokens\":8,\"outputTokens\":6,\"cacheReadInputTokens\":2,\"cacheWriteInputTokens\":1,\"totalTokens\":17}}",
+    )
+    take data
+}

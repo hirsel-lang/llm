@@ -1,0 +1,330 @@
+fn response_headers() -> List[(String, String)] {
+    [("Content-Type", "application/vnd.amazon.eventstream"), ("X-Amzn-RequestId", "request")]
+}
+
+fn reply_bytes(events: List[llm.Event]) -> Bytes {
+    let reply = result.unwrap(assembled(events))
+    let mut data: Bytes = list.new()
+    let message: std.codec.Codec[llm.Message] = std.codec.of()
+    let usage: std.codec.Codec[llm.Usage] = std.codec.of()
+    let record: std.codec.Codec[llm.Receipt] = std.codec.of()
+    let stop: std.codec.Codec[llm.StopReason] = std.codec.of()
+    result.unwrap(std.codec.encode(message, mut data, reply.message))
+    result.unwrap(std.codec.encode(usage, mut data, reply.usage))
+    result.unwrap(std.codec.encode(record, mut data, reply.receipt))
+    result.unwrap(std.codec.encode(stop, mut data, reply.stop))
+    take data
+}
+
+@test
+fn fragmented_tools_match_converse() -> Result[(), String] {
+    let t = llm.bedrock_target(ARN)
+    let raw = recording.transcript()
+    // Independently framed and read with botocore 1.45.7.
+    if std.digest.sha256_hex(raw)
+        != "87a2a8791ce4dcc5bb35d407d520c4037c028f4a835347df28d854e5dceda3f3" {
+        return Error("recording changed")
+    }
+    let mut buffered: List[llm.Event] = list.new()
+    result
+        .unwrap(bedrock.answer(
+        t,
+        200,
+        response_headers(),
+        string.as_bytes(ANSWER),
+        llm.bounds(),
+        None,
+        mut buffered,
+    ))
+    let expected = reply_bytes(buffered)
+    for at in 0u64 .. list.len(raw) + 2 {
+        let mut d = bedrock.decoder(t, llm.bounds(), response_headers())
+        let mut events: List[llm.Event] = list.new()
+        if at > list.len(raw) {
+            for i in 0u64 .. list.len(raw) {
+                result.unwrap(bedrock.feed(mut d, list.slice(raw, i, i + 1), mut events))
+            }
+        } else {
+            result.unwrap(bedrock.feed(mut d, list.slice(raw, 0, at), mut events))
+            result.unwrap(bedrock.feed(mut d, list.slice(raw, at, list.len(raw)), mut events))
+        }
+        result.unwrap(bedrock.finish(mut d, mut events))
+        if reply_bytes(events) != expected {
+            return Error("reply differs at \(at)")
+        }
+        let count = list.len(events)
+        bedrock.release(mut d, mut events)
+        if let Ok(_) = bedrock.feed(mut d, b"", mut events) {
+            return Error("feed after finish")
+        }
+        if list.len(events) != count {
+            return Error("duplicate receipt")
+        }
+    }
+    Ok(())
+}
+
+fn check_closed(mut d: bedrock.Decoder, mut out: List[llm.Event]) -> Result[(), String] {
+    let count = list.len(out)
+    bedrock.release(mut d, mut out)
+    if let Ok(_) = bedrock.finish(mut d, mut out) {
+        return Error("finished closed attempt")
+    }
+    if let Ok(_) = bedrock.feed(mut d, b"", mut out) {
+        return Error("accepted after close")
+    }
+    if list.len(out) != count || count == 0 {
+        return Error("receipt multiplicity")
+    }
+    for i in 0u64 .. count {
+        match out[i] {
+            Done(_) => return Error("authorized incomplete turn"),
+            Receipt(r) => if i + 1 != count {
+                return Error("early receipt")
+            },
+            _ => (),
+        }
+    }
+    let Receipt(_) = out[count - 1] else {
+        return Error("no final receipt")
+    }
+    Ok(())
+}
+
+fn refused(raw: Bytes, b: llm.Bounds) -> Result[llm.Error, String] {
+    let mut d = bedrock.decoder(llm.bedrock_target(ARN), b, response_headers())
+    let mut events: List[llm.Event] = list.new()
+    let Error(take issue) = bedrock.feed(mut d, raw, mut events) else {
+        return Error("bad frame accepted")
+    }
+    check_closed(mut d, mut events)?
+    Ok(take issue)
+}
+
+@test
+fn truncated_stream_never_completes() -> Result[(), String] {
+    let raw = recording.transcript()
+    for at in 0u64 .. list.len(raw) {
+        let mut d = bedrock.decoder(llm.bedrock_target(ARN), llm.bounds(), response_headers())
+        let mut events: List[llm.Event] = list.new()
+        result.unwrap(bedrock.feed(mut d, list.slice(raw, 0, at), mut events))
+        let Error(Truncated) = bedrock.finish(mut d, mut events) else {
+            return Error("cut accepted")
+        }
+        check_closed(mut d, mut events)?
+        if at == list.len(raw) - 1 {
+            let Receipt(r) = events[list.len(events) - 1] else {
+                return Error("cut")
+            }
+            if r.request_id != Some("request")
+                || r.stop != Some("tool_use")
+                || list.len(r.usage) != 0 {
+                return Error("unknown usage")
+            }
+        }
+        for event in events {
+            if let Usage(_) = event {
+                return Error("invented usage")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn checksums_and_limits() -> Result[(), String] {
+    let mut raw = recording.transcript()
+    let mut b = llm.bounds()
+    for i in [8u64, list.len(raw) - 1] {
+        raw[i] = raw[i] ^ 1
+        let Parse(_) = refused(raw, b)? else {
+            return Error("checksum")
+        }
+        raw[i] = raw[i] ^ 1
+    }
+    let Parse(_) = refused(recording.prelude(15, 0), b)? else {
+        return Error("size")
+    }
+    let Parse(_) = refused(recording.prelude(17, 2), b)? else {
+        return Error("header size")
+    }
+    let TooLarge(EventBytes) = refused(recording.prelude(4294967295, 0), b)? else {
+        return Error("declared frame size")
+    }
+    b.response_bytes = list.len(raw) - 1
+    let TooLarge(ResponseBytes) = refused(raw, b)? else {
+        return Error("total size")
+    }
+    b = llm.bounds()
+    b.chunk_bytes = 12
+    let TooLarge(ChunkBytes) = refused(raw, b)? else {
+        return Error("chunk size")
+    }
+    b = llm.bounds()
+    b.blocks = 4
+    let TooLarge(Blocks) = refused(raw, b)? else {
+        return Error("blocks")
+    }
+    b = llm.bounds()
+    b.args_bytes = 7
+    let TooLarge(ArgsBytes) = refused(raw, b)? else {
+        return Error("argument fragments")
+    }
+    b = llm.bounds()
+    b.text_bytes = 6
+    let TooLarge(TextBytes) = refused(raw, b)? else {
+        return Error("request ID")
+    }
+    Ok(())
+}
+
+@test
+fn event_headers_and_extensions() -> Result[(), String] {
+    // All ten Smithy wire types. Binary values may contain non-UTF-8 bytes.
+    let extra =
+        b"\x01a\x00\x01b\x01\x01c\x02\xff\x01d\x03xx\x01e\x04xxxx\x01f\x05xxxxxxxx\x01g\x06\x00\x02\xff\xff\x01h\x07\x00\x02ok\x01i\x08xxxxxxxx\x01j\x091234567812345678"
+    let mut raw: Bytes = list.new()
+    recording.frame(mut raw, "event", "future", "opaque", extra)
+    let _ = list.append(mut raw, recording.transcript())
+    let mut d = wire.decoder(llm.bedrock_target(ARN), llm.bounds())
+    let mut out: List[llm.Event] = list.new()
+    result.unwrap(wire.feed(mut d, raw, mut out))
+    result.unwrap(wire.finish(mut d, mut out))
+    if assembled(out)?.receipt.request_id != None {
+        return Error("invented HTTP ID")
+    }
+    for bad in [
+        b"\x01a\x0a",
+        b"\x01a\x00\x01a\x00",
+        b"\x01a\x06\xff\xff",
+        b"\x01a\x07\x00\x01\xff",
+        b"\x01\xff\x01",
+        b"\x00\x00",
+    ] {
+        list.clear(mut raw)
+        recording.frame(mut raw, "event", "future", "opaque", bad)
+        let Parse(_) = refused(raw, llm.bounds())? else {
+            return Error("malformed header")
+        }
+    }
+    for media in ["application/json", "text/event-stream", "application/vnd.amazon.eventstreamx"] {
+        let mut http = bedrock.decoder(
+            llm.bedrock_target(ARN),
+            llm.bounds(),
+            [("Content-Type", clone(media))],
+        )
+        list.clear(mut out)
+        let Error(
+            Provider(200, _, Never),
+        ) = bedrock.feed(mut http, recording.transcript(), mut out) else {
+            return Error("media")
+        }
+        check_closed(mut http, mut out)?
+        if list.len(out) != 1 {
+            return Error("decoded before media check")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn cancelled_or_exception_keeps_one_receipt() -> Result[(), String] {
+    let mut raw: Bytes = list.new()
+    recording.event(mut raw, "messageStart", "{\"role\":\"assistant\",\"id\":\"partial\"}")
+    recording.event(
+        mut raw,
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"seen\"}}",
+    )
+    for mode in ["cancel", "modelStreamErrorException", "newException"] {
+        let mut d = bedrock.decoder(llm.bedrock_target(ARN), llm.bounds(), response_headers())
+        let mut out: List[llm.Event] = list.new()
+        result.unwrap(bedrock.feed(mut d, raw, mut out))
+        if mode == "cancel" {
+            bedrock.release(mut d, mut out)
+        } else {
+            let mut exception: Bytes = list.new()
+            recording.frame(mut exception, "exception", mode, "{}", b"")
+            let Error(Provider(200, _, Never)) = bedrock.feed(mut d, exception, mut out) else {
+                return Error("exception retry")
+            }
+        }
+        check_closed(mut d, mut out)?
+        if list.len(out) != 2 {
+            return Error("partial transcript")
+        }
+        let TextDelta(0, "seen") = out[0] else {
+            return Error("lost text")
+        }
+        let Receipt(r) = out[1] else {
+            return Error("lost receipt")
+        }
+        if r.id != Some("partial")
+            || r.request_id != Some("request")
+            || r.stop != None
+            || list.len(r.usage) != 0 {
+            return Error("lost partial state")
+        }
+    }
+    for cancel in [true, false] {
+        let mut d = bedrock.decoder(llm.bedrock_target(ARN), llm.bounds(), response_headers())
+        let mut out: List[llm.Event] = list.new()
+        result.unwrap(bedrock.feed(mut d, recording.transcript(), mut out))
+        if cancel {
+            bedrock.release(mut d, mut out)
+        } else {
+            let Error(Parse(_)) = bedrock.feed(mut d, b"x", mut out) else {
+                return Error("trailing bytes")
+            }
+        }
+        check_closed(mut d, mut out)?
+        let Receipt(r) = out[list.len(out) - 1] else {
+            return Error("receipt")
+        }
+        let Usage(u) = out[list.len(out) - 2] else {
+            return Error("counts")
+        }
+        if r.stop != Some("tool_use")
+            || list.len(r.usage) != 1
+            || u.input != Some(8)
+            || u.output != Some(6) {
+            return Error("lost known usage")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn blocks_must_close_in_order() -> Result[(), String] {
+    for input in ["{", "[]", "{\"x\":1,\"x\":2}"] {
+        let mut data: Bytes = list.new()
+        recording.event(mut data, "messageStart", "{\"role\":\"assistant\"}")
+        recording.event(
+            mut data,
+            "contentBlockStart",
+            "{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"a\",\"name\":\"inspect\"}}}",
+        )
+        let mut part = string.from("{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":")
+        std.json.push_quoted(mut part, input)
+        string.push(mut part, "}}}")
+        recording.event(mut data, "contentBlockDelta", part)
+        recording.event(mut data, "contentBlockStop", "{\"contentBlockIndex\":0}")
+        let Parse(_) = refused(data, llm.bounds())? else {
+            return Error("tool JSON")
+        }
+    }
+    for part in [
+        "{\"contentBlockIndex\":1,\"delta\":{\"text\":\"gap\"}}",
+        "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"unsigned\"}}}",
+        "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"unsigned\"}}}",
+    ] {
+        let mut data: Bytes = list.new()
+        recording.event(mut data, "messageStart", "{\"role\":\"assistant\"}")
+        recording.event(mut data, "contentBlockDelta", part)
+        recording.event(mut data, "contentBlockStop", "{\"contentBlockIndex\":0}")
+        let Parse(_) = refused(data, llm.bounds())? else {
+            return Error("index or signature")
+        }
+    }
+    Ok(())
+}

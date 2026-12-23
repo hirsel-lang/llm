@@ -1,0 +1,177 @@
+fn growth(n: u64) -> Bytes {
+    let mut raw: Bytes = list.new()
+    recording.event(mut raw, "messageStart", "{\"role\":\"assistant\"}")
+    let mut payload = string.from("{\"contentBlockIndex\":0,\"delta\":{\"text\":\"")
+    std.string.push_repeat(mut payload, "x", 250)
+    string.push(mut payload, "\"}}")
+    for _ in 0u64 .. n / 250 {
+        recording.event(mut raw, "contentBlockDelta", payload)
+    }
+    recording.event(mut raw, "contentBlockStop", "{\"contentBlockIndex\":0}")
+    recording.event(mut raw, "messageStop", "{\"stopReason\":\"end_turn\"}")
+    recording.event(
+        mut raw,
+        "metadata",
+        "{\"usage\":{\"inputTokens\":1,\"outputTokens\":2,\"totalTokens\":3}}",
+    )
+    take raw
+}
+
+fn replay(raw: Bytes, first: bool, cut: bool) -> String {
+    let b = llm.bounds()
+    let mut d = llm.bedrock.decoder(
+        llm.bedrock_target("example.vision"),
+        b,
+        [("content-type", "application/vnd.amazon.eventstream"), ("x-amzn-requestid", "r1")],
+    )
+    let mut state = llm.assembler(b)
+    let mut events: List[llm.Event] = list.new()
+    let mut at = 0u64
+    let mut calls = 0u64
+    let limit = if cut {
+        list.len(raw) - 1
+    } else {
+        list.len(raw)
+    }
+    while at < limit {
+        let end = order.min(at + 256, limit)
+        result.unwrap(llm.bedrock.feed(mut d, list.slice(raw, at, end), mut events))
+        for event in events {
+            if let ToolCallEnd(_) = event {
+                calls += 1
+            }
+            if let Done(_) = event {
+                fail("premature completion")
+            }
+            result.unwrap(llm.push(mut state, event))
+        }
+        list.clear(mut events)
+        at = end
+        if first && calls != 0 {
+            llm.bedrock.release(mut d, mut events)
+            let Receipt(r) = events[0] else {
+                fail("receipt")
+            }
+            assert(
+                list.len(events) == 1
+                    && r.request_id == Some("r1")
+                    && r.stop == None
+                    && list.len(r.usage) == 0,
+            )
+            return "first \(at)"
+        }
+    }
+    if cut {
+        let Error(Truncated) = llm.bedrock.finish(mut d, mut events) else {
+            fail("cut")
+        }
+        let Receipt(r) = events[0] else {
+            fail("receipt")
+        }
+        assert(
+            calls == 2
+                && list.len(events) == 1
+                && r.request_id == Some("r1")
+                && r.stop == Some("tool_use")
+                && list.len(r.usage) == 0,
+        )
+        return "cut \(at)"
+    }
+    result.unwrap(llm.bedrock.finish(mut d, mut events))
+    for event in events {
+        result.unwrap(llm.push(mut state, event))
+    }
+    let reply = result.unwrap(llm.finish(take state))
+    let blocks = view reply.message.blocks
+    assert(
+        reply.message.role == Assistant
+            && reply.receipt.request_id == Some("r1")
+            && list.len(reply.receipt.usage) == 1,
+    )
+    let mut counts = llm.usage()
+    if calls == 0 {
+        let Stop = reply.stop else {
+            fail("stop")
+        }
+        let Text(text) = blocks[0] else {
+            fail("text")
+        }
+        counts.input = Some(1)
+        counts.output = Some(2)
+        assert(
+            list.len(blocks) == 1
+                && reply.usage == counts
+                && reply.receipt.id == None
+                && reply.receipt.stop == Some("end_turn")
+                && reply.receipt.usage[0]
+                    == "{\"inputTokens\":1,\"outputTokens\":2,\"totalTokens\":3}",
+        )
+        return std.digest.sha256_hex(string.as_bytes(text))
+    }
+    let ToolUse = reply.stop else {
+        fail("tool stop")
+    }
+    assert(
+        calls == 2
+            && list.len(blocks) == 5
+            && reply.receipt.id == Some("reply")
+            && reply.receipt.stop == Some("tool_use"),
+    )
+    counts.input = Some(8)
+    counts.output = Some(6)
+    counts.cache_read = Some(2)
+    counts.cache_write = Some(1)
+    assert(
+        reply.usage == counts
+            && reply.receipt.usage[0]
+                == "{\"inputTokens\":8,\"outputTokens\":6,\"cacheReadInputTokens\":2,\"cacheWriteInputTokens\":1,\"totalTokens\":17}",
+    )
+    let Thinking(hidden) = blocks[0] else {
+        fail("redacted")
+    }
+    let Thinking(signed) = blocks[1] else {
+        fail("reasoning")
+    }
+    let Some(redaction) = hidden.seal else {
+        fail("redaction")
+    }
+    let Some(signature) = signed.seal else {
+        fail("signature")
+    }
+    assert(hidden.redacted && hidden.text == "" && !signed.redacted && signed.text == "look")
+    assert(
+        redaction.api == Bedrock
+            && signature.api == Bedrock
+            && redaction.model == "example.vision"
+            && signature.model == "example.vision",
+    )
+    let Text(text) = blocks[2] else {
+        fail("text")
+    }
+    let ToolCall(a) = blocks[3] else {
+        fail("call")
+    }
+    let ToolCall(both) = blocks[4] else {
+        fail("call")
+    }
+    assert(!a.synthetic && !both.synthetic)
+    "\(redaction.token) \(signed.text) \(signature.token) \(text) \(a.id) \(a.name) \(a.args) \(both.id) \(both.name) \(both.args)"
+}
+
+pub fn main(argv: Args, out: Stdout) -> Result[(), String] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let raw = match string.from(mode) {
+        "tools" | "first" | "cut" => recording.transcript(),
+        "25000" => growth(25000),
+        "250000" => growth(250000),
+        _ => return Error("expected tools, first, cut, 25000 or 250000"),
+    }
+    let mut result_text = string.new()
+    for _ in 0u64 .. 32 {
+        string.push(mut result_text, replay(raw, mode == "first", mode == "cut"))
+        string.push(mut result_text, "\n")
+    }
+    result.unwrap(stdout.write(out, std.digest.sha256_hex(string.as_bytes(result_text))))
+    result.unwrap(stdout.write(out, "\n"))
+    Ok(())
+}

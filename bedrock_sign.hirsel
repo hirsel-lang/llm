@@ -29,11 +29,16 @@ fn signing_error(take e: aws_sigv4.Error) -> Error {
     Signing
 }
 
-fn canonical_path(target: String) -> Result[String, Error] {
+fn canonical_path(target: String, mode: llm.Mode) -> Result[String, Error] {
     let Some(rest) = std.string.strip_prefix(target, "/model/") else {
         return Error(InvalidRequest)
     }
-    let Some(segment) = std.string.strip_suffix(rest, "/converse") else {
+    let suffix = if mode == Stream {
+        "/converse-stream"
+    } else {
+        "/converse"
+    }
+    let Some(segment) = std.string.strip_suffix(rest, suffix) else {
         return Error(InvalidRequest)
     }
     if string.byte_len(segment) > 6144 {
@@ -44,11 +49,11 @@ fn canonical_path(target: String) -> Result[String, Error] {
     if let Error(_) = std.uri.decode_text(string.as_bytes(segment), span, mut model) {
         return Error(InvalidRequest)
     }
-    if !valid_model(model) || path(model) != target {
+    if !valid_model(model) || path(model, mode) != target {
         return Error(InvalidRequest)
     }
     // SigV4 escapes each percent sign in the actual HTTP path again.
-    Ok(path(segment))
+    Ok(path(segment, mode))
 }
 
 fn authority(aws_region: String) -> Result[String, Error] {
@@ -76,7 +81,13 @@ fn field(name: String, value: String) -> std.http_client.Header {
 fn final_headers(
     input: List[std.http_client.Header],
     host: String,
+    mode: llm.Mode,
 ) -> Result[List[std.http_client.Header], Error] {
+    let media = if mode == Stream {
+        "application/vnd.amazon.eventstream"
+    } else {
+        "application/json"
+    }
     let mut accept = false
     let mut identity = false
     let mut json = false
@@ -93,7 +104,7 @@ fn final_headers(
             json = true
         } else if !accept
             && std.string.eq_ignore_case(h.name, "accept")
-            && value == b"application/json" {
+            && value == string.as_bytes(media) {
             accept = true
         } else if !identity
             && std.string.eq_ignore_case(h.name, "accept-encoding")
@@ -108,7 +119,7 @@ fn final_headers(
     }
     let mut fields: List[std.http_client.Header] = list.new()
     if accept {
-        list.push(mut fields, field("accept", "application/json"))
+        list.push(mut fields, field("accept", media))
     }
     if identity {
         list.push(mut fields, field("accept-encoding", "identity"))
@@ -140,8 +151,13 @@ pub fn sign(
             return Error(InvalidRequest)
         }
     }
-    let uri = canonical_path(request.path)?
-    let mut headers = final_headers(request.headers, authority(aws_region)?)?
+    let mode: llm.Mode = if std.string.ends_with(request.path, "/converse-stream") {
+        Stream
+    } else {
+        Whole
+    }
+    let uri = canonical_path(request.path, mode)?
+    let mut headers = final_headers(request.headers, authority(aws_region)?, mode)?
     let mut date: Bytes = list.with_capacity(16)
     aws_sigv4.write_date(mut date, now_ms) ?=> signing_error
     list.push(mut headers, std.http_client.Header(name: "x-amz-date", value: Public(take date)))

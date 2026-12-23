@@ -26,7 +26,11 @@ fn prompt() -> llm.Request {
 }
 
 fn final_request() -> bedrock.FinalRequest {
-    let wire = result.unwrap(route.prepare(direct(), prompt(), Whole, None))
+    final_mode(Whole)
+}
+
+fn final_mode(mode: llm.Mode) -> bedrock.FinalRequest {
+    let wire = result.unwrap(route.prepare(direct(), prompt(), mode, None))
     let mut headers: List[
         std.http_client.Header,
     ] = [std.http_client.Header(name: "Host", value: Public(clone(string.as_bytes(HOST))))]
@@ -157,11 +161,26 @@ fn ordered_tool_images_and_errors() -> Result[(), String] {
     if wire.body != string.as_bytes(reference) {
         return Error("Converse tool content")
     }
-    let Error(Rejected(Invalid(msg))) = route.prepare(r, q, Stream, None) else {
-        return Error("stream accepted")
+    let Ok(stream) = route.prepare(r, q, Stream, None) else {
+        return Error("stream refused")
     }
-    if msg != "ConverseStream is unsupported" {
-        return Error("stream reason")
+    if stream.target != "\(TARGET)-stream"
+        || stream.body != wire.body
+        || stream.headers[1].1 != "application/vnd.amazon.eventstream" {
+        return Error("stream path, payload or media type")
+    }
+    let Ok(signed) = bedrock.sign(credentials(), NOW, "us-east-1", final_mode(Stream)) else {
+        return Error("stream signature")
+    }
+    let Public(auth) = signed.headers[5].value else {
+        return Error("stream authorization")
+    }
+    if std.digest.sha256_hex(auth)
+        != "a075e9e0a21e6734167689dac4cad509f33c7470b212e7d80b580c69f5dc507e" {
+        return Error("stream signature mismatch")
+    }
+    if signed.path != stream.target {
+        return Error("signed stream target")
     }
     r.allows = [Tools]
     let Error(Lacks(missing)) = route.prepare(r, q, Whole, None) else {

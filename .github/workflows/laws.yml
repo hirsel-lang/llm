@@ -25,13 +25,19 @@ jobs:
       tests: |
         . --grant Tasks
       required: |
+        hirsel.ai/llm@2/bedrock_laws/blocks_must_close_in_order
         hirsel.ai/llm@2/bedrock_laws/call_kinds_and_stop_reasons
+        hirsel.ai/llm@2/bedrock_laws/cancelled_or_exception_keeps_one_receipt
+        hirsel.ai/llm@2/bedrock_laws/checksums_and_limits
         hirsel.ai/llm@2/bedrock_laws/delivery_classification
+        hirsel.ai/llm@2/bedrock_laws/event_headers_and_extensions
         hirsel.ai/llm@2/bedrock_laws/failures_are_terminal_and_bounded
         hirsel.ai/llm@2/bedrock_laws/final_bytes_and_regional_scope
+        hirsel.ai/llm@2/bedrock_laws/fragmented_tools_match_converse
         hirsel.ai/llm@2/bedrock_laws/ordered_tool_images_and_errors
         hirsel.ai/llm@2/bedrock_laws/reply_receipt_and_replay
         hirsel.ai/llm@2/bedrock_laws/request_id_budget_and_failed_usage
+        hirsel.ai/llm@2/bedrock_laws/truncated_stream_never_completes
         hirsel.ai/llm@2/live_laws/sigv4_requires_signing
         hirsel.ai/llm@2/live_laws/plaintext_protected_header_sends_nothing
         hirsel.ai/llm@2/live_laws/protected_header_cannot_cross_its_destination

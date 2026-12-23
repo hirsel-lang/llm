@@ -3,7 +3,7 @@ pub opaque type Decoder: send =
     | ResponsesDecoder(openai_responses.Decoder)
     | ChatDecoder(openai_chat.Decoder)
     | GeminiDecoder(gemini.Decoder)
-    | BedrockBuffered
+    | BedrockDecoder(bedrock.Decoder)
 
 pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, llm.Error] {
     match t.api {
@@ -15,13 +15,19 @@ pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, 
     }
 }
 
+/// For Bedrock this decodes a validated EventStream body without HTTP headers.
+/// Receipts have no request ID. Use bedrock.decoder with the response headers for HTTP.
 pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
     match t.api {
         Anthropic => MessagesDecoder(anthropic.decoder(t, b)),
         OpenAiResponses => ResponsesDecoder(openai_responses.decoder(t, b)),
         OpenAiChat => ChatDecoder(openai_chat.decoder(t, b)),
         Gemini => GeminiDecoder(gemini.decoder(t, b)),
-        Bedrock => BedrockBuffered,
+        Bedrock => BedrockDecoder(bedrock.decoder(
+            t,
+            b,
+            [("content-type", "application/vnd.amazon.eventstream")],
+        )),
     }
 }
 
@@ -31,7 +37,7 @@ pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[()
         ResponsesDecoder(mut state) => openai_responses.feed(mut state, input, mut out),
         ChatDecoder(mut state) => openai_chat.feed(mut state, input, mut out),
         GeminiDecoder(mut state) => gemini.feed(mut state, input, mut out),
-        BedrockBuffered => Error(Invalid("ConverseStream is unsupported")),
+        BedrockDecoder(mut state) => bedrock.feed(mut state, input, mut out),
     }
 }
 
@@ -41,7 +47,7 @@ pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error]
         ResponsesDecoder(mut state) => openai_responses.finish(mut state, mut out),
         ChatDecoder(mut state) => openai_chat.finish(mut state, mut out),
         GeminiDecoder(mut state) => gemini.finish(mut state, mut out),
-        BedrockBuffered => Error(Invalid("ConverseStream is unsupported")),
+        BedrockDecoder(mut state) => bedrock.finish(mut state, mut out),
     }
 }
 
@@ -54,7 +60,7 @@ pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
         ResponsesDecoder(mut state) => openai_responses.release(mut state, mut out),
         ChatDecoder(mut state) => openai_chat.release(mut state, mut out),
         GeminiDecoder(mut state) => gemini.release(mut state, mut out),
-        BedrockBuffered => (),
+        BedrockDecoder(mut state) => bedrock.release(mut state, mut out),
     }
 }
 

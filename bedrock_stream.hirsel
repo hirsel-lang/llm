@@ -1,0 +1,367 @@
+// ConverseStream sends one block at a time. Text and reasoning flow to the
+// caller immediately. Tool input is validated and compacted once, at stop.
+type BlockState: send = Idle | Plain | Thought(String, bool) | Hidden(Bytes) | Call(String)
+
+type Phase: key = Opening | Content | Stopped | Complete
+
+type Turn: send {
+    target: llm.Target,
+    b: llm.Bounds,
+    phase: Phase,
+    index: u64,
+    block: BlockState,
+    ids: Map[String, bool],
+    used: u64,
+    notes: receipt.Notes,
+    counts: llm.Usage
+}
+
+pub opaque type Decoder: send {
+    frame: Frame,
+    turn: Turn,
+    request: Option[String],
+    invalid: Option[llm.Error]
+}
+
+fn stream_media(headers: List[(String, String)]) -> bool {
+    let mut found = false
+    for (name, value) in headers {
+        if std.string.eq_ignore_case(name, "content-type") {
+            let raw = string.as_bytes(value)
+            let end = match list.find_byte(raw, 0, list.len(raw), b';') {
+                Some(n) => n,
+                None => list.len(raw),
+            }
+            if found
+                || !std.http1.equal_ascii(
+                    std.http1.trim_ows(list.slice(raw, 0, end)),
+                    b"application/vnd.amazon.eventstream",
+                ) {
+                return false
+            }
+            found = true
+        }
+    }
+    found
+}
+
+/// For a successful ConverseStream HTTP response. Pass its actual headers
+/// for media validation and the receipt's request ID. wire.decoder has no
+/// response headers and produces no request ID. Use answer for HTTP errors.
+pub fn decoder(t: llm.Target, b: llm.Bounds, headers: List[(String, String)]) -> Decoder {
+    let mut invalid: Option[llm.Error] = None
+    let mut request: Option[String] = None
+    let mut used = 0u64
+    if !stream_media(headers) {
+        invalid = Some(Provider(200, "expected Amazon EventStream", Never))
+    }
+    if let Some(id) = request_id(headers) {
+        if string.byte_len(id) > b.text_bytes {
+            invalid = Some(TooLarge(TextBytes))
+        } else {
+            used = string.byte_len(id)
+            request = Some(string.from(id))
+        }
+    }
+    Decoder(
+        frame: Frame(data: list.new(), size: 0, offset: 0),
+        turn: Turn(
+            target: clone(t),
+            b,
+            phase: Opening,
+            index: 0,
+            block: Idle,
+            ids: map.new(),
+            used,
+            notes: receipt.notes(),
+            counts: llm.usage(),
+        ),
+        request: take request,
+        invalid: take invalid,
+    )
+}
+
+fn begin_call(
+    mut s: Turn,
+    start: std.json.Json,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    let Idle = s.block else {
+        return Error(Parse(s.index))
+    }
+    if kind(start)? != "toolUse" {
+        return Error(Parse(s.index))
+    }
+    let call = member(start, "toolUse")?
+    if let Some(_) = response_json.field(call, "type") {
+        return Error(Invalid("unsupported typed toolUse"))
+    }
+    let id = response_json.text_required(call, "toolUseId", s.index)?
+    let name = response_json.text_required(call, "name", s.index)?
+    if !identifier(id, true) || !identifier(name, false) || map.get(s.ids, id) != None {
+        return Error(Parse(s.index))
+    }
+    charge(mut s.used, s.b.text_bytes, id)?
+    charge(mut s.used, s.b.text_bytes, name)?
+    let _ = map.insert(mut s.ids, string.from(id), true)
+    s.block = Call("")
+    list.push(mut out, ToolCallStart(s.index, string.from(id), string.from(name)))
+    Ok(())
+}
+
+fn thought_delta(
+    mut s: Turn,
+    part: std.json.Json,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    let tag = kind(part)?
+    let value = response_json.text_required(part, tag, s.index)?
+    if let Idle = s.block {
+        charge(mut s.used, s.b.text_bytes, s.target.model)?
+        if tag == "redactedContent" {
+            s.block = Hidden(list.new())
+        } else {
+            s.block = Thought("", false)
+        }
+    }
+    match s.block {
+        Thought(mut signature, mut seen) => {
+            charge(mut s.used, s.b.text_bytes, value)?
+            if tag == "text" && signature == "" {
+                seen = true
+                list.push(mut out, ThinkingDelta(s.index, string.from(value)))
+            } else if tag == "signature" && seen && value != "" {
+                string.push(mut signature, value)
+            } else {
+                return Error(Parse(s.index))
+            }
+        },
+        Hidden(mut data) => {
+            if string.byte_len(value) > s.b.text_bytes - s.used {
+                return Error(TooLarge(TextBytes))
+            }
+            if tag != "redactedContent"
+                || value == ""
+                || !std.base64.decode(mut data, string.as_bytes(value)) {
+                return Error(Parse(s.index))
+            }
+            if (list.len(data) + 2) / 3 * 4 > s.b.text_bytes - s.used {
+                return Error(TooLarge(TextBytes))
+            }
+        },
+        _ => return Error(Parse(s.index)),
+    }
+    Ok(())
+}
+
+fn delta(mut s: Turn, part: std.json.Json, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    match kind(part)? {
+        "text" => {
+            match s.block {
+                Idle | Plain => (),
+                _ => return Error(Parse(s.index)),
+            }
+            let value = response_json.text_required(part, "text", s.index)?
+            charge(mut s.used, s.b.text_bytes, value)?
+            s.block = Plain
+            list.push(mut out, TextDelta(s.index, string.from(value)))
+        },
+        "reasoningContent" => thought_delta(mut s, member(part, "reasoningContent")?, mut out)?,
+        "toolUse" => {
+            if let Call(mut args) = s.block {
+                let value = response_json.text_required(member(part, "toolUse")?, "input", s.index)?
+                if string.byte_len(value) > s.b.args_bytes - string.byte_len(args) {
+                    return Error(TooLarge(ArgsBytes))
+                }
+                string.push(mut args, value)
+            } else {
+                return Error(Parse(s.index))
+            }
+        },
+        _ => return Error(Invalid("unsupported Converse delta")),
+    }
+    Ok(())
+}
+
+fn close_block(mut s: Turn, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let i = s.index
+    match s.block {
+        Idle => return Error(Parse(i)),
+        Plain => (),
+        Thought(signature, _) => {
+            if signature == "" {
+                return Error(Parse(i))
+            }
+            list.push(mut out, Seal(i, response_json.seal(s.target, signature)))
+        },
+        Hidden(data) => {
+            let value = std.base64.encode_string(data)
+            charge(mut s.used, s.b.text_bytes, value)?
+            list.push(mut out, RedactedThinking(i, response_json.seal(s.target, value)))
+        },
+        Call(args) => {
+            region arena {
+                let Ok(doc) = std.json.parse(arena, args) else {
+                    return Error(Parse(i))
+                }
+                let Obj(_) = doc else {
+                    return Error(Parse(i))
+                }
+                response_json.check(doc, i)?
+                let json = response_json.compact(doc)
+                if string.byte_len(json) > s.b.args_bytes {
+                    return Error(TooLarge(ArgsBytes))
+                }
+                list.push(mut out, ToolCallDelta(i, take json))
+                list.push(mut out, ToolCallEnd(i))
+            }
+        },
+    }
+    s.block = Idle
+    s.index += 1
+    Ok(())
+}
+
+fn apply_event(
+    mut s: Turn,
+    name: String,
+    doc: std.json.Json,
+    mut out: List[llm.Event],
+) -> Result[(), llm.Error] {
+    if let Some(_) = response_json.field(doc, "error") {
+        return Error(Provider(200, "Bedrock reported an error", Never))
+    }
+    if name == "messageStart" {
+        if s.phase != Opening || response_json.text_required(doc, "role", 0)? != "assistant" {
+            return Error(Parse(0))
+        }
+        if let Some(id) = response_json.optional_text(doc, "id", 0)? {
+            receipt.id(mut s.notes, id, mut s.used, s.b.text_bytes)?
+        }
+        s.phase = Content
+    } else if name == "metadata" {
+        if s.phase != Stopped {
+            return Error(Parse(s.index))
+        }
+        let raw = member(doc, "usage")?
+        receipt.latest(mut s.notes, raw, mut s.used, s.b.text_bytes)?
+        s.counts = usage(raw)?
+        s.phase = Complete
+    } else if s.phase != Content {
+        return Error(Parse(s.index))
+    } else if name == "messageStop" {
+        let raw = response_json.text_required(doc, "stopReason", s.index)?
+        receipt.stop(mut s.notes, raw, mut s.used, s.b.text_bytes)?
+        let Idle = s.block else {
+            return Error(Truncated)
+        }
+        if raw == "malformed_tool_use" || raw == "malformed_model_output" {
+            return Error(Provider(200, "malformed model output", Never))
+        }
+        if raw == "" || (raw == "tool_use") != (map.len(s.ids) != 0) {
+            return Error(Parse(s.index))
+        }
+        s.phase = Stopped
+    } else {
+        if response_json.number(doc, "contentBlockIndex") != Some(s.index) {
+            return Error(Parse(s.index))
+        }
+        if s.index >= s.b.blocks {
+            return Error(TooLarge(Blocks))
+        }
+        if name == "contentBlockStart" {
+            begin_call(mut s, member(doc, "start")?, mut out)?
+        } else if name == "contentBlockDelta" {
+            delta(mut s, member(doc, "delta")?, mut out)?
+        } else {
+            close_block(mut s, mut out)?
+        }
+    }
+    Ok(())
+}
+
+fn process_frame(mut s: Turn, f: Frame, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    let at = 12 + word(f.data, 4)
+    let name = event_name(list.slice(f.data, 12, at), f.offset + 12)?
+    match string.from(name) {
+        "messageStart"
+            | "contentBlockStart"
+            | "contentBlockDelta"
+            | "contentBlockStop"
+            | "messageStop"
+            | "metadata" => (),
+        _ => return Ok(()),
+    }
+    let Some(input) = string.view_utf8(list.slice(f.data, at, f.size - 4)) else {
+        return Error(Parse(f.offset + at))
+    }
+    region arena {
+        let Ok(doc) = std.json.parse(arena, input) else {
+            return Error(Parse(f.offset + at))
+        }
+        response_json.check(doc, f.offset + at)?
+        apply_event(mut s, name, doc, mut out)
+    }
+}
+
+fn consume(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if let Some(take e) = replace(mut d.invalid, None) {
+        return Error(take e)
+    }
+    if list.len(input) > d.turn.b.chunk_bytes {
+        return Error(TooLarge(ChunkBytes))
+    }
+    let mut at = 0u64
+    while at < list.len(input) {
+        if d.turn.phase == Complete {
+            return Error(Parse(d.frame.offset))
+        }
+        at += collect(mut d.frame, list.slice(input, at, list.len(input)), d.turn.b)?
+        if list.len(d.frame.data) == d.frame.size {
+            process_frame(mut d.turn, d.frame, mut out)?
+            d.frame.offset += d.frame.size
+            d.frame.size = 0
+            list.clear(mut d.frame.data)
+        }
+    }
+    Ok(())
+}
+
+/// Close a cancelled or broken attempt once, preserving known usage.
+pub fn release(mut d: Decoder, mut out: List[llm.Event]) {
+    if !d.turn.notes.sent {
+        receipt.send_failed(mut d.turn.notes, Ok(d.turn.counts), mut out)
+        let i = list.len(out) - 1
+        if let Receipt(mut record) = out[i] {
+            record.request_id = replace(mut d.request, None)
+        }
+    }
+}
+
+pub fn feed(mut d: Decoder, input: Bytes, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    if d.turn.notes.sent {
+        return Error(Invalid("closed ConverseStream"))
+    }
+    let result = consume(mut d, input, mut out)
+    if let Error(_) = result {
+        release(mut d, mut out)
+    }
+    take result
+}
+
+/// Only a clean EOF after metadata authorizes a completed reply.
+pub fn finish(mut d: Decoder, mut out: List[llm.Event]) -> Result[(), llm.Error] {
+    feed(mut d, b"", mut out)?
+    if d.turn.phase != Complete {
+        release(mut d, mut out)
+        return Error(Truncated)
+    }
+    let Some(raw) = d.turn.notes.stop else {
+        release(mut d, mut out)
+        return Error(Truncated)
+    }
+    let stop = reason(raw)
+    release(mut d, mut out)
+    list.push(mut out, Done(take stop))
+    Ok(())
+}
