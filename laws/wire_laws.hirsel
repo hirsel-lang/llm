@@ -921,6 +921,23 @@ fn finished_calls_read_in_every_spelling() -> Result[(), String] {
         return Error("a call before text was lost")
     }
     assert(said == "after" && call.args == "{\"x\":1}", "text after a call was mixed up")?
+    for (reason, waits) in [("stop", true), ("some_unknown_reason", true), ("length", false)] {
+        let turn = stream_reply(
+            llm.chat_target("maker/model", "/v1"),
+            string.into_bytes(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"\(reason)\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        )?
+        let calls = if let ToolUse = turn.stop {
+            true
+        } else {
+            false
+        }
+        assert(calls == waits, "a turn with a call that ended with \(reason)")?
+        assert(
+            turn.receipt.stop == Some(string.from(reason)), "the receipt lost the reason \(reason)",
+        )?
+    }
     let mut reasoner = llm.chat_target("maker/model", "/v1")
     reasoner.chat.reasoning_field = Some("reasoning")
     let reasoned = stream_reply(

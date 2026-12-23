@@ -568,7 +568,8 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
         }
     }
     seal_details(mut progress, mut out)?
-    let mut index = progress.count
+    let before = progress.count
+    let mut index = before
     for call in progress.calls {
         if call.id != "" && call.name != "" {
             list.push(mut out, ToolCallStart(index, string.from(call.id), string.from(call.name)))
@@ -585,7 +586,23 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
     }
     list.push(mut out, Usage(counts))
     receipt.send(mut progress.notes, mut out)
-    list.push(mut out, Done(take stop))
+    // Gemini models, and OpenAI ones told which tool to call, end a turn that has calls with "stop".
+    let calls_wait = index != before
+        && match stop {
+            Stop => true,
+            Other(_) => true,
+            _ => false,
+        }
+    list.push(
+        mut out,
+        Done(
+            if calls_wait {
+                ToolUse
+            } else {
+                take stop
+            },
+        ),
+    )
     progress.terminal = true
     Ok(())
 }
