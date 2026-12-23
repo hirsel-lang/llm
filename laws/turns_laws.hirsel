@@ -606,9 +606,9 @@ fn damaged_snapshots_and_tighter_limits() -> Result[(), String] {
         }
     }
     let mut future = clone(list.slice(wire, 0, n))
-    future[0] = 2
+    future[0] = 3
     seal(mut future)
-    let Error(UnsupportedVersion(2)) = turns.decode(future, limits()) else {
+    let Error(UnsupportedVersion(3)) = turns.decode(future, limits()) else {
         return Error("unknown version")
     }
     let mut invalid = clone(list.slice(wire, 0, n))
@@ -885,6 +885,261 @@ fn event_budget_matches_wire_and_refuses_atomically() -> Result[(), String] {
     }
     if key != first() || other != second() {
         return Error("wrong indexed call")
+    }
+    Ok(())
+}
+
+/// A replaced and then cancelled turn, as the release before Unusable and Charged wrote it.
+const OLD_RECORDING: String =
+    "010000000000000002000000000000000900000077617265686f75736508000000000000001300000068747470733a2f2f6578616d706c652e6f7267050000006772616e7402000000050000006d6f64656c030000002f76310100000000000000150000006d61785f636f6d706c6574696f6e5f746f6b656e7300000000010000000000000100000000000000803e000000000000f4010000000000000000000001000000310100000032080000007175657374696f6e400000000000000000080000007175657374696f6e0300000001000000020000000000000001000000010000000100000072080000006f726967696e616c7a000000000000000a000000746f6f6c5f63616c6c73010000000400000002000000010000006105000000636865636b020000007b7d00000000000000000004000000616c736f02000000010000006205000000636865636b020000007b7d000000000002000000010000006305000000636865636b020000007b7d000000000000000000000000000000000000000000000000000000000002000000030000000000000000000000000000000000000000000000020000000000000000000000000000000000000003000000000000000000000000000000000000000000000001000000000000000900000077617265686f7573650800000000000000080000007175657374696f6e010000000000000001000000060000006c6f6f6b75700152397065"
+
+fn bill(id: String, tokens: u64) -> turns.Receipt {
+    let mut usage = llm.usage()
+    usage.output = Some(tokens)
+    turns.Receipt(
+        provider: llm.Receipt(
+            id: Some(clone(id)),
+            request_id: Some("header"),
+            stop: Some("tool_calls"),
+            usage: ["{\"cost\":0.25}"],
+        ),
+        usage: usage,
+    )
+}
+
+/// "waiting", "unknown", or the ID or request ID, stop, and output tokens, for each claim.
+fn billed(state: turns.State) -> String {
+    let mut text = string.new()
+    for one in turns.bills(state) {
+        match one.billing {
+            Waiting => string.push(mut text, "\(one.generation):waiting "),
+            UsageUnknown => string.push(mut text, "\(one.generation):unknown "),
+            Known(known) => {
+                let id = option.unwrap_or(clone(known.provider.id), "no-id")
+                let stop = option.unwrap_or(clone(known.provider.stop), "no-stop")
+                let tokens = option.unwrap_or(known.usage.output, 0)
+                string.push(mut text, "\(one.generation):\(id)/\(stop)/\(tokens) ")
+            },
+        }
+    }
+    take text
+}
+
+fn expect_bills(state: turns.State, expected: String) -> Result[(), String] {
+    let text = billed(state)
+    if text != expected {
+        return Error(take text)
+    }
+    Ok(())
+}
+
+/// The event must be refused with this error and leave every byte as it was.
+fn refused(
+    mut state: turns.State,
+    generation: u64,
+    take event: turns.Event,
+    expected: turns.Error,
+) -> Result[(), String] {
+    let before = turns.encode(state) ?=> |_| "before refusal"
+    match turns.apply_at(mut state, generation, take event) {
+        Ok(()) => return Error("accepted a refused event"),
+        Error(found) => {
+            if found != expected {
+                return Error("wrong refusal")
+            }
+        },
+    }
+    if (turns.encode(state) ?=> |_| "after refusal") != before {
+        return Error("a refusal changed the record")
+    }
+    Ok(())
+}
+
+fn holds(wire: Bytes, word: String) -> bool {
+    let n = string.byte_len(word)
+    for i in 0u64 .. list.len(wire) {
+        if i + n <= list.len(wire) && list.slice(wire, i, i + n) == string.as_bytes(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// However a paid call ends, it has one bill: its receipt, or unknown until a late one.
+@test
+fn every_paid_call_ends_with_one_bill() -> Result[(), String] {
+    for way in 0u64 .. 4 {
+        let mut state = turns.start(prepared(), limits()) ?=> |_| "start"
+        expect_bills(state, "")?
+        refused(mut state, 1, Charged(1, bill("b", 5)), WrongKey)?
+        turns.apply(mut state, Started(model())) ?=> |_| "claim"
+        checkpoint(mut state)?
+        expect_bills(state, "1:waiting ")?
+        refused(mut state, 1, Charged(1, bill("b", 5)), NotReady)?
+        let mut now = 1u64
+        let end: turns.Event = match way {
+            0 => Cancel,
+            1 => Interrupted(b"cut"),
+            2 => Unusable(turns.Blob(digest: "original", length: 122), Conflict, None),
+            _ => Unknown(model(), Some("lookup")),
+        }
+        turns.apply(mut state, take end) ?=> |_| "end"
+        if way == 3 {
+            expect_bills(state, "1:waiting ")?
+            turns.replace_unknown(mut state, model(), 1, 2, model_today()) ?=> |_| "replace"
+            now = 2
+            expect_bills(state, "1:unknown 2:waiting ")?
+        } else {
+            expect_bills(state, "1:unknown ")?
+            refused(mut state, 1, ReplyComplete(proposals()), Closed)?
+        }
+        checkpoint(mut state)?
+        refused(mut state, now, Charged(7, bill("b", 5)), WrongKey)?
+        turns.apply_at(mut state, now, Charged(1, bill("late", 5))) ?=> |_| "late receipt"
+        checkpoint(mut state)?
+        refused(mut state, now, Charged(1, bill("late", 5)), Closed)?
+        refused(mut state, now, Charged(1, bill("other", 6)), Closed)?
+        if list.len(turns.pending(state)) != 0 || list.len(turns.outcomes(state)) != 0 {
+            return Error("a receipt brought calls")
+        }
+        if let Some(_) = turns.record(state) {
+            return Error("a receipt brought content")
+        }
+        let actions = turns.next(state)
+        let kept = match actions[0] {
+            Cancelled => way == 0,
+            Partial(prefix) => way == 1 && prefix == b"cut",
+            Unusable(raw, why) => way == 2 && raw.digest == "original" && why == Conflict,
+            Settle(key) => way == 3 && key == model(),
+            _ => false,
+        }
+        if list.len(actions) != 1 || !kept {
+            return Error("a receipt changed what happens next")
+        }
+        if way == 3 {
+            expect_bills(state, "1:late/tool_calls/5 2:waiting ")?
+            turns.apply_at(mut state, 2, ReplyComplete(proposals())) ?=> |_| "second reply"
+            checkpoint(mut state)?
+            refused(mut state, 2, Charged(2, bill("b", 5)), Closed)?
+            expect_bills(state, "1:late/tool_calls/5 2:no-id/tool_calls/0 ")?
+        } else {
+            expect_bills(state, "1:late/tool_calls/5 ")?
+        }
+    }
+    Ok(())
+}
+
+/// A reply that ReplyComplete refuses closes the turn with the reason it gave.
+@test
+fn an_unusable_reply_keeps_its_reason_and_receipt() -> Result[(), String] {
+    let raw = turns.Blob(digest: "original", length: 122)
+    let mut cut = proposals()
+    cut.stop = Length
+    let replies: List[
+        turns.Record,
+    ] = [
+        reply([call("secret-call", "{}"), call("secret-call", "{\"part\":3}")]),
+        reply([call("secret-call", "{}"), call("b", "{}"), call("c", "{}"), call("d", "{}")]),
+        take cut,
+    ]
+    let reasons: List[turns.Error] = [Conflict, Exceeded(Calls, 3, 4), Invalid]
+    for i in 0u64 .. list.len(replies) {
+        let mut state = setup()?
+        refused(mut state, 1, ReplyComplete(clone(replies[i])), reasons[i])?
+        refused(mut state, 1, Unusable(clone(raw), Stale, None), Invalid)?
+        let event: turns.Event = Unusable(clone(raw), clone(reasons[i]), Some(bill("b", 9)))
+        turns.apply(mut state, take event) ?=> |_| "unusable"
+        checkpoint(mut state)?
+        let again: turns.Event = Unusable(clone(raw), clone(reasons[i]), Some(bill("b", 9)))
+        turns.apply(mut state, take again) ?=> |_| "redelivery"
+        refused(
+            mut state,
+            1,
+            Unusable(clone(raw), clone(reasons[i]), Some(bill("b", 8))),
+            Conflict,
+        )?
+        refused(mut state, 1, Unusable(clone(raw), clone(reasons[i]), None), Conflict)?
+        refused(mut state, 1, Charged(1, bill("b", 9)), Closed)?
+        refused(mut state, 1, Started(model()), Closed)?
+        refused(mut state, 1, Interrupted(b"cut"), Closed)?
+        expect_bills(state, "1:b/tool_calls/9 ")?
+        expect(state, model(), model_today(), Ok(Unusable))?
+        let Error(NotReady) = turns.replace_unknown(mut state, model(), 1, 2, model_today()) else {
+            return Error("paid again for an answered call")
+        }
+        let actions = turns.next(state)
+        let Unusable(kept, why) = actions[0] else {
+            return Error("lost the reason")
+        }
+        if list.len(actions) != 1 || kept != raw || why != reasons[i] {
+            return Error("wrong reason or reference")
+        }
+        if holds(turns.encode(state) ?=> |_| "encode", "secret-call") {
+            return Error("kept a call of a refused reply")
+        }
+        turns.apply(mut state, Cancel) ?=> |_| "cancel"
+        checkpoint(mut state)?
+        expect_bills(state, "1:b/tool_calls/9 ")?
+    }
+    Ok(())
+}
+
+@test
+fn old_recordings_read_and_take_a_late_receipt() -> Result[(), String] {
+    let mut wire: Bytes = list.new()
+    if !std.hex.decode(mut wire, string.as_bytes(OLD_RECORDING)) {
+        return Error("fixture")
+    }
+    let mut state = turns.decode(wire, limits()) ?=> |_| "refused an old recording"
+    if (turns.encode(state) ?=> |_| "encode") != wire {
+        return Error("rewrote an old recording")
+    }
+    expect_bills(state, "1:unknown 2:no-id/tool_calls/0 ")?
+    turns.apply_at(mut state, 2, Charged(1, bill("late", 5))) ?=> |_| "late receipt"
+    checkpoint(mut state)?
+    expect_bills(state, "1:late/tool_calls/5 2:no-id/tool_calls/0 ")?
+    let newer = turns.encode(state) ?=> |_| "newer"
+    for i in 0u64 .. list.len(newer) {
+        let Error(Damaged) = turns.decode(list.slice(newer, 0, i), limits()) else {
+            return Error("accepted prefix")
+        }
+    }
+    // The header alone must not add or drop the part that follows an old payload.
+    let mut without = clone(list.slice(wire, 0, list.len(wire) - 4))
+    without[0] = 2
+    seal(mut without)
+    let Error(Damaged) = turns.decode(without, limits()) else {
+        return Error("version two without its part")
+    }
+    let mut hidden = clone(list.slice(newer, 0, list.len(newer) - 4))
+    hidden[0] = 1
+    seal(mut hidden)
+    let Error(Damaged) = turns.decode(hidden, limits()) else {
+        return Error("version one with a receipt")
+    }
+    // The receipt's claim is the first number after the empty refusal and the count.
+    let mut moved = clone(list.slice(newer, 0, list.len(newer) - 4))
+    let at = list.len(wire) - 4 + 4 + 4
+    if moved[at] != 1 {
+        return Error("claim position")
+    }
+    moved[at] = 2
+    seal(mut moved)
+    let Error(Damaged) = turns.decode(moved, limits()) else {
+        return Error("two bills for one call")
+    }
+    let mut tight = limits()
+    tight.record_bytes = list.len(newer) - 4
+    let _ = turns.decode(newer, tight) ?=> |_| "exact size"
+    tight.record_bytes -= 1
+    let mut short = turns.decode(wire, tight) ?=> |_| "old at a tighter limit"
+    let Error(
+        Exceeded(RecordBytes, _, asked),
+    ) = turns.apply_at(mut short, 2, Charged(1, bill("late", 5))) else {
+        return Error("receipt past the limit")
+    }
+    if asked != list.len(newer) - 4 {
+        return Error("size of a receipt")
     }
     Ok(())
 }

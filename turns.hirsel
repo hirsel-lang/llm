@@ -54,6 +54,25 @@ pub fn from_reply(reply: llm.Reply, take raw: Blob) -> Record {
     )
 }
 
+/// What the provider said about one paid model call. It holds no content.
+pub type Receipt: codec + send {
+    provider: llm.Receipt,
+    usage: llm.Usage
+}
+
+pub fn receipt(reply: llm.Reply) -> Receipt {
+    Receipt(provider: clone(reply.receipt), usage: clone(reply.usage))
+}
+
+/// UsageUnknown: the call ended and no receipt came. A late Charged can still settle it.
+pub type Billing: codec + send = Waiting | Known(Receipt) | UsageUnknown
+
+/// generation names the claim, as in Attempt.
+pub type Bill: codec + send {
+    generation: u64,
+    billing: Billing
+}
+
 pub type Outcome: codec + send {
     call_id: String,
     name: String,
@@ -81,6 +100,10 @@ pub type Event: send =
     | Unknown(Key, Option[String])
     | Interrupted(Bytes)
     | Cancel
+    /// A whole reply that ReplyComplete refused with this error, and its receipt if one came.
+    | Unusable(Blob, Error, Option[Receipt])
+    /// The late receipt of the model claim with this generation.
+    | Charged(u64, Receipt)
 
 pub type Action: send =
     Send(Key)
@@ -91,6 +114,7 @@ pub type Action: send =
     | Done(llm.Message)
     | Partial(Bytes)
     | Cancelled
+    | Unusable(Blob, Error)
 
 pub type Limits: key + codec + send {
     calls: u64,
@@ -98,9 +122,9 @@ pub type Limits: key + codec + send {
     partial_bytes: u64
 }
 
-pub type Limit: key + send = Calls | RecordBytes | PartialBytes
+pub type Limit: key + codec + send = Calls | RecordBytes | PartialBytes
 
-pub type Error: key + send =
+pub type Error: key + codec + send =
     Exceeded(Limit, u64, u64)
     | Invalid
     | Conflict
@@ -114,7 +138,7 @@ pub type Error: key + send =
     | Unauthorized
     | Changed(Change)
 
-pub type Change: key + send =
+pub type Change: key + codec + send =
     RouteChanged
     | RequestChanged
     | ParserChanged
@@ -141,6 +165,7 @@ pub type Recovery: key + send =
     | Reuse
     | ShowPartial
     | Stopped
+    | Unusable
 
 pub type Attempt: codec + send {
     key: Key,
@@ -169,8 +194,22 @@ type Snapshot: codec + send {
     cancelled: bool
 }
 
+type Refusal: codec + send {
+    raw: Blob,
+    why: Error,
+    billed: bool
+}
+
+// Follows a Snapshot only when it holds something, so older recordings keep their bytes.
+// receipts are in the order they came, at most one per model claim.
+type Extra: codec + send {
+    refusal: Option[Refusal],
+    receipts: List[(u64, Receipt)]
+}
+
 pub opaque type State: send {
     data: Snapshot,
+    extra: Extra,
     limits: Limits,
     payload: u64,
     by_id: Map[String, u64]
@@ -211,7 +250,167 @@ pub fn start(request: Prepared, limits: Limits) -> Result[State, Error] {
         cancelled: false,
     )
     let n = allowed(size(data)?, limits)?
-    Ok(State(data: take data, limits: clone(limits), payload: n, by_id: map.new()))
+    Ok(State(
+        data: take data,
+        extra: no_extra(),
+        limits: clone(limits),
+        payload: n,
+        by_id: map.new(),
+    ))
+}
+
+fn no_extra() -> Extra {
+    Extra(refusal: None, receipts: list.new())
+}
+
+fn extra_size(extra: Extra) -> Result[u64, Error] {
+    if let None = extra.refusal {
+        if list.len(extra.receipts) == 0 {
+            return Ok(0)
+        }
+    }
+    size(extra)
+}
+
+fn add(mut state: State, take extra: Extra) -> Result[(), Error] {
+    let n = state.payload - extra_size(state.extra)? + extra_size(extra)?
+    state.payload = allowed(n, state.limits)?
+    state.extra = take extra
+    Ok(())
+}
+
+fn charged(state: State, generation: u64) -> Option[Receipt] {
+    for (known, saved) in state.extra.receipts {
+        if known == generation {
+            return Some(clone(saved))
+        }
+    }
+    None
+}
+
+fn from_record(reply: Record) -> Receipt {
+    let stop = if reply.raw_stop == "" {
+        None
+    } else {
+        Some(clone(reply.raw_stop))
+    }
+    Receipt(
+        provider: llm.Receipt(
+            id: None,
+            request_id: clone(reply.request_id),
+            stop: take stop,
+            usage: list.new(),
+        ),
+        usage: clone(reply.usage),
+    )
+}
+
+/// One bill for each started model claim, oldest first, also for replaced ones. The bill
+/// of a committed reply comes from its Record. The body ID and the usage as sent are in raw.
+pub fn bills(state: State) -> List[Bill] {
+    let mut all: List[Bill] = list.new()
+    for old in state.data.retired {
+        if let Model(_, _, _) = old.key {
+            let billing: Billing = match charged(state, old.generation) {
+                Some(take known) => Known(take known),
+                None => UsageUnknown,
+            }
+            list.push(mut all, Bill(generation: old.generation, billing: take billing))
+        }
+    }
+    let Ok(generation) = claim(state.data.model) else {
+        return take all
+    }
+    let billing: Billing = if let Some(reply) = state.data.reply {
+        Known(from_record(reply))
+    } else if let Some(take known) = charged(state, generation) {
+        Known(take known)
+    } else if ended(state) {
+        UsageUnknown
+    } else {
+        Waiting
+    }
+    list.push(mut all, Bill(generation: generation, billing: take billing))
+    take all
+}
+
+// The current model claim can no longer bring a reply.
+fn ended(state: State) -> bool {
+    if state.data.cancelled {
+        return true
+    }
+    if let Some(_) = state.data.partial {
+        return true
+    }
+    if let Some(_) = state.extra.refusal {
+        return true
+    }
+    false
+}
+
+fn charge(mut state: State, generation: u64, take receipt: Receipt) -> Result[(), Error] {
+    for bill in bills(state) {
+        if bill.generation == generation {
+            match bill.billing {
+                Known(_) => return Error(Closed),
+                Waiting => return Error(NotReady),
+                UsageUnknown => {
+                    let mut extra = clone(state.extra)
+                    list.push(mut extra.receipts, (generation, take receipt))
+                    return add(mut state, take extra)
+                },
+            }
+        }
+    }
+    Error(WrongKey)
+}
+
+fn refuse(
+    mut state: State,
+    take raw: Blob,
+    take why: Error,
+    take receipt: Option[Receipt],
+) -> Result[(), Error] {
+    let refusal = Refusal(raw: take raw, why: take why, billed: option.is_some(receipt))
+    if let Some(old) = state.extra.refusal {
+        same(old, refusal)?
+        if old.billed {
+            return same(charged(state, claim(state.data.model)?), receipt)
+        }
+        return Ok(())
+    }
+    if let Some(_) = state.data.reply {
+        return Error(Closed)
+    }
+    let generation = claim(state.data.model)?
+    if refusal.raw.digest == "" || !refuses(refusal.why) {
+        return Error(Invalid)
+    }
+    let mut extra = clone(state.extra)
+    extra.refusal = Some(take refusal)
+    if let Some(take known) = receipt {
+        list.push(mut extra.receipts, (generation, take known))
+    }
+    add(mut state, take extra)
+}
+
+fn claim(delivery: Delivery) -> Result[u64, Error] {
+    match delivery {
+        Ready => Error(NotReady),
+        Active(g) => Ok(g),
+        Uncertain(g, _) => Ok(g),
+    }
+}
+
+// What ReplyComplete can say about the reply itself.
+fn refuses(why: Error) -> bool {
+    match why {
+        Invalid => true,
+        Conflict => true,
+        Exceeded(PartialBytes, _, _) => false,
+        Exceeded(_, limit, asked) => asked > limit,
+        _ => false,
+    }
 }
 
 pub fn record(state: State) -> Option[Record] {
@@ -271,6 +470,9 @@ pub fn next(state: State) -> List[Action] {
     }
     if let Some(prefix) = data.partial {
         return [Partial(clone(prefix))]
+    }
+    if let Some(refusal) = state.extra.refusal {
+        return [Unusable(clone(refusal.raw), clone(refusal.why))]
     }
     let Some(reply) = data.reply else {
         if let Ready = data.model {
@@ -513,7 +715,16 @@ fn transition(mut state: State, take event: Event) -> Result[(), Error] {
         state.data.cancelled = true
         return Ok(())
     }
+    if let Charged(generation, receipt) = event {
+        return charge(mut state, generation, clone(receipt))
+    }
     if state.data.cancelled {
+        return Error(Closed)
+    }
+    if let Some(_) = state.extra.refusal {
+        if let Unusable(raw, why, receipt) = event {
+            return refuse(mut state, clone(raw), clone(why), clone(receipt))
+        }
         return Error(Closed)
     }
     if let Some(prefix) = state.data.partial {
@@ -559,6 +770,10 @@ fn transition(mut state: State, take event: Event) -> Result[(), Error] {
             state.data.partial = take saved
             Ok(())
         },
+        Unusable(take raw, take why, take receipt) => {
+            refuse(mut state, take raw, take why, take receipt)
+        },
+        Charged(_, _) => Ok(()),
         Cancel => Ok(()),
     }
 }
@@ -661,6 +876,9 @@ pub fn recover(state: State, key: Key, today: Current) -> Result[Recovery, Error
         if let Some(_) = data.partial {
             return Ok(ShowPartial)
         }
+        if let Some(_) = state.extra.refusal {
+            return Ok(Unusable)
+        }
         if data.cancelled {
             return Ok(Stopped)
         }
@@ -744,11 +962,16 @@ pub fn replace_unknown(
     Ok(())
 }
 
-/// Deterministic v1 payload followed by four little-endian CRC-32 bytes. This detects
+/// Deterministic payload followed by four little-endian CRC-32 bytes. It is version 2 with
+/// an unusable reply or a late receipt, and version 1 without. The checksum detects
 /// accidents only. The host must authenticate records exposed to deliberate changes.
 pub fn encode(state: State) -> Result[Bytes, Error] {
     let mut wire: Bytes = list.new()
     std.codec.encode(std.codec.of(), mut wire, state.data) ?=> |_| Invalid
+    if extra_size(state.extra)? > 0 {
+        wire[0] = 2
+        std.codec.encode(std.codec.of(), mut wire, state.extra) ?=> |_| Invalid
+    }
     let crc = std.crc32.hash(wire)
     std.codec.put_u32(mut wire, crc)
     Ok(take wire)
@@ -803,6 +1026,23 @@ fn check_history(state: State, model_generation: u64) -> Result[(), Error] {
     Ok(())
 }
 
+// Each receipt closes one ended claim, and a claim with a reply has its bill there.
+fn check_receipts(state: State) -> Result[(), Error] {
+    let extra = Extra(refusal: clone(state.extra.refusal), receipts: list.new())
+    let n = size(state.data)? + extra_size(extra)?
+    let mut bare = State(
+        data: clone(state.data),
+        extra: take extra,
+        limits: clone(state.limits),
+        payload: n,
+        by_id: map.new(),
+    )
+    for (generation, receipt) in state.extra.receipts {
+        charge(mut bare, generation, clone(receipt)) ?=> |_| Damaged
+    }
+    Ok(())
+}
+
 // Reconstruct the proposal index from the reply before using any stored block offset.
 fn validate(state: State) -> Result[Map[String, u64], Error] {
     let data = view state.data
@@ -845,6 +1085,21 @@ fn validate(state: State) -> Result[Map[String, u64], Error] {
         }
     }
     check_history(state, model_generation)?
+    if let Some(refusal) = state.extra.refusal {
+        if refusal.raw.digest == "" || !refuses(refusal.why) || model_generation == 0 {
+            return Error(Damaged)
+        }
+        if let Some(_) = data.reply {
+            return Error(Damaged)
+        }
+        if let Some(_) = data.partial {
+            return Error(Damaged)
+        }
+        if refusal.billed && option.is_none(charged(state, model_generation)) {
+            return Error(Damaged)
+        }
+    }
+    check_receipts(state)?
     Ok(clone(base.by_id))
 }
 
@@ -864,11 +1119,30 @@ pub fn decode(wire: Bytes, limits: Limits) -> Result[State, Error] {
     }
     at = 0
     let version = std.codec.take_u64(wire, mut at) ?=> |_| Damaged
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Error(UnsupportedVersion(version))
     }
-    let data: Snapshot = std.codec.decode(std.codec.of(), list.slice(wire, 0, n)) ?=> |_| Damaged
-    let mut state = State(data: take data, limits: clone(limits), payload: n, by_id: map.new())
+    let payload = list.slice(wire, 0, n)
+    at = 0
+    let mut data: Snapshot = std.codec.take_with(payload, mut at, std.codec.of()) ?=> |_| Damaged
+    data.version = 1
+    let mut extra = no_extra()
+    if version == 2 {
+        extra = std.codec.take_with(payload, mut at, std.codec.of()) ?=> |_| Damaged
+        if extra_size(extra)? == 0 {
+            return Error(Damaged)
+        }
+    }
+    if at != n {
+        return Error(Damaged)
+    }
+    let mut state = State(
+        data: take data,
+        extra: take extra,
+        limits: clone(limits),
+        payload: n,
+        by_id: map.new(),
+    )
     match validate(state) {
         Ok(take index) => {
             state.by_id = take index

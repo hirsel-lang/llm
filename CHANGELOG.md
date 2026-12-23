@@ -32,7 +32,11 @@ These changes break callers of 2.0.0.
   back. They used to be dropped without an error. As on the other protocols, a different model refuses
   the turn with `Unsupported(Replay)`, and a route needs `Replay` for it
   unless the list came empty.
+- `turns.Event` has the cases `Unusable`, for a whole reply that `ReplyComplete` refused, and `Charged`,
+  for a receipt that comes after the call ended, as after `Cancel`. `turns.Action` and `turns.Recovery`
+  have a case `Unusable`. A state with one of these is stored as version 2, which older code refuses.
+  Other states keep their stored form.
 
 New: modules `strict` and `embeddings`, `live.embed`, `sap.strict_schema`, `llm.receipt`,
-`policy.Wait`, `policy.remaining_ms` and `route.carry`, which takes a conversation to another route
+`policy.Wait`, `turns.receipt`, `turns.bills`, `policy.remaining_ms` and `route.carry`, which takes a conversation to another route
 without the reasoning sealed for the first and lists what it left out.
