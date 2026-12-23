@@ -328,3 +328,53 @@ fn blocks_must_close_in_order() -> Result[(), String] {
     }
     Ok(())
 }
+
+// Adapted AWS EventStream vectors, see NOTICE. Error frames have no event
+// name. Even their error text must wait for the final checksum.
+@test
+fn frame_integrity_before_dispatch() -> Result[(), String] {
+    let mut raw =
+        b"\x00\x00\x00\x52\x00\x00\x00\x42\xbf\x23\x63\x7e\x0d:message-type\x07\x00\x05error\x0b:error-code\x07\x00\x04code\x0e:error-message\x07\x00\x07message\x6b\x6c\xea\x3d"
+    for at in 0u64 .. list.len(raw) {
+        let mut d = bedrock.decoder(llm.bedrock_target(ARN), llm.bounds(), response_headers())
+        let mut events: List[llm.Event] = list.new()
+        result.unwrap(bedrock.feed(mut d, list.slice(raw, 0, at), mut events))
+        if list.len(events) != 0 {
+            return Error("partial error dispatched")
+        }
+        let Error(
+            Provider(200, _, Never),
+        ) = bedrock.feed(mut d, list.slice(raw, at, list.len(raw)), mut events) else {
+            return Error("error frame misclassified")
+        }
+        check_closed(mut d, mut events)?
+    }
+    // Damage lengths and header bytes independently. A malformed header
+    // must not mask a checksum error.
+    for index in [3u64, 7u64, 12u64, 77u64] {
+        raw[index] = raw[index] ^ 1
+        let Parse(offset) = refused(raw, llm.bounds())? else {
+            return Error("damaged error dispatched")
+        }
+        let expected = if index < 8 {
+            8u64
+        } else {
+            78u64
+        }
+        if offset != expected {
+            return Error("wrong checksum")
+        }
+        raw[index] = raw[index] ^ 1
+    }
+    list.clear(mut raw)
+    recording.event(mut raw, "messageStart", "{\"role\":\"assistant\"}")
+    let last = list.len(raw) - 4
+    raw[last - 1] = raw[last - 1] ^ 1
+    let Parse(offset) = refused(raw, llm.bounds())? else {
+        return Error("damaged payload")
+    }
+    if offset != last {
+        return Error("decoded before checksum")
+    }
+    Ok(())
+}

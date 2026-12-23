@@ -1,10 +1,10 @@
-fn growth(n: u64) -> Bytes {
+fn growth(n: u64, width: u64) -> Bytes {
     let mut raw: Bytes = list.new()
     recording.event(mut raw, "messageStart", "{\"role\":\"assistant\"}")
     let mut payload = string.from("{\"contentBlockIndex\":0,\"delta\":{\"text\":\"")
-    std.string.push_repeat(mut payload, "x", 250)
+    std.string.push_repeat(mut payload, "x", width)
     string.push(mut payload, "\"}}")
-    for _ in 0u64 .. n / 250 {
+    for _ in 0u64 .. n / width {
         recording.event(mut raw, "contentBlockDelta", payload)
     }
     recording.event(mut raw, "contentBlockStop", "{\"contentBlockIndex\":0}")
@@ -162,9 +162,10 @@ pub fn main(argv: Args, out: Stdout) -> Result[(), String] waits {
     let mode = option.unwrap(args.get(argv, 0))
     let raw = match string.from(mode) {
         "tools" | "first" | "cut" => recording.transcript(),
-        "25000" => growth(25000),
-        "250000" => growth(250000),
-        _ => return Error("expected tools, first, cut, 25000 or 250000"),
+        "25000" => growth(25000, 250),
+        "250000" => growth(250000, 250),
+        "large" => growth(250000, 50000),
+        _ => return Error("expected tools, first, cut, 25000, 250000 or large"),
     }
     let mut result_text = string.new()
     for _ in 0u64 .. 32 {

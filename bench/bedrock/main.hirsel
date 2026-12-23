@@ -91,10 +91,44 @@ fn turn() -> String {
     std.digest.sha256_hex(wire.body)
 }
 
-pub fn main(out: Stdout) -> Result[(), Exit] waits {
+fn sign(c: std.cred.Credentials) -> String {
+    let request = llm.bedrock.FinalRequest(
+        method: "POST",
+        path: "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fsample%3A1/converse",
+        query: "",
+        headers: [
+            std.http_client.Header(
+                name: "Host",
+                value: Public(b"bedrock-runtime.us-east-1.amazonaws.com"),
+            ),
+            std.http_client.Header(name: "Accept", value: Public(b"application/json")),
+            std.http_client.Header(name: "Content-Type", value: Public(b"application/json")),
+        ],
+        body: b"{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"Hello\"}]}],\"inferenceConfig\":{\"maxTokens\":64}}",
+    )
+    let signed = result.unwrap(llm.bedrock.sign(c, 1704067200000, "us-east-1", take request))
+    let Public(auth) = signed.headers[5].value else {
+        fail("missing authorization")
+    }
+    assert(signed.headers[5].name == "authorization")
+    std.digest.sha256_hex(auth)
+}
+
+pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] waits {
     let mut results = string.new()
-    for _ in 0u64 .. 256 {
-        string.push(mut results, turn())
+    if let Some(mode) = args.get(argv, 0) {
+        if mode != "sign" {
+            return Error(Exit(status: 2u8))
+        }
+        let key = result.unwrap(secret.seal(string.into_bytes("testKey"), "kdf"))
+        let c = std.cred.from_secret("EXAMPLE", take key, "sampleToken")
+        for _ in 0u64 .. 256 {
+            string.push(mut results, sign(c))
+        }
+    } else {
+        for _ in 0u64 .. 256 {
+            string.push(mut results, turn())
+        }
     }
     stdout.write(out, std.digest.sha256_hex(string.as_bytes(results))) ?=> |_| Exit(status: 2u8)
     stdout.write(out, "\n") ?=> |_| Exit(status: 2u8)

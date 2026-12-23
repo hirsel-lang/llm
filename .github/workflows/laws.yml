@@ -33,6 +33,7 @@ jobs:
         hirsel.ai/llm@2/bedrock_laws/event_headers_and_extensions
         hirsel.ai/llm@2/bedrock_laws/failures_are_terminal_and_bounded
         hirsel.ai/llm@2/bedrock_laws/final_bytes_and_regional_scope
+        hirsel.ai/llm@2/bedrock_laws/frame_integrity_before_dispatch
         hirsel.ai/llm@2/bedrock_laws/fragmented_tools_match_converse
         hirsel.ai/llm@2/bedrock_laws/ordered_tool_images_and_errors
         hirsel.ai/llm@2/bedrock_laws/reply_receipt_and_replay
@@ -119,7 +120,7 @@ jobs:
         hirsel.ai/llm@2/live_laws/an_embeddings_call_leaves_one_receipt
         hirsel.ai/llm@2/sap_strict_laws/a_types_strict_schema_is_what_the_provider_takes
         hirsel.ai/llm@2/sap_strict_laws/what_strict_mode_cannot_hold_is_refused_with_its_place
-      floors: '{". --grant Tasks": 88}'
+      floors: '{". --grant Tasks": 89}'
 
   consumer:
     runs-on: ubuntu-24.04
@@ -141,6 +142,8 @@ jobs:
       - name: Build the consumer check tool
         working-directory: ci-testing/tools/consumer
         run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
+      - name: Fetch locked dependencies for the consumer
+        run: hirsel fetch . --locked
       - name: Pack llm
         run: hirsel pack . --frozen -o examples/consumer/llm.hpkg > examples/consumer/LLM.pack
       - name: Stage the consumer

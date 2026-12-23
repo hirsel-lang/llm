@@ -13,3 +13,11 @@ Apache License 2.0 (text in fixtures/baml/LICENSE):
   reasoning text, tool choices, absent and null usage.
 - anthropics/anthropic-sdk-python at d95e7cfb36b3e0096bb969283ec6e069e849c8b1,
   tests/lib/streaming, copyright 2023 Anthropic, PBC: unknown event types.
+
+The EventStream error frame and integrity checks in laws/bedrock_stream_laws.hirsel
+are adapted from tests/unit/test_eventstream.py at revision
+92040151e79dd187dcf28365b543a38deae3e910 under Apache License 2.0
+(text in fixtures/baml/LICENSE). The tests split the frame at every byte
+and verify the checksum location and the terminal receipt.
+Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Copyright 2012-2022 Amazon.com, Inc. or its affiliates. All Rights Reserved.

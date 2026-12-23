@@ -10,6 +10,7 @@ Bedrock decoder and assembler in 256-byte reads. It takes one argument.
 | cut | Omit the last checksum byte and require a truncation and a receipt without usage |
 | 25000 | Assemble and hash 25,000 characters in 250-character deltas |
 | 250000 | Repeat with 250,000 characters at the same delta and read sizes |
+| large | Assemble the same 250,000 characters in five 50,000-character deltas with the same reads and digest |
 
 Build a packed consumer from the repository root.
 
@@ -23,7 +24,7 @@ sed "s/@LLM_ROOT@/$root/" bench/bedrock_stream/hirsel.hdata.in > "$work/hirsel.h
 cd "$work"
 hirsel lock .
 hirsel build . --frozen --release -o stream
-for mode in tools first cut 25000 250000
+for mode in tools first cut 25000 250000 large
 do
     echo "$mode"
     ./stream "$mode"
@@ -46,5 +47,7 @@ f026bc7d0f790c66e479750667da522572f8383806b125923e63e48a228c26a8
 25000
 7dde6e138e3b448ff942f1dc9fa5e4415a59b5b7a01693cd076b6737c2f7111e
 250000
+cc6513abb45a3e45a9514915cd2942be4fccfd5d2914483c60d76ebc50aea203
+large
 cc6513abb45a3e45a9514915cd2942be4fccfd5d2914483c60d76ebc50aea203
 ```
