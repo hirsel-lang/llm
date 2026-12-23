@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/llm",
-    version: "2.0.0",
+    version: "2.0.1",
     min_hirsel: "0.6.0",
     description: Some("LLM provider wire protocols and schema-aligned parsing."),
     topics: Some(["llm", "ai", "anthropic", "openai", "gemini"]),
