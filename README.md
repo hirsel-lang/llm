@@ -17,7 +17,9 @@ HTTP pool, endpoints, credentials, tools, and conversation history.
   route does not allow, and otherwise encodes the request unchanged. The application lists the
   features it has seen the endpoint and model support; the package assumes none. A gateway
   route names one provider, turns fallback off and refuses members that would choose another
-  model or provider. `continues` refuses to move a conversation to a different endpoint,
+  model or provider. Chat sends images and failed results from tools only on a route that
+  allows them; the text of a failed one must be a JSON object with an `error` member.
+  Messages takes no image in a failed result. `continues` refuses to move a conversation to a different endpoint,
   protocol, model or provider.
 - `live` sends a request on a caller-provided `std.http_client.Endpoint`.
   Pass the absolute monotonic deadline and a `Secret` scoped to the

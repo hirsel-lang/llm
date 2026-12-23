@@ -39,6 +39,8 @@ jobs:
         hirsel.ai/llm@2/route_laws/a_gateway_request_is_held_to_one_provider
         hirsel.ai/llm@2/route_laws/budgets_hold_at_their_edges
         hirsel.ai/llm@2/route_laws/each_need_is_refused_by_name
+        hirsel.ai/llm@2/route_laws/provider_prompt_prefix_stable
+        hirsel.ai/llm@2/route_laws/provider_route_preserves_tool_images
         hirsel.ai/llm@2/route_laws/schema_keywords_are_read_from_schema_positions
         hirsel.ai/llm@2/sap_corpus/baml_basics
         hirsel.ai/llm@2/sap_corpus/baml_class

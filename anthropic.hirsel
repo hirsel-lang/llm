@@ -99,6 +99,9 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
                         return Error(Unsupported(Replay))
                     }
                 },
+                ToolResult(value) => if value.failed && list.len(value.images) != 0 {
+                    return Error(Invalid("a failed Messages tool result takes only text"))
+                },
                 SignedText(_, _) => return Error(Unsupported(Replay)),
                 Refusal(_) => return Error(Unsupported(Replay)),
                 _ => (),
@@ -193,20 +196,28 @@ fn write_block(
                         mut out_text: String,
                         mut parts: std.json.Items,
                     ) {
-                        std.json.element(out, mut out_text, mut parts)
-                        std.json.object(
-                            out,
-                            mut out_text,
-                            parts.depth,
-                            scoped fn(
-                                obj: std.json.Writer,
-                                mut obj_text: String,
-                                mut row: std.json.Items,
-                            ) {
-                                request_json.text(obj, mut obj_text, mut row, "type", "text")
-                                request_json.text(obj, mut obj_text, mut row, "text", value.text)
-                            },
-                        )
+                        if value.text != "" {
+                            std.json.element(out, mut out_text, mut parts)
+                            std.json.object(
+                                out,
+                                mut out_text,
+                                parts.depth,
+                                scoped fn(
+                                    obj: std.json.Writer,
+                                    mut obj_text: String,
+                                    mut row: std.json.Items,
+                                ) {
+                                    request_json.text(obj, mut obj_text, mut row, "type", "text")
+                                    request_json.text(
+                                        obj,
+                                        mut obj_text,
+                                        mut row,
+                                        "text",
+                                        value.text,
+                                    )
+                                },
+                            )
+                        }
                         for media in value.images {
                             std.json.element(out, mut out_text, mut parts)
                             std.json.object(

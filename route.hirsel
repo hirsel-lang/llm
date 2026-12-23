@@ -250,10 +250,13 @@ fn push_quoted(mut out: String, value: String) {
     )
 }
 
-/// The target that requests on this route use. On a gateway it names the one provider, turns
+/// The target that requests on this route use. Chat writes images and failures in tool results
+/// only where the route allows them. On a gateway the target names the one provider, turns
 /// fallback off, and asks for a provider that honours every parameter.
 pub fn target(r: Route) -> Result[llm.Target, Refused] {
     let mut out = clone(r.target)
+    out.chat.tool_images = list.contains(r.allows, ToolImages)
+    out.chat.tool_errors = list.contains(r.allows, ToolErrors)
     let Some(gateway) = r.gateway else {
         return Ok(take out)
     }

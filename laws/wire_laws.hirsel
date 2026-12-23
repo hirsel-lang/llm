@@ -175,7 +175,7 @@ fn chat_request_matches_reference() -> Result[(), String] {
     assert(w.target == "/compatible/v1/chat/completions", "wrong Chat path")?
     assert(
         w.body
-            == b"{\"model\":\"gpt-4o\",\"max_tokens\":64,\"n\":1,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}]}",
+            == b"{\"model\":\"gpt-4o\",\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hello\"}]}",
         "wrong Chat body",
     )
 }

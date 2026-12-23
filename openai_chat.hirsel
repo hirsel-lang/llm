@@ -1,5 +1,21 @@
 //! OpenAI Chat Completions API request encoding and streaming response decoding.
 
+fn names_error(value: String) -> bool {
+    if !request_json.checked_json(value, true) {
+        return false
+    }
+    region arena {
+        let Ok(doc) = std.json.parse(arena, value) else {
+            return false
+        }
+        match std.json.field(doc, "error") {
+            None() => false,
+            Some(Null) => false,
+            Some(_) => true,
+        }
+    }
+}
+
 fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
     if t.api != OpenAiChat {
         return Error(Invalid("wrong API for Chat"))
@@ -60,11 +76,16 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
                     seen_call = true
                 },
                 ToolResult(value) => {
-                    if list.len(value.images) != 0 {
+                    if list.len(value.images) != 0 && !t.chat.tool_images {
                         return Error(Unsupported(Images))
                     }
                     if value.failed {
-                        return Error(Invalid("Chat has no tool error flag"))
+                        if !t.chat.tool_errors {
+                            return Error(Invalid("Chat has no tool error flag"))
+                        }
+                        if !names_error(value.text) {
+                            return Error(Invalid("a failed Chat tool result names its error"))
+                        }
                     }
                     results += 1
                 },
@@ -132,7 +153,17 @@ fn messages(w: std.json.Writer, mut w_text: String, mut fields: std.json.Items, 
                                     "tool_call_id",
                                     value.call_id,
                                 )
-                                request_json.text(obj, mut obj_text, mut row, "content", value.text)
+                                if list.len(value.images) == 0 {
+                                    request_json.text(
+                                        obj,
+                                        mut obj_text,
+                                        mut row,
+                                        "content",
+                                        value.text,
+                                    )
+                                } else {
+                                    write_result(obj, mut obj_text, mut row, value)
+                                }
                             },
                         )
                     }
@@ -248,6 +279,77 @@ fn write_turn(
     }
 }
 
+fn write_text(w: std.json.Writer, mut w_text: String, mut array: std.json.Items, value: String) {
+    std.json.element(w, mut w_text, mut array)
+    std.json.object(
+        w,
+        mut w_text,
+        array.depth,
+        scoped fn(out: std.json.Writer, mut out_text: String, mut part: std.json.Items) {
+            request_json.text(out, mut out_text, mut part, "type", "text")
+            request_json.text(out, mut out_text, mut part, "text", value)
+        },
+    )
+}
+
+fn write_image(
+    w: std.json.Writer,
+    mut w_text: String,
+    mut array: std.json.Items,
+    media: llm.Media,
+) {
+    std.json.element(w, mut w_text, mut array)
+    std.json.object(
+        w,
+        mut w_text,
+        array.depth,
+        scoped fn(out: std.json.Writer, mut out_text: String, mut part: std.json.Items) {
+            request_json.text(out, mut out_text, mut part, "type", "image_url")
+            request_json.member_object(
+                out,
+                mut out_text,
+                mut part,
+                "image_url",
+                scoped fn(
+                    image: std.json.Writer,
+                    mut image_text: String,
+                    mut details: std.json.Items,
+                ) {
+                    request_json.text(
+                        image,
+                        mut image_text,
+                        mut details,
+                        "url",
+                        openai_request.image_url(media),
+                    )
+                },
+            )
+        },
+    )
+}
+
+fn write_result(
+    w: std.json.Writer,
+    mut w_text: String,
+    mut fields: std.json.Items,
+    value: llm.Outcome,
+) {
+    request_json.member_array(
+        w,
+        mut w_text,
+        mut fields,
+        "content",
+        scoped fn(out: std.json.Writer, mut out_text: String, mut parts: std.json.Items) {
+            if value.text != "" {
+                write_text(out, mut out_text, mut parts, value.text)
+            }
+            for media in value.images {
+                write_image(out, mut out_text, mut parts, media)
+            }
+        },
+    )
+}
+
 fn write_content(
     w: std.json.Writer,
     mut w_text: String,
@@ -262,47 +364,11 @@ fn write_content(
         "content",
         scoped fn(out: std.json.Writer, mut out_text: String, mut entries: std.json.Items) {
             for i in 0u64 .. n {
-                std.json.element(out, mut out_text, mut entries)
-                std.json.object(
-                    out,
-                    mut out_text,
-                    entries.depth,
-                    scoped fn(
-                        obj: std.json.Writer,
-                        mut obj_text: String,
-                        mut props: std.json.Items,
-                    ) {
-                        match turn.blocks[i] {
-                            Text(value) => {
-                                request_json.text(obj, mut obj_text, mut props, "type", "text")
-                                request_json.text(obj, mut obj_text, mut props, "text", value)
-                            },
-                            Image(media) => {
-                                request_json.text(obj, mut obj_text, mut props, "type", "image_url")
-                                request_json.member_object(
-                                    obj,
-                                    mut obj_text,
-                                    mut props,
-                                    "image_url",
-                                    scoped fn(
-                                        image: std.json.Writer,
-                                        mut image_text: String,
-                                        mut details: std.json.Items,
-                                    ) {
-                                        request_json.text(
-                                            image,
-                                            mut image_text,
-                                            mut details,
-                                            "url",
-                                            openai_request.image_url(media),
-                                        )
-                                    },
-                                )
-                            },
-                            _ => fail("Chat content validated"),
-                        }
-                    },
-                )
+                match turn.blocks[i] {
+                    Text(value) => write_text(out, mut out_text, mut entries, value),
+                    Image(media) => write_image(out, mut out_text, mut entries, media),
+                    _ => fail("Chat content validated"),
+                }
             }
         },
     )
@@ -328,7 +394,6 @@ pub fn build(t: llm.Target, r: llm.Request, mode: llm.Mode) -> Result[llm.Wire, 
                         t.chat.max_tokens_field,
                         r.max_output,
                     )
-                    request_json.natural(out, mut out_text, mut items, "n", 1)
                     request_json.flag(out, mut out_text, mut items, "stream", mode == Stream)
                     if mode == Stream && t.chat.stream_usage {
                         request_json.raw(

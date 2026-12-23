@@ -358,3 +358,242 @@ fn budgets_hold_at_their_edges() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn same(a: std.json.Json, b: std.json.Json) -> bool {
+    match (view a, view b) {
+        (Obj(xs), Obj(ys)) => {
+            let mut extra = 0u64
+            for _ in ys {
+                extra += 1
+            }
+            for entry in xs {
+                let Some(other) = std.json.field(b, text.as_string(entry.key)) else {
+                    return false
+                }
+                if extra == 0 || !same(entry.value, other) {
+                    return false
+                }
+                extra -= 1
+            }
+            extra == 0
+        },
+        (Arr(xs), Arr(_)) => {
+            let mut at = 0u64
+            for entry in xs {
+                let Some(other) = std.json.array_get(b, at) else {
+                    return false
+                }
+                if !same(entry, other) {
+                    return false
+                }
+                at += 1
+            }
+            std.json.array_len(b) == Some(at)
+        },
+        (Str(x), Str(y)) => text.as_string(x) == text.as_string(y),
+        (Num(x), Num(y)) => text.as_string(x) == text.as_string(y),
+        (True, True) => true,
+        (False, False) => true,
+        (Null, Null) => true,
+        _ => false,
+    }
+}
+
+fn asks(calls: List[(String, String, String)]) -> llm.Message {
+    let mut blocks: List[llm.Block] = list.new()
+    for (id, name, args) in calls {
+        list.push(
+            mut blocks,
+            ToolCall(llm.Call(
+                id: string.from(id),
+                name: string.from(name),
+                args: string.from(args),
+                seal: None,
+                synthetic: false,
+            )),
+        )
+    }
+    llm.Message(role: Assistant, blocks: take blocks)
+}
+
+fn told(
+    id: String,
+    name: String,
+    said: String,
+    images: List[llm.Media],
+    failed: bool,
+) -> llm.Block {
+    ToolResult(llm.Outcome(
+        call_id: string.from(id),
+        name: string.from(name),
+        text: string.from(said),
+        images: clone(images),
+        failed,
+    ))
+}
+
+fn stock_check() -> llm.Request {
+    let jpeg = llm.Media(mime: "image/jpeg", data: b"\xff\xd8\xff")
+    let mut q = plain()
+    list.push(
+        mut q.messages,
+        asks([
+            ("p1", "photo", "{\"bin\":1}"),
+            ("p2", "count", "{\"bin\":2}"),
+            ("p3", "photo", "{\"bin\":9}"),
+        ]),
+    )
+    let mut results: List[llm.Block] = list.new()
+    list.push(mut results, told("p1", "photo", "bin 1", [picture(), clone(jpeg)], false))
+    list.push(mut results, told("p2", "count", "12", list.new(), false))
+    list.push(mut results, told("p3", "photo", "{\"error\":\"no bin 9\"}", list.new(), true))
+    list.push(mut q.messages, llm.Message(role: User, blocks: take results))
+    list.push(mut q.messages, asks([("p4", "photo", "{\"bin\":3}")]))
+    let mut last: List[llm.Block] = list.new()
+    list.push(mut last, told("p4", "photo", "", [clone(jpeg)], false))
+    list.push(mut q.messages, llm.Message(role: User, blocks: take last))
+    take q
+}
+
+/// bug: an image leaves its tool result, results change order or lose their call or failure, or
+/// a combination the protocol cannot carry is sent.
+/// oracle: bodies written by hand from the Messages and Chat tool-result shapes. Messages
+/// refuses an image in a failed result and an empty text part. Chat has no error flag.
+@test
+fn provider_route_preserves_tool_images() -> Result[(), String] {
+    let routes: List[
+        (llm.Api, String),
+    ] = [
+        (
+            Anthropic,
+            "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Count the bolts.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p1\",\"name\":\"photo\",\"input\":{\"bin\":1}},{\"type\":\"tool_use\",\"id\":\"p2\",\"name\":\"count\",\"input\":{\"bin\":2}},{\"type\":\"tool_use\",\"id\":\"p3\",\"name\":\"photo\",\"input\":{\"bin\":9}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p1\",\"is_error\":false,\"content\":[{\"type\":\"text\",\"text\":\"bin 1\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw==\"}},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/\"}}]},{\"type\":\"tool_result\",\"tool_use_id\":\"p2\",\"is_error\":false,\"content\":\"12\"},{\"type\":\"tool_result\",\"tool_use_id\":\"p3\",\"is_error\":true,\"content\":\"{\\\"error\\\":\\\"no bin 9\\\"}\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p4\",\"name\":\"photo\",\"input\":{\"bin\":3}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p4\",\"is_error\":false,\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/\"}}]}]}]",
+        ),
+        (
+            OpenAiChat,
+            "[{\"role\":\"user\",\"content\":\"Count the bolts.\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"p1\",\"type\":\"function\",\"function\":{\"name\":\"photo\",\"arguments\":\"{\\\"bin\\\":1}\"}},{\"id\":\"p2\",\"type\":\"function\",\"function\":{\"name\":\"count\",\"arguments\":\"{\\\"bin\\\":2}\"}},{\"id\":\"p3\",\"type\":\"function\",\"function\":{\"name\":\"photo\",\"arguments\":\"{\\\"bin\\\":9}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"p1\",\"content\":[{\"type\":\"text\",\"text\":\"bin 1\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw==\"}},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"p2\",\"content\":\"12\"},{\"role\":\"tool\",\"tool_call_id\":\"p3\",\"content\":\"{\\\"error\\\":\\\"no bin 9\\\"}\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"p4\",\"type\":\"function\",\"function\":{\"name\":\"photo\",\"arguments\":\"{\\\"bin\\\":3}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"p4\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}]}]",
+        ),
+    ]
+    for (api, expected) in routes {
+        let r = gateway(api, everything())
+        let Ok(w) = route.prepare(r, stock_check(), Stream, None) else {
+            return Error("a qualified route refused tool images")
+        }
+        region arena {
+            let Some(body) = string.view_utf8(w.body) else {
+                return Error("body is not text")
+            }
+            let Ok(doc) = std.json.parse(arena, body) else {
+                return Error("body is not JSON")
+            }
+            let Ok(wanted) = std.json.parse(arena, expected) else {
+                return Error("expected messages are not JSON")
+            }
+            let Some(sent) = std.json.field(doc, "messages") else {
+                return Error("no messages")
+            }
+            assert(same(sent, wanted), body)?
+        }
+        let mut reused = stock_check()
+        if let ToolCall(mut call) = reused.messages[3].blocks[0] {
+            call.id = "p1"
+        }
+        let Error(Rejected(Invalid(_))) = route.prepare(r, reused, Whole, None) else {
+            return Error("a reused call ID was sent")
+        }
+    }
+    let chat = gateway(OpenAiChat, everything())
+    let Error(
+        Unsupported(Images),
+    ) = wire.build(chat.target, answered([picture()], false), Whole) else {
+        return Error("plain Chat sent a tool image")
+    }
+    let Error(Invalid(_)) = wire.build(chat.target, answered(list.new(), true), Whole) else {
+        return Error("plain Chat sent a failure without a flag")
+    }
+    for said in [
+        "",
+        "no bin 9",
+        "[\"error\"]",
+        "{\"count\":0}",
+        "{\"error\":null}",
+        "{\"error\":1,\"error\":2}",
+    ] {
+        let mut q = answered(list.new(), true)
+        q.messages[2].blocks[0] = told("p1", "count", said, list.new(), true)
+        let Error(Rejected(Invalid(_))) = route.prepare(chat, q, Whole, None) else {
+            return Error("Chat sent a failure the model cannot see")
+        }
+    }
+    let both = answered([picture()], true)
+    assert(result.is_ok(route.prepare(chat, both, Whole, None)), "Chat refused a failed image")?
+    let direct = gateway(Anthropic, everything())
+    let Error(Rejected(Invalid(_))) = route.prepare(direct, both, Whole, None) else {
+        return Error("Messages sent an image in a failed result")
+    }
+    Ok(())
+}
+
+fn asked(api: llm.Api, session: String, question: String) -> Result[String, String] {
+    let mut r = gateway(api, everything())
+    r.gateway = Some(route.Gateway(provider: "maker", session: Some(string.from(session))))
+    let mut q = with_tool("{\"type\":\"object\",\"properties\":{\"bin\":{\"type\":\"integer\"}}}")
+    q.system = "Answer from the stock list."
+    q.messages[0] = llm.user(question)
+    if api == Anthropic {
+        list.push(mut q.cache.marks, AfterTools)
+        list.push(mut q.cache.marks, AfterSystem)
+    }
+    let Ok(w) = route.prepare(r, q, Stream, None) else {
+        return Error("a session was refused")
+    }
+    let Ok(take body) = string.from_utf8(clone(w.body)) else {
+        return Error("body is not text")
+    }
+    Ok(take body)
+}
+
+fn history(body: String) -> Result[String, String] {
+    let Some(start) = string.find(body, 0, "\"messages\":[") else {
+        return Error("no messages")
+    }
+    let Some(end) = string.find(body, start, "],\"provider\":") else {
+        return Error("no end of messages")
+    }
+    Ok(string.from(string.slice(body, start, end)))
+}
+
+/// bug: instructions, tools or earlier turns are written differently from one request to the
+/// next, so the provider's cached prefix never matches, or a session's details reach another.
+/// oracle: two sessions differ only in their user text and session name, and a longer
+/// conversation starts with the bytes of the shorter one.
+@test
+fn provider_prompt_prefix_stable() -> Result[(), String] {
+    let apis: List[llm.Api] = [Anthropic, OpenAiChat]
+    for api in apis {
+        let first = asked(api, "job-one", "Count the bolts.")?
+        let second = asked(api, "job-two", "List the empty bins.")?
+        let mut renamed = string.new()
+        string.push_replaced(mut renamed, first, "job-one", "job-two")
+        let mut swapped = string.new()
+        string.push_replaced(mut swapped, renamed, "Count the bolts.", "List the empty bins.")
+        assert(swapped == second, "the shared part differs between sessions")?
+
+        let r = gateway(api, everything())
+        let whole = stock_check()
+        let mut grown = llm.request("", 64)
+        let mut before = string.new()
+        for message in whole.messages {
+            list.push(mut grown.messages, clone(message))
+            let Ok(w) = route.prepare(r, grown, Stream, None) else {
+                return Error("a growing conversation was refused")
+            }
+            let Some(body) = string.view_utf8(w.body) else {
+                return Error("body is not text")
+            }
+            let now = history(body)?
+            assert(string.starts_with(now, before), "an earlier turn was written differently")?
+            before = take now
+        }
+    }
+    Ok(())
+}

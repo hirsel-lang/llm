@@ -164,11 +164,16 @@ pub type Api: key + codec = Anthropic | OpenAiResponses | OpenAiChat | Gemini
 
 pub type DoneRule: key + codec = Marker | FinishReason
 
+/// How an endpoint departs from plain Chat. `tool_images` puts image parts in a tool message.
+/// `tool_errors` sends a failed result whose text is a JSON object with an `error` member: Chat
+/// has no error flag, so that text is all the model sees of the failure.
 pub type ChatDialect: codec + send {
     done: DoneRule,
     max_tokens_field: String = "max_completion_tokens",
     reasoning_field: Option[String],
-    stream_usage: bool = true
+    stream_usage: bool = true,
+    tool_images: bool = false,
+    tool_errors: bool = false
 }
 
 pub type Target: codec + send {
@@ -247,6 +252,8 @@ fn target(api: Api, model: String, base_path: String, take auth: Auth) -> Target
             max_tokens_field: "max_completion_tokens",
             reasoning_field: None,
             stream_usage: true,
+            tool_images: false,
+            tool_errors: false,
         ),
         extra: list.new(),
     )
