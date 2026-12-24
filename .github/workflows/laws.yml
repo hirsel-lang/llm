@@ -139,32 +139,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: source
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: 7819296f3216c32db6ee078207a10bf112adfa71
+          ref: 83d31398269812a9f7840365d90351ae4df495cb
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-f6e2ac89
           sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
-      - name: Build the consumer check tool
-        working-directory: ci-testing/tools/consumer
-        run: hirsel build . --frozen --grant LaunchDir=consumer -o check-tool
-      - name: Fetch locked dependencies for the consumer
-        run: hirsel fetch . --locked
-      - name: Pack llm
-        run: hirsel pack . --frozen -o examples/consumer/llm.hpkg > examples/consumer/LLM.pack
-      - name: Stage the consumer
-        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "${{ github.workspace }}/examples/consumer" -- stage LLM
-      - name: Lock, build, run and audit the consumer
-        working-directory: examples/consumer
+      - name: Run the packed consumer and check its authority
         run: |
-          hirsel lock .
+          cp -r source/examples/consumer consumer
+          hirsel fetch source --locked
+          hirsel pack source --frozen -o consumer/llm.hpkg > consumer/packed.txt
+          cd consumer
+          hirsel add llm.hpkg --allow Net,Clock,Secret
           hirsel build . --frozen -o check-consumer
           ./check-consumer
           hirsel audit . --frozen --json > audit.json
-      - name: Check the audit
-        run: ./ci-testing/tools/consumer/check-tool --hirsel-dir=consumer "${{ github.workspace }}/examples/consumer" -- audit llm
+          cd ..
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- llm
