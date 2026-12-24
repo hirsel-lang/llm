@@ -23,4 +23,6 @@ without a network. With the `hirsel-perf` bundle, on an idle Linux machine:
 
 `hirsel/` depends on a committed revision of this package, not on the files beside it. To
 measure another one, run `hirsel add "git+https://github.com/hirsel-lang/llm#REV"` in a
-copy of `hirsel/` outside this repository, and copy `hirsel.hdata` and `hirsel.lock` back.
+copy of `hirsel/` outside this repository, with `pinned.lock` renamed to `hirsel.lock`, and copy
+both files back. The lock has another name here because `hirsel/` is not a member of the
+workspace around it, and Hirsel refuses to read such a lock in place.
