@@ -7,22 +7,12 @@ headers and authentication kind and consumes the entire JSON body in each
 of 256 iterations. The printed SHA-256 covers the concatenated lowercase
 hexadecimal body digests. The process needs only arguments and stdout.
 
-From the repository root, stage a consumer of the current packed library
-outside the checkout. The archive path passed to Hirsel is relative to
-the current directory.
+From the repository root:
 
 ```sh
-work=$(mktemp -d)
-cp bench/bedrock/main.hirsel "$work"
-hirsel pack . --frozen -o bedrock.hpkg > "$work/package"
-mv bedrock.hpkg "$work/llm.hpkg"
-read -r name version root < "$work/package"
-sed "s/@LLM_ROOT@/$root/" bench/bedrock/hirsel.hdata.in > "$work/hirsel.hdata"
-cd "$work"
-hirsel lock .
-hirsel build . --frozen --release -o converse
-./converse
-./converse sign
+hirsel build bench/bedrock --frozen --release -o bench/bedrock/run
+bench/bedrock/run
+bench/bedrock/run sign
 ```
 
 Expected output from the Converse REST JSON model, compact JSON in request

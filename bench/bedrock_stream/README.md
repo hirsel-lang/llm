@@ -12,22 +12,14 @@ Bedrock decoder and assembler in 256-byte reads. It takes one argument.
 | 250000 | Repeat with 250,000 characters at the same delta and read sizes |
 | large | Assemble the same 250,000 characters in five 50,000-character deltas with the same reads and digest |
 
-Build a packed consumer from the repository root.
+From the repository root:
 
 ```sh
-work=$(mktemp -d)
-cp bench/bedrock_stream/main.hirsel fixtures/bedrock.hirsel "$work"
-hirsel pack . --frozen -o stream.hpkg > "$work/package"
-mv stream.hpkg "$work/llm.hpkg"
-read -r name version root < "$work/package"
-sed "s/@LLM_ROOT@/$root/" bench/bedrock_stream/hirsel.hdata.in > "$work/hirsel.hdata"
-cd "$work"
-hirsel lock .
-hirsel build . --frozen --release -o stream
+hirsel build bench/bedrock_stream --frozen --release -o bench/bedrock_stream/run
 for mode in tools first cut 25000 250000 large
 do
     echo "$mode"
-    ./stream "$mode"
+    bench/bedrock_stream/run "$mode"
 done
 ```
 

@@ -1,19 +1,10 @@
 # Offline turns
 
-Build a consumer of the local package. From the repository root, with the compiler
-on PATH and an empty working directory outside the repository:
+From the repository root:
 
 ```sh
-work=$(mktemp -d)
-cp bench/turns/main.hirsel "$work"
-hirsel pack . --frozen -o llm.hpkg > "$work/package"
-mv llm.hpkg "$work/"
-read -r name version root < "$work/package"
-sed "s/@LLM_ROOT@/$root/" bench/turns/hirsel.hdata.in > "$work/hirsel.hdata"
-cd "$work"
-hirsel lock .
-hirsel build . --frozen --release --json -o turns > turns.json
-./turns replay 100 4 128
+hirsel build bench/turns --frozen --release -o bench/turns/run
+bench/turns/run replay 100 4 128
 ```
 
 Arguments are the operation, measured repetitions, calls per reply and text bytes.

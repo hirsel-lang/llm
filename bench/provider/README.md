@@ -27,12 +27,10 @@ The content follows from the arguments, so a separate program can work out the a
 - A digest starts at 0 and takes `s = s * 1099511628211 + bits` modulo 2^64 for each number,
   with the bits of its 64-bit float.
 
-Each run writes one `hirsel-perf` line to stderr. Build with the package packed beside the files:
+Each run writes one `hirsel-perf` line to stderr. From the repository root:
 
 ```sh
-hirsel pack PATH/llm --frozen -o llm.hpkg
-sed 's/@LLM_ROOT@/ROOT/' hirsel.hdata.in > hirsel.hdata    # ROOT: the last word pack printed
-hirsel build . --release --json -o provider > provider.json
+hirsel build bench/provider --frozen --release -o bench/provider/run
 ```
 
 Ten times the input should take about ten times the instructions and memory.
