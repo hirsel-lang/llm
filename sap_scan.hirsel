@@ -310,7 +310,7 @@ fn can_close(raw: Bytes, after: u64, end: u64, is_key: bool) -> bool {
 }
 
 fn hex(c: u8) -> bool {
-    std.int.is_ascii_digit(c) || c >= b'a' && c <= b'f' || c >= b'A' && c <= b'F'
+    std.hex.digit(c) <= 15
 }
 
 // Whether the input ends inside the escape at pos, including between the halves of an

@@ -233,16 +233,8 @@ fn put_quoted(mut text: String, value: String) -> Quoted {
         } else if c == '\\' {
             string.push(mut text, "\\\\")
         } else if code < 32 {
-            let digits = "0123456789ABCDEF"
             string.push(mut text, "\\u00")
-            string.push(
-                mut text,
-                string.slice(digits, int.widen(code / 16), int.widen(code / 16) + 1),
-            )
-            string.push(
-                mut text,
-                string.slice(digits, int.widen(code % 16), int.widen(code % 16) + 1),
-            )
+            std.hex.encode_upper_to(mut text, [int.narrow(code)])
         } else {
             string.push(mut text, string.slice(value, at, next))
         }
