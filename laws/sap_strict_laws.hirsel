@@ -52,11 +52,34 @@ fn agrees(found: String, want: String) -> bool {
     }
 }
 
+fn annotated_schema() -> Result[(), String] {
+    let codec: std.codec.Codec[sap_laws.Sample] = std.codec.of()
+    let Ok(t) = sap.target(codec) else {
+        return Error("schema refused")
+    }
+    let Ok(found) = sap.schema(t, [("", "Place"), ("/properties/city", "City name")]) else {
+        return Error("valid annotations refused")
+    }
+    let want =
+        "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"description\":\"Place\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"]}"
+    if !agrees(found, want) {
+        return Error(take found)
+    }
+    let Error(Schema) = sap.schema(t, [("/properties/missing", "Unknown")]) else {
+        return Error("unknown annotation did not produce Schema")
+    }
+    let Error(Schema) = sap.schema(t, [("", "First"), ("", "Second")]) else {
+        return Error("duplicate annotation did not produce Schema")
+    }
+    Ok(())
+}
+
 /// bug: the provider refuses the schema, it takes values the decoder does not, or a range is
 /// dropped that the provider would have enforced.
 /// oracle: the schema by hand from the rules on the two pages that `strict.check` names.
 @test
 fn a_types_strict_schema_is_what_the_provider_takes() -> Result[(), String] {
+    annotated_schema()?
     let pattern =
         "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"
     let cases: List[

@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["bench/bedrock", "bench/bedrock_stream", "bench/provider", "bench/turns"],
     root_package: Some(Package(
         name: "hirsel.ai/llm",
-        version: "2.0.1",
+        version: "2.0.2",
         min_hirsel: "0.6.0",
         description: Some("LLM provider wire protocols and schema-aligned parsing."),
         topics: Some(["llm", "ai", "anthropic", "openai", "gemini"]),
@@ -44,15 +44,16 @@ pkg_v1.Workspace(
         ],
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
+            ("runner", Toolchain(package: "runner", major: 1, authority: [])),
             (
                 "aws_sigv4",
                 Published(
                     package: "hirsel.ai/aws_sigv4",
                     major: 1,
-                    root: "sha256:43e6fa3e9c08af5ee7ff1b9add6061c65ed2e3d33a7b182be079b4c65fd5c2f4",
+                    root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/aws_sigv4",
-                        rev: "277a411125738a3b79e116d63f4f8467ddaf9d11",
+                        rev: "8a58401647efe6968e26ae4fb0e255d95a379d7c",
                     ),
                     authority: [],
                 ),

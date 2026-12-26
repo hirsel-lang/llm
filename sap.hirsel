@@ -100,7 +100,7 @@ pub fn target[T](c: std.codec.Codec[T]) -> Result[Target[T], Refusal] {
 
 pub fn schema[T](t: Target[T], annotations: List[(String, String)]) -> Result[String, Refusal] {
     let mut out: Bytes = list.new()
-    let _ = std.json_schema.write(t.plan, mut out, annotations) ?=> |_| Schema
+    let _ = runner.json_schema_export.write(t.plan, mut out, annotations) ?=> |_| Schema
     let written = string.from_utf8(take out) ?=> |_| Schema
     Ok(take written)
 }
