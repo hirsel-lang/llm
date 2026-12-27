@@ -676,7 +676,20 @@ pub fn dispatch_waits_for_terminal[T](
                     return Error("finished tool arguments changed")
                 }
             },
-            Error(_) => return Error("assembly refused"),
+            Error(
+                RateLimited(..)
+                    | Overloaded(..)
+                    | Auth(..)
+                    | ContextLength
+                    | Invalid(..)
+                    | Provider(..)
+                    | Parse(..)
+                    | TooLarge(..)
+                    | Unsupported(..)
+                    | Transport(..)
+                    | Deadline
+                    | Cancelled,
+            ) => return Error("assembly refused"),
         }
         if done {
             continue

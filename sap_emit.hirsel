@@ -13,13 +13,13 @@ fn emit(mut fit: Fitter, id: u64, mut out: String) -> Result[(), Refusal] {
             QuotedText(
                 value,
             ) => int.saturating_add(2, int.saturating_mul(6u64, string.byte_len(value))),
-            _ => 0,
+            Sequence(..) | Fields(..) => 0,
         }
         use_work(mut fit, n)?
         match fit.pieces[id] {
             Literal(value) => string.push(mut out, value),
             QuotedText(value) => std.json.push_quoted(mut out, value),
-            _ => (),
+            Sequence(..) | Fields(..) => (),
         }
         return Ok(())
     }
@@ -53,7 +53,7 @@ fn entry_count(fit: Fitter, id: u64) -> u64 {
     match fit.pieces[id] {
         Sequence(entries) => list.len(entries),
         Fields(entries) => list.len(entries),
-        _ => fail("container plan"),
+        Literal(..) | QuotedText(..) => fail("container plan"),
     }
 }
 
@@ -112,7 +112,14 @@ fn is_raw_root(plan: std.json.JsonPlan, id: u64) -> bool {
             false
         },
         Optional(child) => is_raw_root(plan, child),
-        _ => false,
+        Atom(..)
+            | Array(..)
+            | Pairs(..)
+            | Outcome(..)
+            | Tuple(..)
+            | Record(..)
+            | Untagged(..)
+            | Via(..) => false,
     }
 }
 
@@ -234,12 +241,15 @@ fn aligned(
                     }
                 }
             },
-            Error(Limit(scope)) => return Error(Limit(scope)),
-            Error(Pending(take path)) => {
-                refusal = Pending(take path)
-            },
-            Error(take issue) => if let Empty = refusal {
-                refusal = take issue
+            Error(take issue) => {
+                if let Limit(scope) = issue {
+                    return Error(Limit(scope))
+                }
+                if let Pending(..) = issue {
+                    refusal = take issue
+                } else if let Empty = refusal {
+                    refusal = take issue
+                }
             },
         }
     }

@@ -55,7 +55,7 @@ pub fn check(doc: std.json.Json, offset: u64) -> Result[(), llm.Error] {
         Arr(items) => for entry in items {
             check(entry, offset)?
         },
-        _ => (),
+        Null | False | True | Num(..) | Str(..) => (),
     }
     Ok(())
 }
@@ -229,7 +229,7 @@ pub fn optional_text(
     match field(doc, key) {
         None => Ok(None),
         Some(Str(content)) => Ok(Some(text.as_string(content))),
-        _ => Error(Parse(at)),
+        Some(Null | False | True | Num(..) | Arr(..) | Obj(..)) => Error(Parse(at)),
     }
 }
 

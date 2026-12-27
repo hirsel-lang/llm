@@ -438,7 +438,7 @@ fn call_kinds_and_stop_reasons() -> Result[(), String] {
             Filtered => raw == "guardrail_intervened" || raw == "content_filtered",
             Length => raw == "max_tokens" || raw == "model_context_window_exceeded",
             Other(name) => name == "other" && raw == "other",
-            _ => false,
+            ToolUse | Refused => false,
         }
         if !good {
             return Error("stop classification")

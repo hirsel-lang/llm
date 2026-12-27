@@ -75,7 +75,7 @@ fn decode_call(
         None => string.from("{}"),
         Some(args) => match args {
             Obj(_) => response_json.compact(args),
-            _ => return Error(Parse(at)),
+            Null | False | True | Num(..) | Str(..) | Arr(..) => return Error(Parse(at)),
         },
     }
     if string.byte_len(serialized) > progress.b.args_bytes {
@@ -315,7 +315,7 @@ fn reduce(
             None => (),
             Some(Stop) => (),
             Some(ToolUse) => (),
-            Some(_) => return Error(Parse(at)),
+            Some(Length | Refused | Filtered | Other(..)) => return Error(Parse(at)),
         }
         if let Some(index) = response_json.number(candidate, "index") {
             if index != 0 {

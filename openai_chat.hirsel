@@ -11,7 +11,7 @@ fn names_error(value: String) -> bool {
         match std.json.field(doc, "error") {
             None() => false,
             Some(Null) => false,
-            Some(_) => true,
+            Some(False | True | Num(..) | Str(..) | Arr(..) | Obj(..)) => true,
         }
     }
 }
@@ -113,7 +113,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
                     }
                     refusal = true
                 },
-                _ => if seen_call {
+                Text(..) | Image(..) => if seen_call {
                     return Error(Invalid("Chat content must precede tool calls"))
                 },
             }
@@ -227,7 +227,7 @@ fn write_turn(
                 calls += 1
             },
             Thinking(_) => (),
-            _ => {
+            Text(..) | ToolResult(..) | Image(..) | Refusal(..) | SignedText(..) => {
                 if content == 0 {
                     first = i
                 }
@@ -404,7 +404,7 @@ fn write_content(
                     Image(media) => write_image(out, mut out_text, mut entries, media),
                     Thinking(_) => (),
                     ToolCall(_) => (),
-                    _ => fail("Chat content validated"),
+                    ToolResult(..) | Refusal(..) | SignedText(..) => fail("Chat content validated"),
                 }
             }
         },

@@ -344,14 +344,16 @@ fn show(reply: llm.Reply) -> String {
                 string.push(mut out, call.args)
                 string.push(mut out, "\n")
             },
-            _ => fail("unexpected block"),
+            Thinking(..) | ToolResult(..) | Image(..) | Refusal(..) | SignedText(..) => {
+                fail("unexpected block")
+            },
         }
     }
     let u = view reply.usage
     let stop = match reply.stop {
         Stop => "stop",
         ToolUse => "tools",
-        _ => "other",
+        Length | Refused | Filtered | Other(..) => "other",
     }
     let Some(id) = view reply.receipt.id else {
         fail("no ID")

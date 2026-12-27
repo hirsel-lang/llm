@@ -149,7 +149,7 @@ fn thought_delta(
                 return Error(TooLarge(TextBytes))
             }
         },
-        _ => return Error(Parse(s.index)),
+        Idle | Plain | Call(..) => return Error(Parse(s.index)),
     }
     Ok(())
 }
@@ -159,7 +159,7 @@ fn delta(mut s: Turn, part: std.json.Json, mut out: List[llm.Event]) -> Result[(
         "text" => {
             match s.block {
                 Idle | Plain => (),
-                _ => return Error(Parse(s.index)),
+                Thought(..) | Hidden(..) | Call(..) => return Error(Parse(s.index)),
             }
             let value = response_json.text_required(part, "text", s.index)?
             charge(mut s.used, s.b.text_bytes, value)?

@@ -1047,7 +1047,7 @@ fn every_paid_call_ends_with_one_bill() -> Result[(), String] {
             Partial(prefix) => way == 1 && prefix == b"cut",
             Unusable(raw, why) => way == 2 && raw.digest == "original" && why == Conflict,
             Settle(key) => way == 3 && key == model(),
-            _ => false,
+            Send(..) | Decide(..) | Run(..) | Ask(..) | Done(..) => false,
         }
         if list.len(actions) != 1 || !kept {
             return Error("a receipt changed what happens next")

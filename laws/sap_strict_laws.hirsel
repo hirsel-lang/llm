@@ -39,7 +39,17 @@ fn strict_text[T](codec: std.codec.Codec[T], api: llm.Api) -> Result[String, Str
     match sap.strict_schema(t, api, list.new()) {
         Ok(take written) => Ok(take written),
         Error(NotStrict(fault)) => Error(string.from(fault.at)),
-        Error(_) => Error("refused without a place"),
+        Error(
+            Schema
+                | Empty
+                | Syntax(..)
+                | Mismatch(..)
+                | Ambiguous(..)
+                | Pending(..)
+                | Limit(..)
+                | Decode(..)
+                | Codec(..),
+        ) => Error("refused without a place"),
     }
 }
 

@@ -391,8 +391,16 @@ fn refuses(why: Error) -> bool {
         Invalid => true,
         Conflict => true,
         Exceeded(PartialBytes, _, _) => false,
-        Exceeded(_, limit, asked) => asked > limit,
-        _ => false,
+        Exceeded(Calls | RecordBytes, limit, asked) => asked > limit,
+        WrongKey
+            | NotReady
+            | AlreadyStarted
+            | Stale
+            | Closed
+            | Damaged
+            | UnsupportedVersion(..)
+            | Unauthorized
+            | Changed(..) => false,
     }
 }
 
@@ -442,7 +450,7 @@ fn key_for(data: Snapshot, ordinal: u64) -> Result[Key, Error] {
     match slot.decision {
         Some(Approve(digest, _)) => Ok(tool_key(data, ordinal, id, digest)),
         Some(Edit(_, digest, _)) => Ok(tool_key(data, ordinal, id, digest)),
-        _ => Error(NotReady),
+        None | Some(Approve(..) | Edit(..) | Decline(..)) => Error(NotReady),
     }
 }
 
@@ -474,7 +482,7 @@ pub fn next(state: State) -> List[Action] {
                 Error(_) => Decide(clone(proposed(data, slot))),
                 Ok(take key) => match slot.delivery {
                     Ready => Run(effective(data, slot), take key),
-                    _ => Settle(take key),
+                    Active(..) | Uncertain(..) => Settle(take key),
                 },
             }
             list.push(mut actions, take action)
@@ -559,12 +567,12 @@ fn complete(mut state: State, take reply: Record) -> Result[(), Error] {
                 let _ = map.insert(mut seen, clone(call.id), n)
                 list.push(mut slots, Slot(block: i, decision: None, delivery: Ready, result: None))
             },
-            _ => (),
+            Text(..) | Thinking(..) | Image(..) | Refusal(..) | SignedText(..) => (),
         }
     }
     let tools = match reply.stop {
         ToolUse => true,
-        _ => false
+        Stop | Length | Refused | Filtered | Other(..) => false
     }
     if tools != (list.len(slots) > 0) {
         return Error(Invalid)
@@ -786,7 +794,7 @@ fn tool_policy(slot: Slot) -> Result[Policy, Error] {
     match slot.decision {
         Some(Approve(_, policy)) => Ok(clone(policy)),
         Some(Edit(_, _, policy)) => Ok(clone(policy)),
-        _ => Error(NotReady),
+        None | Some(Approve(..) | Edit(..) | Decline(..)) => Error(NotReady),
     }
 }
 
@@ -831,7 +839,7 @@ fn recovery(policy: Policy, delivery: Delivery, today: Current) -> Result[Recove
             Ok(Resolve)
         },
         LocalWrite => Ok(ObserveLocal),
-        _ => {
+        RemoteWrite | Paid => {
             if !today.lookup {
                 return Ok(UnknownDelivery)
             }
@@ -922,7 +930,14 @@ pub fn replace_unknown(
     }
     match recover(state, key, today)? {
         UnknownDelivery | Reconcile(_) => (),
-        _ => return Error(NotReady),
+        Prepare
+            | RepeatRead
+            | ObserveLocal
+            | Resolve
+            | Reuse
+            | ShowPartial
+            | Stopped
+            | Unusable => return Error(NotReady),
     }
     let old = attempt(state, key)?
     // List counts and generations are fixed width in the snapshot codec.
@@ -1108,6 +1123,18 @@ pub fn decode(wire: Bytes, limits: Limits) -> Result[State, Error] {
             Ok(take state)
         },
         Error(Exceeded(which, allowed, asked)) => Error(Exceeded(which, allowed, asked)),
-        Error(_) => Error(Damaged),
+        Error(
+            Invalid
+                | Conflict
+                | WrongKey
+                | NotReady
+                | AlreadyStarted
+                | Stale
+                | Closed
+                | Damaged
+                | UnsupportedVersion(..)
+                | Unauthorized
+                | Changed(..),
+        ) => Error(Damaged),
     }
 }

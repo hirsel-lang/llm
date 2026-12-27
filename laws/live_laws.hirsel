@@ -73,10 +73,11 @@ fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
         return true
     }
     let mut request: Bytes = list.with_capacity(4096)
-    match host.recv_bounded(mut reader, mut request, 4096, Never) {
-        Ok(0) => true,
-        Error(Reset) => true,
-        _ => false,
+    let got = host.recv_bounded(mut reader, mut request, 4096, Never)
+    if let Ok(0) | Error(Reset) = got {
+        true
+    } else {
+        false
     }
 }
 
@@ -162,16 +163,26 @@ fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
             Continue
         },
     )
-    match attempt {
-        Error(Truncated) => (),
-        Error(Transport(Http(BodyFraming))) => return Error("HTTP framing failed before clean EOF"),
-        Error(Transport(Http(Receive(_)))) => return Error("connection reset before clean EOF"),
-        Error(Transport(Http(Connect(_)))) => return Error("connection failed"),
-        Error(Transport(_)) => return Error("other HTTP transport failure"),
-        Error(Parse(_)) => return Error("provider parsing failed before EOF"),
-        Error(Invalid(take message)) => return Error(take message),
-        Error(Deadline) => return Error("deadline prevented EOF"),
-        _ => return Error("clean EOF did not produce truncation"),
+    if let Error(Truncated) = attempt {} else {
+        return Error(
+            if let Error(Transport(Http(BodyFraming))) = attempt {
+                "HTTP framing failed before clean EOF"
+            } else if let Error(Transport(Http(Receive(_)))) = attempt {
+                "connection reset before clean EOF"
+            } else if let Error(Transport(Http(Connect(_)))) = attempt {
+                "connection failed"
+            } else if let Error(Transport(_)) = attempt {
+                "other HTTP transport failure"
+            } else if let Error(Parse(_)) = attempt {
+                "provider parsing failed before EOF"
+            } else if let Error(Invalid(message)) = attempt {
+                string.from(message)
+            } else if let Error(Deadline) = attempt {
+                "deadline prevented EOF"
+            } else {
+                "clean EOF did not produce truncation"
+            },
+        )
     }
     if exposed != "before close" {
         return Error("partial text was not delivered")
@@ -368,10 +379,8 @@ fn failed_once(tasks: Tasks, head: Bytes, body: Bytes) -> Result[String, String]
     if list.len(failed.attempts) != 1 {
         return Error("post-delivery retry or lost partial text")
     }
-    match failed.attempts[0].error {
-        Overloaded(Never) => (),
-        Provider(200, _, Never) => (),
-        _ => return Error("a failure after a 200 may be sent again"),
+    if let Overloaded(Never) | Provider(200, _, Never) = failed.attempts[0].error {} else {
+        return Error("a failure after a 200 may be sent again")
     }
     let _ = task.join(take first_server)
     let _ = std.task.cancel_join(take backup_server)
@@ -492,10 +501,8 @@ fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] wait
         return Error("reader did not expose data before cancel")
     }
     let awaited = std.task.cancel_join(take running)
-    match awaited {
-        Error(Cancelled(_)) => (),
-        Ok(Error(Cancelled)) => (),
-        _ => return Error("cancelled stream returned an unrelated result"),
+    if let Error(Cancelled(_)) | Ok(Error(Cancelled)) = awaited {} else {
+        return Error("cancelled stream returned an unrelated result")
     }
     if let Ok(true) = task.join(take server) {} else {
         return Error("cancelled stream retained the connection")
@@ -625,9 +632,8 @@ fn timeline(
     let mut found = Timeline(sends: list.new(), reply: None, attempts: list.new())
     if let Some(at) = cancel_ms {
         host.sleep_until(clock, at * 1000000)
-        match std.task.cancel_join(take running) {
-            Error(Cancelled(_)) => (),
-            _ => return Error("the plan had ended before it was cancelled"),
+        if let Error(Cancelled(_)) = std.task.cancel_join(take running) {} else {
+            return Error("the plan had ended before it was cancelled")
         }
         host.sleep_until(clock, 9000000000)
     } else {
@@ -869,11 +875,14 @@ fn an_embeddings_call_leaves_one_receipt(tasks: Tasks) -> Result[(), String] wai
             mut answer,
         )
         let _ = task.join(take server)
-        let fault: Option[String] = match attempt {
-            Ok(_) => None,
-            Error(Zero(0)) => Some("zero"),
-            Error(Reply(RateLimited(_))) => Some("rate"),
-            Error(_) => Some("other"),
+        let fault: Option[String] = if let Ok(_) = attempt {
+            None
+        } else if let Error(Zero(0)) = attempt {
+            Some("zero")
+        } else if let Error(Reply(RateLimited(_))) = attempt {
+            Some("rate")
+        } else {
+            Some("other")
         }
         expect(fault == want, "another outcome than the reply's")?
         let Some(told) = view answer else {

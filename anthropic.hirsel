@@ -74,7 +74,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
         match r.choice {
             Required => return Error(Unsupported(ToolChoiceNamed)),
             Named(_) => return Error(Unsupported(ToolChoiceNamed)),
-            _ => (),
+            Auto | Forbidden => (),
         }
     }
     if list.len(r.messages) == 0 || r.messages[0].role != User {
@@ -104,7 +104,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[(), llm.Error] {
                 },
                 SignedText(_, _) => return Error(Unsupported(Replay)),
                 Refusal(_) => return Error(Unsupported(Replay)),
-                _ => (),
+                Text(..) | Image(..) => (),
             }
         }
     }
@@ -237,7 +237,7 @@ fn write_block(
                 )
             }
         },
-        _ => fail("Anthropic block validated"),
+        Refusal(..) | SignedText(..) => fail("Anthropic block validated"),
     }
 }
 

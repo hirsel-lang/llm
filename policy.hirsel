@@ -93,16 +93,17 @@ pub type Failed: send {
 }
 
 pub fn retryable(issue: llm.Error) -> bool {
-    match issue {
-        RateLimited(After(_)) => true,
-        Overloaded(After(_)) => true,
-        Provider(_, _, After(_)) => true,
-        Transport(Http(Connect(_))) => true,
-        Transport(Resolve(_)) => true,
-        Transport(NoAddress) => true,
-        Transport(Busy) => true,
-        Transport(Gone) => true,
-        _ => false,
+    if let RateLimited(After(_))
+        | Overloaded(After(_))
+        | Provider(_, _, After(_))
+        | Transport(Http(Connect(_)))
+        | Transport(Resolve(_))
+        | Transport(NoAddress)
+        | Transport(Busy)
+        | Transport(Gone) = issue {
+        true
+    } else {
+        false
     }
 }
 
@@ -110,23 +111,23 @@ pub fn falls_through(issue: llm.Error) -> bool {
     if retryable(issue) {
         return true
     }
-    match issue {
-        RateLimited(Elsewhere) => true,
-        Overloaded(Elsewhere) => true,
-        Provider(_, _, Elsewhere) => true,
-        ContextLength => true,
-        Invalid(_) => true,
-        Unsupported(_) => true,
-        _ => false,
+    if let RateLimited(Elsewhere)
+        | Overloaded(Elsewhere)
+        | Provider(_, _, Elsewhere)
+        | ContextLength
+        | Invalid(_)
+        | Unsupported(_) = issue {
+        true
+    } else {
+        false
     }
 }
 
 fn hint(issue: llm.Error) -> u64 {
-    match issue {
-        RateLimited(After(n)) => n,
-        Overloaded(After(n)) => n,
-        Provider(_, _, After(n)) => n,
-        _ => 0,
+    if let RateLimited(After(n)) | Overloaded(After(n)) | Provider(_, _, After(n)) = issue {
+        n
+    } else {
+        0
     }
 }
 
@@ -267,7 +268,17 @@ pub fn stream(
                             return Continue
                         }
                     },
-                    _ => if !delivered {
+                    TextDelta(..)
+                        | ThinkingDelta(..)
+                        | RefusalDelta(..)
+                        | RedactedThinking(..)
+                        | Seal(..)
+                        | ReasoningItem(..)
+                        | ToolCallStart(..)
+                        | ToolCallDelta(..)
+                        | ToolCallEnd(..)
+                        | SyntheticCall(..)
+                        | Done(..) => if !delivered {
                         delivered = true
                         if usage != llm.usage() && on(Usage(usage)) == Stop {
                             return Stop

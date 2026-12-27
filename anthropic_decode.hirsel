@@ -333,7 +333,7 @@ fn commit(mut state: Progress, at: u64, mut events: List[llm.Event]) -> Result[(
     match stop {
         Length => (),
         Refused => (),
-        _ => end_bare(mut state, mut events),
+        Stop | ToolUse | Filtered | Other(..) => end_bare(mut state, mut events),
     }
     list.push(mut events, Usage(state.counts))
     receipt.send(mut state.notes, mut events)

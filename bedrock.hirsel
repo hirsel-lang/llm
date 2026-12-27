@@ -148,7 +148,7 @@ fn admit(t: llm.Target, q: llm.Request) -> Result[(), llm.Error] {
                     }
                 },
                 Refusal(_) | SignedText(_, _) => return Error(Unsupported(Replay)),
-                _ => (),
+                Text(..) | Image(..) => (),
             }
         }
     }
@@ -240,7 +240,7 @@ fn content(mut out: String, block: llm.Block) {
             }
             string.push(mut out, "}}")
         },
-        _ => fail("validated Converse block"),
+        Refusal(..) | SignedText(..) => fail("validated Converse block"),
     }
 }
 
@@ -267,7 +267,7 @@ fn tools(mut out: String, q: llm.Request) {
             std.json.push_quoted(mut out, name)
             string.push(mut out, "}}")
         },
-        _ => (),
+        Auto | Forbidden => (),
     }
     string.push(mut out, "}")
 }

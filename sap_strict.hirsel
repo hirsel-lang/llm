@@ -185,7 +185,13 @@ fn put_strict(
                 put_cases(plan, variants, entry.value, messages, mut out)?
                 continue
             },
-            _ => (),
+            Atom(..)
+                | Pairs(..)
+                | Outcome(..)
+                | Tuple(..)
+                | Record(..)
+                | Untagged(..)
+                | Via(..) => (),
         }
         put_key(mut out, name)
         std.json.push_json(mut out, entry.value)

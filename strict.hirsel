@@ -206,7 +206,7 @@ fn kinds(value: std.json.Json) -> Option[Kinds] {
                 }
             }
         },
-        _ => return None,
+        Null | False | True | Num(..) | Obj(..) => return None,
     }
     Some(found)
 }
@@ -215,7 +215,7 @@ fn scalar(value: std.json.Json) -> bool {
     match value {
         Arr(_) => false,
         Obj(_) => false,
-        _ => true,
+        Null | False | True | Num(..) | Str(..) => true,
     }
 }
 
@@ -653,7 +653,9 @@ pub fn check(api: llm.Api, schema_text: String) -> Result[(), Fault] {
         let doc = match std.json.parse(arena, schema_text) {
             Ok(parsed) => parsed,
             Error(Depth) => return Error(fault("", Limit("depth"))),
-            Error(_) => return Error(fault("", Root)),
+            Error(
+                Syntax(..) | NotFinite(..) | Build(..) | WrongKind(..) | IntegerRange(..),
+            ) => return Error(fault("", Root)),
         }
         let Obj(members) = doc else {
             return Error(fault("", Root))

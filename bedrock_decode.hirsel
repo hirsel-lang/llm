@@ -332,18 +332,16 @@ pub fn answer(
     let mut batch: List[llm.Event] = list.new()
     let result = whole(t, body, limits, mut batch)
     for take event in take batch {
-        match take event {
-            Receipt(take raw) => {
-                let mut record = take raw
-                if let Some(value) = id {
-                    record.request_id = Some(clone(value))
-                }
-                list.push(mut out, Receipt(take record))
-            },
-            Usage(counts) => list.push(mut out, Usage(counts)),
-            take other => if success {
-                list.push(mut out, take other)
-            },
+        if let Receipt(take raw) = event {
+            let mut record = take raw
+            if let Some(value) = id {
+                record.request_id = Some(clone(value))
+            }
+            list.push(mut out, Receipt(take record))
+        } else if let Usage(counts) = event {
+            list.push(mut out, Usage(counts))
+        } else if success {
+            list.push(mut out, take event)
         }
     }
     if success {

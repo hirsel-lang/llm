@@ -82,7 +82,17 @@ fn check_closed(mut d: bedrock.Decoder, mut out: List[llm.Event]) -> Result[(), 
             Receipt(r) => if i + 1 != count {
                 return Error("early receipt")
             },
-            _ => (),
+            TextDelta(..)
+                | ThinkingDelta(..)
+                | RefusalDelta(..)
+                | RedactedThinking(..)
+                | Seal(..)
+                | ReasoningItem(..)
+                | ToolCallStart(..)
+                | ToolCallDelta(..)
+                | ToolCallEnd(..)
+                | SyntheticCall(..)
+                | Usage(..) => (),
         }
     }
     let Receipt(_) = out[count - 1] else {

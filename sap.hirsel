@@ -92,7 +92,13 @@ pub fn target[T](c: std.codec.Codec[T]) -> Result[Target[T], Refusal] {
                     return Error(Schema)
                 }
             },
-            _ => (),
+            Atom(..)
+                | Array(..)
+                | Optional(..)
+                | Tuple(..)
+                | Record(..)
+                | Untagged(..)
+                | Via(..) => (),
         }
     }
     Ok(Target(binary: clone(c), plan: take plan))

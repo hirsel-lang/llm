@@ -241,10 +241,13 @@ fn numbers(
                 Ok(value) => if at < dimensions {
                     list.push(mut values, value)
                 },
-                Error(NotFinite(_)) => if entry.bad == None {
-                    entry.bad = Some(at)
+                Error(take issue) => if let NotFinite(_) = issue {
+                    if entry.bad == None {
+                        entry.bad = Some(at)
+                    }
+                } else {
+                    return Error(take issue)
                 },
-                Error(take issue) => return Error(take issue),
             }
             Ok(Continue)
         },
@@ -385,7 +388,7 @@ fn read_entry(
                         entry.other = true
                         std.json.skip_value(input, mut inner)?
                     },
-                    _ => return Error(Syntax(at)),
+                    JsonNull | JsonBool | JsonNumber | JsonObject => return Error(Syntax(at)),
                 }
             } else {
                 std.json.skip_value(input, mut inner)?
@@ -659,6 +662,6 @@ fn offset(issue: std.json.Error) -> u64 {
         NotFinite(at) => at,
         WrongKind(at) => at,
         IntegerRange(at) => at,
-        _ => 0,
+        Build(..) | Depth => 0,
     }
 }

@@ -5,11 +5,14 @@ pub type Control: key = Continue | Stop
 pub type End: key = Finished | Stopped
 
 fn cast_error(take error: std.http_client.FetchError) -> llm.Error {
-    match take error {
-        Http(Deadline) => Deadline,
-        Http(Cancelled) => Cancelled,
-        Http(TooLarge) => TooLarge(ResponseBytes),
-        take e => Transport(take e),
+    if let Http(Deadline) = error {
+        Deadline
+    } else if let Http(Cancelled) = error {
+        Cancelled
+    } else if let Http(TooLarge) = error {
+        TooLarge(ResponseBytes)
+    } else {
+        Transport(take error)
     }
 }
 
@@ -202,9 +205,15 @@ fn error_response(
             Ok(n) => {
                 let _ = list.append(mut body, list.slice(scratch, start, start + n))
             },
-            Error(Http(Deadline)) => return Deadline,
-            Error(Http(Cancelled)) => return Cancelled,
-            Error(_) => break,
+            Error(issue) => {
+                if let Http(Deadline) = issue {
+                    return Deadline
+                }
+                if let Http(Cancelled) = issue {
+                    return Cancelled
+                }
+                break
+            },
         }
     }
     if let Some(provider) = api {

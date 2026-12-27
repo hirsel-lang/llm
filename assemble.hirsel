@@ -86,7 +86,7 @@ fn append_text(
             }
             string.push(mut text, fragment)
         },
-        _ => return Error(Parse(index)),
+        ToolCall(..) | ToolResult(..) | Image(..) => return Error(Parse(index)),
     }
     Ok(())
 }
@@ -126,9 +126,21 @@ fn attach_seal(mut a: Assembler, index: u64, signature: Seal) -> Result[(), Erro
             ToolCall(take call)
         },
         Text(take content) => SignedText(take content, copy_seal(signature)),
-        take other => {
+        ToolResult(take outcome) => {
             valid = false
-            take other
+            ToolResult(take outcome)
+        },
+        Image(take media) => {
+            valid = false
+            Image(take media)
+        },
+        Refusal(take content) => {
+            valid = false
+            Refusal(take content)
+        },
+        SignedText(take content, take seal) => {
+            valid = false
+            SignedText(take content, take seal)
         },
     }
     a.slots[index].block = take updated
@@ -220,7 +232,7 @@ fn discard_incomplete(reason: StopReason) -> bool {
         Length => true,
         Filtered => true,
         Refused => true,
-        _ => false,
+        Stop | ToolUse | Other(..) => false,
     }
 }
 
@@ -229,7 +241,7 @@ pub fn whole_object(args: String) -> bool {
     region arena {
         match std.json.parse(arena, args) {
             Ok(Obj(_)) => true,
-            _ => false,
+            Ok(Null | False | True | Num(..) | Str(..) | Arr(..)) | Error(..) => false,
         }
     }
 }

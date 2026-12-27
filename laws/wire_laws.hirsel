@@ -615,7 +615,7 @@ fn same_details(found: String, expected: String) -> bool {
     region arena {
         match (std.json.parse(arena, found), std.json.parse(arena, expected)) {
             (Ok(a), Ok(b)) => route_laws.same(a, b),
-            _ => false,
+            (Ok(..) | Error(..), Ok(..) | Error(..)) => false,
         }
     }
 }
@@ -1082,7 +1082,15 @@ fn stream_errors_carry_their_documented_status() -> Result[(), String] {
             RateLimited(_) => string.push(mut seen, "Rate"),
             Overloaded(_) => string.push(mut seen, "Overloaded"),
             Invalid(_) => string.push(mut seen, "Invalid"),
-            _ => string.push(mut seen, "other"),
+            Auth(..)
+                | ContextLength
+                | Truncated
+                | Parse(..)
+                | TooLarge(..)
+                | Unsupported(..)
+                | Transport(..)
+                | Deadline
+                | Cancelled => string.push(mut seen, "other"),
         }
         assert(seen == kind, seen)?
         assert(!policy.retryable(issue), kind)?
@@ -1280,7 +1288,19 @@ fn provider_incomplete_turn_no_effect() -> Result[(), String] {
             Truncated => (),
             Parse(_) => (),
             Provider(200, _, Never) => (),
-            _ => return Error("an incomplete turn may be sent again"),
+            RateLimited(..)
+                | Overloaded(..)
+                | Auth(..)
+                | ContextLength
+                | Invalid(..)
+                | Provider(_, _, Never | Elsewhere | After(..))
+                | Truncated
+                | Parse(..)
+                | TooLarge(..)
+                | Unsupported(..)
+                | Transport(..)
+                | Deadline
+                | Cancelled => return Error("an incomplete turn may be sent again"),
         }
         let mut assembled = llm.assembler(llm.bounds())
         let mut receipts = 0u64
@@ -1574,7 +1594,17 @@ fn provider_usage_once() -> Result[(), String] {
                     counted = llm.merge_usage(counted, counts)
                 },
                 Receipt(value) => list.push(mut told, clone(value)),
-                _ => (),
+                TextDelta(..)
+                    | ThinkingDelta(..)
+                    | RefusalDelta(..)
+                    | RedactedThinking(..)
+                    | Seal(..)
+                    | ReasoningItem(..)
+                    | ToolCallStart(..)
+                    | ToolCallDelta(..)
+                    | ToolCallEnd(..)
+                    | SyntheticCall(..)
+                    | Done(..) => (),
             }
         }
         assert(counted == usage, "wrong usage")?

@@ -286,7 +286,7 @@ fn details(
                 detail_part(mut progress, entry, full_body, at)?
             }
         },
-        Some(_) => return Error(Parse(at)),
+        Some(Null | False | True | Num(..) | Str(..) | Obj(..)) => return Error(Parse(at)),
     }
     Ok(())
 }
@@ -514,7 +514,7 @@ fn is_empty(dialect: llm.ChatDialect, doc: std.json.Json, at: u64) -> Result[boo
         match response_json.field(doc, "tool_calls") {
             None => true,
             Some(Arr(calls)) => seq.len(calls) == 0,
-            Some(_) => return Error(Parse(at)),
+            Some(Null | False | True | Num(..) | Str(..) | Obj(..)) => return Error(Parse(at)),
         },
     )
 }
@@ -639,7 +639,7 @@ fn commit(mut progress: State, at: u64, mut out: List[llm.Event]) -> Result[(), 
         && match stop {
             Stop => true,
             Other(_) => true,
-            _ => false,
+            Length | ToolUse | Refused | Filtered => false,
         }
     list.push(
         mut out,

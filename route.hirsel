@@ -98,7 +98,7 @@ fn schemas(mut found: List[Needed], tool: String, path: String, values: std.json
         Obj(members) => for entry in members {
             schema(mut found, tool, child(path, text.as_string(entry.key)), entry.value)
         },
-        _ => (),
+        Null | False | True | Num(..) | Str(..) => (),
     }
 }
 
@@ -156,7 +156,7 @@ fn settings(mut found: List[Needed], q: llm.Request) {
     match q.choice {
         Required => note(mut found, ForcedCall, Settings),
         Named(_) => note(mut found, ForcedCall, Settings),
-        _ => (),
+        Auto | Forbidden => (),
     }
     match q.reasoning {
         Off => (),
@@ -218,7 +218,7 @@ pub fn needs(q: llm.Request) -> Result[List[Needed], llm.Error] {
                         note(mut found, ToolErrors, Message(i))
                     }
                 },
-                _ => (),
+                Text(..) | Refusal(..) => (),
             }
         }
     }
@@ -384,11 +384,12 @@ pub type Carried: codec + send {
 /// The part that makes the seals of one route useless on the other. The dialect and the extra
 /// members do not: the same provider and model read the seal.
 fn parted(recorded: Route, now: Route) -> Option[Part] {
-    match continues(recorded, now) {
-        Error(Moved(Dialect)) => None,
-        Error(Moved(Extra)) => None,
-        Error(Moved(part)) => Some(part),
-        _ => None,
+    let Error(Moved(part)) = continues(recorded, now) else {
+        return None
+    }
+    match part {
+        Dialect | Extra => None,
+        Origin | Protocol | Path | Model | Provider => Some(part),
     }
 }
 
@@ -504,7 +505,10 @@ pub fn carry(recorded: Route, now: Route, messages: List[llm.Message]) -> Carrie
                     }
                     list.push(mut blocks, ToolCall(take same))
                 },
-                other => list.push(mut blocks, clone(other)),
+                Text(..)
+                    | ToolResult(..)
+                    | Image(..)
+                    | Refusal(..) => list.push(mut blocks, clone(messages[i].blocks[j])),
             }
             if let Some(why) = reason {
                 list.push(mut out.left, Left(message: i, block: j, reason: why))

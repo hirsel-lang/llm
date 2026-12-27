@@ -37,11 +37,30 @@ fn name(e: embeddings.Error) -> String {
     match e {
         Route(Moved(Model)) => string.push(mut out, "moved model"),
         Route(Moved(Provider)) => string.push(mut out, "moved provider"),
-        Route(_) => string.push(mut out, "route"),
+        Route(
+            Lacks(..)
+                | NotStrict(..)
+                | OverOutput(..)
+                | OverContext(..)
+                | Rerouting(..)
+                | Moved(Origin | Protocol | Path | Model | Provider | Dialect | Extra)
+                | Rejected(..),
+        ) => string.push(mut out, "route"),
         Reply(Parse(_)) => string.push(mut out, "parse"),
         Reply(Invalid(_)) => string.push(mut out, "invalid"),
         Reply(TooLarge(_)) => string.push(mut out, "too large"),
-        Reply(_) => string.push(mut out, "reply"),
+        Reply(
+            RateLimited(..)
+                | Overloaded(..)
+                | Auth(..)
+                | ContextLength
+                | Provider(..)
+                | Truncated
+                | Unsupported(..)
+                | Transport(..)
+                | Deadline
+                | Cancelled,
+        ) => string.push(mut out, "reply"),
         Over(Inputs, most) => string.push(mut out, "inputs over \(most)"),
         Over(InputBytes, most) => string.push(mut out, "bytes over \(most)"),
         Over(Values, most) => string.push(mut out, "values over \(most)"),

@@ -74,7 +74,7 @@ fn admit(t: llm.Target, r: llm.Request) -> Result[Map[String, bool], llm.Error] 
                     }
                 },
                 Refusal(_) => return Error(Unsupported(Replay)),
-                _ => (),
+                Text(..) | ToolResult(..) | Image(..) | SignedText(..) => (),
             }
         }
     }

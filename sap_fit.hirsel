@@ -93,7 +93,13 @@ fn at_path(take refusal: Refusal, key: String) -> Refusal {
         Pending(path) => Pending(path_segment(key, path)),
         Mismatch(path, want) => Mismatch(path_segment(key, path), want),
         Ambiguous(path) => Ambiguous(path_segment(key, path)),
-        take other => take other,
+        Schema => Schema,
+        Empty => Empty,
+        Syntax(at) => Syntax(at),
+        Limit(kind) => Limit(kind),
+        Decode(take issue) => Decode(take issue),
+        Codec(take issue) => Codec(take issue),
+        NotStrict(take fault) => NotStrict(take fault),
     }
 }
 
@@ -425,8 +431,10 @@ fn array_fit(
                     total = joined(total, child)
                     list.push(mut parts, child.piece)
                 },
-                Error(Limit(kind)) => return Error(Limit(kind)),
                 Error(take issue) => {
+                    if let Limit(kind) = issue {
+                        return Error(Limit(kind))
+                    }
                     if fit.mode != Partial || child_node.closed || entry != None {
                         return Error(at_path(take issue, index_name(index)))
                     }
@@ -471,8 +479,10 @@ fn object_map(
                 total = joined(total, child)
                 list.push(mut fields, (string.from(key), child.piece))
             },
-            Error(Limit(kind)) => return Error(Limit(kind)),
             Error(take issue) => {
+                if let Limit(kind) = issue {
+                    return Error(Limit(kind))
+                }
                 if fit.mode != Partial || child_node.closed || entry != None {
                     return Error(at_path(take issue, key))
                 }
@@ -626,13 +636,15 @@ fn record_fit(
                     }
                     list.push(mut fields, (string.from(field.name), child.piece))
                 },
-                Error(Pending(path)) => {
-                    if !is_optional && !has_default {
-                        return Error(Pending(path_segment(field.name, path)))
+                Error(take issue) => {
+                    if let Pending(..) = issue {
+                        if is_optional || has_default {
+                            omit_field(mut total, mut fields, field.name, has_default, mut fit)?
+                            continue
+                        }
                     }
-                    omit_field(mut total, mut fields, field.name, has_default, mut fit)?
+                    return Error(at_path(take issue, field.name))
                 },
-                Error(take issue) => return Error(at_path(take issue, field.name)),
             }
         } else {
             if !is_optional && !has_default {
@@ -855,7 +867,16 @@ fn sum_fit(
                         Error(Pending(take path)) => {
                             pending = Some(take path)
                         },
-                        Error(_) => (),
+                        Error(
+                            Schema
+                                | Empty
+                                | Syntax(..)
+                                | Mismatch(..)
+                                | Ambiguous(..)
+                                | Decode(..)
+                                | Codec(..)
+                                | NotStrict(..),
+                        ) => (),
                     }
                 }
             }
@@ -866,7 +887,16 @@ fn sum_fit(
             Error(Pending(take path)) => {
                 pending = Some(take path)
             },
-            Error(_) => (),
+            Error(
+                Schema
+                    | Empty
+                    | Syntax(..)
+                    | Mismatch(..)
+                    | Ambiguous(..)
+                    | Decode(..)
+                    | Codec(..)
+                    | NotStrict(..),
+            ) => (),
         }
     }
     if let Some(chosen) = selected {
@@ -911,19 +941,28 @@ fn match_shape(
         },
         Record(fields) => {
             let direct = record_fit(plan, source, arena, id, shape, fields, None, false, mut fit)
-            match take direct {
-                Error(Mismatch(take path, Required)) if entry.token == ObjectNode => {
-                    match record_fit(plan, source, arena, id, shape, fields, None, true, mut fit) {
-                        Ok(value) => Ok(value),
-                        Error(Limit(kind)) => Error(Limit(kind)),
-                        Error(_) => Error(Mismatch(take path, Required)),
+            if let Error(Mismatch(_, Required)) = direct {
+                if entry.token == ObjectNode {
+                    let again = record_fit(
+                        plan,
+                        source,
+                        arena,
+                        id,
+                        shape,
+                        fields,
+                        None,
+                        true,
+                        mut fit,
+                    )
+                    if let Ok(_) | Error(Limit(_)) = again {
+                        return take again
                     }
-                },
-                take result => take result,
+                }
             }
+            take direct
         },
         Sum(variants) => sum_fit(plan, source, arena, id, variants, mut fit),
-        _ => Error(Schema),
+        Outcome(..) | Tuple(..) | Untagged(..) | Via(..) => Error(Schema),
     }
 }
 
@@ -959,21 +998,18 @@ fn visit(
         // Failed lookups can carry a field path. Re-evaluate them at the use site.
         let _ = map.remove(mut fit.memo, key)
     }
-    match take trial {
-        Error(Mismatch(take path, want)) => {
-            let entry = view arena.nodes[id]
-            if entry.token == ArrayNode {
-                if let Some(only) = entry.first {
-                    if arena.nodes[only].next == None {
-                        let mut result = visit(plan, source, arena, only, shape, mut fit)?
-                        result.cost += 1
-                        result.notes |= COERCE
-                        return Ok(joined(result, seed(fit, entry)))
-                    }
+    if let Error(Mismatch(..)) = trial {
+        let entry = view arena.nodes[id]
+        if entry.token == ArrayNode {
+            if let Some(only) = entry.first {
+                if arena.nodes[only].next == None {
+                    let mut result = visit(plan, source, arena, only, shape, mut fit)?
+                    result.cost += 1
+                    result.notes |= COERCE
+                    return Ok(joined(result, seed(fit, entry)))
                 }
             }
-            Error(Mismatch(take path, want))
-        },
-        take other => take other,
+        }
     }
+    take trial
 }
