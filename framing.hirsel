@@ -30,7 +30,7 @@ pub fn decoder(b: llm.Bounds) -> Decoder {
 }
 
 fn validate(mut d: Decoder, input: Bytes, offset: u64) -> Result[(), llm.Error] {
-    if d.rest == 0 && list.len(input) >= 128 {
+    if d.rest == 0 && list.len(input) >= 16 {
         if let Ok(()) = std.utf8.validate(input) {
             return Ok(())
         }

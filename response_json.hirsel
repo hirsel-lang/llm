@@ -5,11 +5,19 @@ pub fn field(doc: std.json.Json, name: String) -> Option[View[std.json.Json]] in
     let Obj(members) = doc else {
         return None
     }
-    let found = std.json.find(members, name)?
-    if let Null = found {
-        return None
+    // From the end, so that a repeated key still reads as its last member.
+    let mut i = seq.len(members)
+    while i != 0 {
+        i -= 1
+        let member = indexed.get(members, i)?
+        if text.as_string(member.key) == name {
+            if let Null = member.value {
+                return None
+            }
+            return Some(member.value)
+        }
     }
-    Some(found)
+    None
 }
 
 pub fn value(doc: std.json.Json, key: String) -> Option[View[String]] in doc {
@@ -44,11 +52,23 @@ pub fn text_required(
 pub fn check(doc: std.json.Json, offset: u64) -> Result[(), llm.Error] {
     match doc {
         Obj(members) => {
-            let indexed = std.json.index(members)
-            if std.json.has_duplicates(indexed) {
+            // Comparing every pair beats building an index for the few members most objects have.
+            let few = seq.len(members) <= 12
+            if !few && std.json.has_duplicates(std.json.index(members)) {
                 return Error(Parse(offset))
             }
+            let mut at: u64 = 0
             for entry in members {
+                if few {
+                    for j in 0 .. at {
+                        if let Some(earlier) = indexed.get(members, j) {
+                            if earlier.key == entry.key {
+                                return Error(Parse(offset))
+                            }
+                        }
+                    }
+                    at += 1
+                }
                 check(entry.value, offset)?
             }
         },
