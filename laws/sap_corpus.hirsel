@@ -193,8 +193,8 @@ fn tool_args(
 fn repairs() -> List[Repair] {
     [
         Repair(
-            raw: "{n: 7, hue: 'Red', name: 'caf\u{e9}', tags: [1, 2,], note: null}",
-            value: Some(tool_args(7, Red, "caf\u{e9}", Some([1u16, 2u16]))),
+            raw: "{n: 7, hue: 'Red', name: 'Al's caf\u{e9}', tags: [1, 2,], note: null}",
+            value: Some(tool_args(7, Red, "Al's caf\u{e9}", Some([1u16, 2u16]))),
             notes: [BareKey, SingleQuote, TrailingComma],
         ),
         Repair(

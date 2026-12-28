@@ -346,6 +346,48 @@ fn cut_escape(raw: Bytes, pos: u64, end: u64) -> bool {
     true
 }
 
+// The first byte from pos on that a string reader must look at (a quote, a backslash or
+// a control byte), or end, and the number of scalars before it.
+fn plain_run(raw: Bytes, start: u64, end: u64, quote: u8) -> (u64, u64) noalloc {
+    let ours: Simd[u8, 16] = simd.splat(quote)
+    let double: Simd[u8, 16] = simd.splat(b'"')
+    let slash: Simd[u8, 16] = simd.splat(b'\\')
+    let blank: Simd[u8, 16] = simd.splat(32u8)
+    let high: Simd[u8, 16] = simd.splat(192u8)
+    let tail: Simd[u8, 16] = simd.splat(128u8)
+    let mut pos = start
+    let mut inner = 0u64
+    while pos + 16 <= end {
+        let block: Simd[u8, 16] = list.lanes(raw, pos)
+        let stops = simd.bitmask(
+            simd.eq(block, ours)
+                | simd.eq(block, double)
+                | simd.eq(block, slash)
+                | simd.lt(block, blank),
+        )
+        let continued = simd.bitmask(simd.eq(block & high, tail))
+        if stops != 0 {
+            let before = (stops ^ (stops - 1)) >> 1
+            inner += int.widen(int.count_ones(continued & before))
+            pos += int.widen(int.trailing_zeros(stops))
+            return (pos, pos - start - inner)
+        }
+        inner += int.widen(int.count_ones(continued))
+        pos += 16
+    }
+    while pos < end {
+        let c = raw[pos]
+        if c == quote || c == b'"' || c == b'\\' || c < 32 {
+            break
+        }
+        if c & 192 == 128 {
+            inner += 1
+        }
+        pos += 1
+    }
+    (pos, pos - start - inner)
+}
+
 fn read_quoted(
     source: String,
     raw: Bytes,
@@ -357,27 +399,42 @@ fn read_quoted(
     let start = pos
     let quote = raw[pos]
     let mut item = node(raw, start, Quoted, false)
-    let mut escaped = string.from("\"")
     if quote == b'\'' {
         mark(mut item, SINGLE)
     }
     pos += 1
+    // The JSON text of the content. It lacks the source from `from` on, which needs no
+    // repair, and stays empty until a repair.
+    let mut escaped = string.new()
+    let mut from = pos
+    let mut escapes = false
+    let mut until = end
     while pos < end {
+        let (stop, scalars) = plain_run(raw, pos, end, quote)
+        work(mut arena, scalars)?
+        pos = stop
+        if pos == end {
+            break
+        }
         work(mut arena, 1)?
         let c = raw[pos]
         if c == quote && can_close(raw, pos + 1, end, is_key) {
+            until = pos
             pos += 1
             item.closed = true
             break
         }
         if c == b'\\' {
             if cut_escape(raw, pos, end) {
+                until = pos
                 pos = end
                 break
             }
             let next = raw[pos + 1]
             if next == b'\'' && quote == b'\'' {
-                string.push(mut escaped, "'")
+                repair(mut escaped, source, from, pos, "'")
+                pos += 2
+                from = pos
             } else if next == b'"'
                 || next == b'\\'
                 || next == b'/'
@@ -387,43 +444,61 @@ fn read_quoted(
                 || next == b'r'
                 || next == b't'
                 || next == b'u' {
-                string.push(mut escaped, string.slice(source, pos, pos + 2))
+                escapes = true
+                pos += 2
             } else {
-                string.push(mut escaped, "\\\\")
+                repair(mut escaped, source, from, pos, "\\\\")
                 mark(mut item, QUOTE)
                 pos += 1
-                continue
+                from = pos
             }
-            pos += 2
+            continue
+        }
+        if c == b'\'' {
+            // An apostrophe within its own quotes needs no repair.
+            pos += 1
             continue
         }
         if c == b'"' {
-            string.push(mut escaped, "\\\"")
+            repair(mut escaped, source, from, pos, "\\\"")
             if quote == b'"' {
                 mark(mut item, QUOTE)
             }
-            pos += 1
-        } else if c < 32 {
-            string.push(mut escaped, "\\u00")
+        } else {
+            repair(mut escaped, source, from, pos, "\\u00")
             std.string.push_uint(mut escaped, int.widen(c), 16, 2, '0')
             mark(mut item, CONTROL)
-            pos += 1
-        } else {
-            let Some((_, next)) = string.next_scalar(source, pos) else {
-                return Error(Syntax(pos))
-            }
-            string.push(mut escaped, string.slice(source, pos, next))
-            pos = next
+        }
+        pos += 1
+        from = pos
+    }
+    item.hi = pos
+    let rest = string.slice(source, from, until)
+    if escaped == "" {
+        work(mut arena, string.byte_len(rest) + 2)?
+        if !escapes {
+            item.value = string.from(rest)
+            return Ok(take item)
         }
     }
-    string.push(mut escaped, "\"")
-    work(mut arena, string.byte_len(escaped))?
+    repair(mut escaped, source, from, until, "\"")
+    if from != start + 1 {
+        work(mut arena, string.byte_len(escaped))?
+    }
     let Ok(take text) = std.json.decode(escaped, read_text) else {
         return Error(Syntax(start))
     }
-    item.hi = pos
     item.value = take text
     Ok(take item)
+}
+
+// Copies the source before a repair, then the JSON text in its place.
+fn repair(mut escaped: String, source: String, from: u64, pos: u64, text: String) {
+    if escaped == "" {
+        string.push(mut escaped, "\"")
+    }
+    string.push(mut escaped, string.slice(source, from, pos))
+    string.push(mut escaped, text)
 }
 
 fn read_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
@@ -533,8 +608,12 @@ fn candidate(
         let id = stack[top].node
         let c = raw[pos]
         if space(c) {
+            let start = pos
             pos += 1
-            work(mut arena, 1)?
+            while pos < end && space(raw[pos]) {
+                pos += 1
+            }
+            work(mut arena, pos - start)?
             continue
         }
         if c == b'/' && (at(raw, pos + 1) == b'/' || at(raw, pos + 1) == b'*') {
@@ -570,14 +649,14 @@ fn candidate(
         match stack[top].stage {
             KeyOrEnd => {
                 let start = pos
-                let parsed = read_key(source, raw, mut pos, end, mut arena)?
+                let mut parsed = read_key(source, raw, mut pos, end, mut arena)?
                 if !parsed.closed && pos == end {
                     break
                 }
                 work(mut arena, pos - start)?
                 arena.nodes[id].cost += parsed.cost
                 arena.nodes[id].notes |= parsed.notes
-                stack[top].key = Some(string.from(parsed.value))
+                stack[top].key = Some(replace(mut parsed.value, ""))
                 stack[top].stage = Colon
             },
             Colon => {
@@ -638,12 +717,12 @@ fn fence_width(raw: Bytes, start: u64, end: u64) -> u64 {
 }
 
 fn fence_end(raw: Bytes, start: u64, end: u64, width: u64) -> u64 {
-    let mut pos = start
-    while pos < end {
-        if raw[pos] == b'`' && prefix(raw, pos) && fence_width(raw, pos, end) >= width {
+    let mut from = start
+    while let Some(pos) = list.find_byte(raw, from, end, b'`') {
+        if prefix(raw, pos) && fence_width(raw, pos, end) >= width {
             return pos
         }
-        pos += 1
+        from = pos + 1
     }
     end
 }

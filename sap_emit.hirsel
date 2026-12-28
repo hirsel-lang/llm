@@ -194,7 +194,8 @@ fn aligned(
     add_spans(plan, mut arena, l)?
     let mut fit = Fitter(
         pieces: list.new(),
-        memo: map.new(),
+        known: list.new(),
+        latest: list.filled(list.len(arena.nodes), 0),
         left: arena.left,
         depth: 0,
         limits: l,

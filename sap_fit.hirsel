@@ -12,11 +12,20 @@ type Fit: key {
     tied: bool
 }
 
-type Memo = Visiting | Fitted(Fit)
+type Memo: key = Unknown | Visiting | Fitted(Fit)
+
+// What one node came to under one shape, and the node's entry before it, plus one.
+type Known: key {
+    shape: u64,
+    memo: Memo,
+    before: u64
+}
 
 type Fitter {
     pieces: List[Piece],
-    memo: Map[(u64, u64), Memo],
+    known: List[Known],
+    // By node: its latest entry in `known`, plus one.
+    latest: List[u64],
     left: u64,
     depth: u64,
     limits: Limits,
@@ -29,6 +38,22 @@ fn use_work(mut fit: Fitter, ticks: u64) -> Result[(), Refusal] {
     }
     fit.left -= ticks
     Ok(())
+}
+
+// The entry for a node under a shape, made if it has none.
+fn known_at(mut fit: Fitter, shape: u64, id: u64) -> u64 {
+    let mut at = fit.latest[id]
+    while at != 0 {
+        let entry = fit.known[at - 1]
+        if entry.shape == shape {
+            return at - 1
+        }
+        at = entry.before
+    }
+    let made = list.len(fit.known)
+    list.push(mut fit.known, Known(shape, memo: Unknown, before: fit.latest[id]))
+    fit.latest[id] = made + 1
+    made
 }
 
 fn piece(mut fit: Fitter, take item: Piece) -> Result[u64, Refusal] {
@@ -117,11 +142,16 @@ fn name_rank(
     if left == right {
         return Ok(Some(0))
     }
+    let a = string.as_bytes(left)
+    let b = string.as_bytes(right)
+    if ascii_alnum(at(a, 0))
+        && ascii_alnum(at(b, 0))
+        && std.int.to_ascii_lower(a[0]) != std.int.to_ascii_lower(b[0]) {
+        return Ok(None)
+    }
     if std.string.eq_ignore_case(left, right) {
         return Ok(Some(1))
     }
-    let a = string.as_bytes(left)
-    let b = string.as_bytes(right)
     let mut i = 0u64
     let mut j = 0u64
     loop {
@@ -148,6 +178,15 @@ fn name_rank(
     }
 }
 
+fn all_digits(raw: Bytes, from: u64) -> bool {
+    for i in from .. list.len(raw) {
+        if !std.int.is_ascii_digit(raw[i]) {
+            return false
+        }
+    }
+    from != list.len(raw)
+}
+
 fn numeric_lexeme(text: String) -> String {
     // Keep exact integer digits. Decimal/scientific coercions operate on their
     // base-10 coefficient and exponent, never on a floating-point approximation.
@@ -161,6 +200,9 @@ fn numeric_lexeme(text: String) -> String {
         1u64
     } else {
         0u64
+    }
+    if end - cursor <= 20 && at(raw, cursor) != b'0' && all_digits(raw, cursor) {
+        return string.from(text)
     }
     let mut digits = string.new()
     let mut fraction = 0i64
@@ -344,7 +386,7 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
         )
     }
     if op == 11 || op == 12 {
-        if !number(text) {
+        if n.token != NumberNode && !number(text) {
             return Error(expected(Number))
         }
         let Ok(value) = std.json.decode(text, std.json.read_f64) else {
@@ -370,7 +412,7 @@ fn match_atom(source: String, n: Node, op: u8, mut fit: Fitter) -> Result[Fit, R
             },
         )
     }
-    if !number(text) {
+    if n.token != NumberNode && !number(text) {
         return Error(expected(Number))
     }
     let integral = numeric_lexeme(text)
@@ -558,6 +600,11 @@ fn select_field(
         let Some(field) = view value.key else {
             return Error(Syntax(value.lo))
         }
+        if selected != None && best == 0 {
+            // Nothing beats an exact name.
+            use_work(mut fit, int.saturating_add(string.byte_len(key), string.byte_len(field)))?
+            continue
+        }
         if let Some(rank) = name_rank(mut fit, key, field, 1)? {
             if selected == None || rank < best {
                 selected = Some(id)
@@ -582,7 +629,7 @@ fn record_fit(
     let n = view arena.nodes[id]
     let object = n.token == ObjectNode && !implied
     let mut fields: List[(String, u64)] = list.new()
-    let mut consumed: Map[u64, bool] = map.new()
+    let mut consumed: List[u64] = list.new()
     let mut total = seed(fit, n)
     let mut single: Option[u64] = None
     if !object {
@@ -622,10 +669,10 @@ fn record_fit(
         let has_default = defaulted(plan, definition, field.name)
         let is_optional = optional(plan, field.shape)
         if let Some(child_id) = chosen {
-            if map.get(consumed, child_id) != None {
+            if std.list.contains(consumed, child_id) {
                 return Error(Ambiguous(path_segment(field.name, "")))
             }
-            let _ = map.insert(mut consumed, child_id, true)
+            list.push(mut consumed, child_id)
             let trial = visit(plan, source, arena, child_id, field.shape, mut fit)
             match take trial {
                 Ok(child) => {
@@ -657,7 +704,7 @@ fn record_fit(
         let mut entry = n.first
         while let Some(child_id) = entry {
             use_work(mut fit, 1)?
-            if skip != Some(child_id) && map.get(consumed, child_id) == None {
+            if skip != Some(child_id) && !std.list.contains(consumed, child_id) {
                 omit(mut total)
             }
             entry = arena.nodes[child_id].next
@@ -976,27 +1023,24 @@ fn visit(
 ) -> Result[Fit, Refusal] {
     use_work(mut fit, 1)?
     let shape = plan.facts[requested].form
-    let key = (shape, id)
-    let known: Option[Result[Fit, Refusal]] = match map.get(fit.memo, key) {
-        Some(Fitted(result)) => Some(Ok(result)),
-        Some(Visiting) => Some(Error(expected(Scalar))),
-        None => None,
-    }
-    if let Some(take result) = take known {
-        return take result
+    let slot = known_at(mut fit, shape, id)
+    match fit.known[slot].memo {
+        Fitted(result) => return Ok(result),
+        Visiting => return Error(expected(Scalar)),
+        Unknown => (),
     }
     if fit.depth >= fit.limits.depth {
         return Error(Limit(Depth))
     }
     fit.depth += 1
-    let _ = map.insert(mut fit.memo, key, Visiting)
+    fit.known[slot].memo = Visiting
     let trial = match_shape(plan, source, arena, id, shape, mut fit)
     fit.depth -= 1
     if let Ok(result) = trial {
-        let _ = map.insert(mut fit.memo, key, Fitted(result))
+        fit.known[slot].memo = Fitted(result)
     } else {
         // Failed lookups can carry a field path. Re-evaluate them at the use site.
-        let _ = map.remove(mut fit.memo, key)
+        fit.known[slot].memo = Unknown
     }
     if let Error(Mismatch(..)) = trial {
         let entry = view arena.nodes[id]
