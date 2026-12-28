@@ -256,6 +256,15 @@ fn numbers(
     outcome
 }
 
+fn position(values: List[f64]) -> Option[u64] {
+    for i in 0u64 .. list.len(values) {
+        if !std.float.is_finite(values[i]) {
+            return Some(i)
+        }
+    }
+    None
+}
+
 fn unpack(text: String, dimensions: u64, mut out: Bytes, mut entry: Entry) -> bool {
     let raw = string.as_bytes(text)
     let size = list.len(raw)
@@ -283,14 +292,21 @@ fn unpack(text: String, dimensions: u64, mut out: Bytes, mut entry: Entry) -> bo
         return false
     }
     let mut values: List[f64] = list.with_capacity(dimensions)
-    for i in 0u64 .. dimensions {
-        let at = i * 4
-        let low: u32 = int.widen(out[at])
-        let second: u32 = int.widen(out[at + 1])
-        let third: u32 = int.widen(out[at + 2])
-        let high: u32 = int.widen(out[at + 3])
-        let value: f64 = float
-            .widen(float.from_bits32(low | (second << 8) | (third << 16) | (high << 24)))
+    let packets = dimensions / 4
+    let mut finite: Simd[u64, 4] = simd.splat(int.U64_MAX)
+    for packet in 0u64 .. packets {
+        let octets: Simd[u8, 16] = list.lanes(out, packet * 16)
+        let words: Simd[u32, 4] = simd.cast(octets)
+        let singles: Simd[f32, 4] = simd.from_bits(words)
+        let doubles: Simd[f64, 4] = simd.widen(singles)
+        finite &= simd.is_finite(doubles)
+        list.put_lanes(mut values, doubles, 4)
+    }
+    if simd.bitmask(finite) != 15 && entry.bad == None {
+        entry.bad = position(values)
+    }
+    for i in packets * 4 .. dimensions {
+        let value: f64 = float.widen(float.from_bits32(list.word_le(out, i * 4)))
         if !std.float.is_finite(value) && entry.bad == None {
             entry.bad = Some(i)
         }
