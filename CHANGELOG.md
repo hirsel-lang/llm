@@ -11,6 +11,8 @@ These changes break callers of 2.0.0.
   must set it: `false` and `None` keep the old meaning.
 - `Event` has a case `Receipt`, sent once for each attempt the provider answered. `Reply` has a field
   `receipt`. A match on every event needs the new case.
+- `framing.drive` passes each frame's name, data and offset to its callback as borrowed text. The type
+  `framing.Frame` is gone.
 - `wire.release` now closes a failed turn of every protocol: it adds the usage known so far and the
   receipt, no longer only the calls that Chat holds back.
 - `live.exchange` takes `mut found: Option[String]` before its callback, for the request ID.

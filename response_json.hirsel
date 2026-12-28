@@ -52,24 +52,20 @@ pub fn text_required(
 pub fn check(doc: std.json.Json, offset: u64) -> Result[(), llm.Error] {
     match doc {
         Obj(members) => {
-            // Comparing every pair beats building an index for the few members most objects have.
-            let few = seq.len(members) <= 12
-            if !few && std.json.has_duplicates(std.json.index(members)) {
+            // Beyond a few dozen members, sorting beats a table of 64 bits.
+            let twice = if seq.len(members) > 24 {
+                std.json.has_duplicates(std.json.index(members))
+            } else {
+                repeats(members)
+            }
+            if twice {
                 return Error(Parse(offset))
             }
-            let mut at: u64 = 0
             for entry in members {
-                if few {
-                    for j in 0 .. at {
-                        if let Some(earlier) = indexed.get(members, j) {
-                            if earlier.key == entry.key {
-                                return Error(Parse(offset))
-                            }
-                        }
-                    }
-                    at += 1
+                match entry.value {
+                    Obj(..) | Arr(..) => check(entry.value, offset)?,
+                    Null | False | True | Num(..) | Str(..) => (),
                 }
-                check(entry.value, offset)?
             }
         },
         Arr(items) => for entry in items {
@@ -78,6 +74,35 @@ pub fn check(doc: std.json.Json, offset: u64) -> Result[(), llm.Error] {
         Null | False | True | Num(..) | Str(..) => (),
     }
     Ok(())
+}
+
+/// Whether a key occurs twice. Equal keys set the same bit, so only a key whose bit is taken
+/// needs comparing.
+fn repeats(members: core.IndexedSpan[std.json.Member]) -> bool {
+    let mut seen = 0u64
+    let mut at = 0u64
+    for entry in members {
+        let key = string.as_bytes(text.as_string(entry.key))
+        let n = list.len(key)
+        let mark = if n == 0 {
+            0
+        } else {
+            n * 7 + int.widen(key[0]) * 5 + int.widen(key[n - 1]) * 3
+        }
+        let bit = 1u64 << (mark & 63)
+        if seen & bit != 0 {
+            for j in 0 .. at {
+                if let Some(earlier) = indexed.get(members, j) {
+                    if earlier.key == entry.key {
+                        return true
+                    }
+                }
+            }
+        }
+        seen = seen | bit
+        at += 1
+    }
+    false
 }
 
 pub fn compact(doc: std.json.Json) -> String {

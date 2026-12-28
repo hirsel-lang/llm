@@ -149,6 +149,52 @@ fn anthropic_whole_equals_stream_and_any_split() -> Result[(), String] {
     check_reply(assemble_events(events)?)
 }
 
+fn encoded(events: List[llm.Event]) -> Bytes {
+    let shape: std.codec.Codec[List[llm.Event]] = std.codec.of()
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(shape, mut out, events))
+    take out
+}
+
+/// A byte no UTF-8 text holds is refused where it stands, after the events of every frame that
+/// ended before it, however the reply is cut into chunks.
+@test
+fn a_bad_byte_is_refused_in_place_after_earlier_frames() -> Result[(), String] {
+    let t = llm.anthropic_target("claude-opus-4-6")
+    let raw = anthropic_stream()
+    for bad in 0u64 .. list.len(raw) {
+        let mut clean = anthropic.decoder(t, llm.bounds())
+        let mut expected: List[llm.Event] = list.new()
+        if let Error(_) = anthropic.feed(mut clean, list.slice(raw, 0, bad), mut expected) {
+            return Error("a clean prefix was refused")
+        }
+        let mut broken = clone(raw)
+        broken[bad] = 0xff
+        for size in [1u64, 17u64, list.len(raw)] {
+            let mut parser = anthropic.decoder(t, llm.bounds())
+            let mut events: List[llm.Event] = list.new()
+            let mut at = 0u64
+            let mut refused: Option[u64] = None
+            while at < list.len(broken) && refused == None {
+                let end = order.min(at + size, list.len(broken))
+                let outcome = anthropic.feed(mut parser, list.slice(broken, at, end), mut events)
+                if let Error(Parse(offset)) = outcome {
+                    refused = Some(offset)
+                } else if let Error(_) = outcome {
+                    return Error("a bad byte gave another error")
+                }
+                at = end
+            }
+            assert(refused == Some(bad), "byte \(bad) in chunks of \(size) was missed")?
+            assert(
+                encoded(events)
+                    == encoded(expected), "byte \(bad) in chunks of \(size) changed the events",
+            )?
+        }
+    }
+    Ok(())
+}
+
 @test
 fn responses_request_matches_reference() -> Result[(), String] {
     let mut r = llm.request("Be brief.", 64)

@@ -1,10 +1,5 @@
 //! Incremental Server-Sent Events (SSE) frame decoder for streaming LLM responses.
 
-pub type Frame: send {
-    name: String,
-    data: String
-}
-
 pub opaque type Decoder: send {
     inner: std.sse.Decoder,
     bounds: llm.Bounds,
@@ -29,73 +24,36 @@ pub fn decoder(b: llm.Bounds) -> Decoder {
     )
 }
 
-fn validate(mut d: Decoder, input: Bytes, offset: u64) -> Result[(), llm.Error] {
-    if d.rest == 0 && list.len(input) >= 16 {
-        if let Ok(()) = std.utf8.validate(input) {
-            return Ok(())
+/// The first byte of `input` that no UTF-8 text goes on with, after what came before it.
+fn invalid(mut d: Decoder, input: Bytes) -> Option[u64] {
+    let mut from = 0u64
+    if d.rest == 0 {
+        match std.utf8.validate(input) {
+            Ok(()) => return None,
+            Error(e) => {
+                from = e.valid_up_to
+            },
         }
     }
-    for i in 0u64 .. list.len(input) {
+    for i in from .. list.len(input) {
         let value = input[i]
         if d.rest != 0 {
             if value < d.lowest || value > d.highest {
-                return Error(Parse(offset + i))
+                return Some(i)
             }
             d.rest -= 1
             d.lowest = 0x80
             d.highest = 0xbf
         } else if value >= 0x80 {
             let Some(head) = string.utf8_head(value) else {
-                return Error(Parse(offset + i))
+                return Some(i)
             }
             d.rest = head.width - 1
             d.lowest = head.low
             d.highest = head.high
         }
     }
-    Ok(())
-}
-
-fn step(mut d: Decoder, input: Bytes) -> Result[(u64, Option[Frame]), llm.Error] {
-    if list.len(input) > d.bounds.chunk_bytes {
-        return Error(TooLarge(ChunkBytes))
-    }
-    let remaining = d.bounds.response_bytes - d.seen
-    let end = order.min(remaining, list.len(input))
-    let mut frame: Option[(Bytes, Bytes)] = None
-    let outcome = std.sse.feed(
-        mut d.inner,
-        list.slice(input, 0, end),
-        scoped fn(name: Bytes, value: Bytes, _id: Bytes) -> std.sse.FeedControl[()] {
-            frame = Some((clone(name), clone(value)))
-            Stop
-        },
-    )
-    let consumed = match outcome {
-        Ok(Consumed(n)) => n,
-        Ok(Stopped(n)) => n,
-        Error(Decode(_, n)) => {
-            validate(mut d, list.slice(input, 0, n), d.seen)?
-            return Error(TooLarge(EventBytes))
-        },
-        Error(Callback(_, n)) => return Error(Parse(d.seen + n)),
-    }
-    let offset = d.seen
-    validate(mut d, list.slice(input, 0, consumed), offset)?
-    d.seen += consumed
-    if let Some((take name, take value)) = take frame {
-        let Ok(take label) = string.from_utf8(take name) else {
-            return Error(Parse(offset))
-        }
-        let Ok(take data) = string.from_utf8(take value) else {
-            return Error(Parse(offset))
-        }
-        return Ok((consumed, Some(Frame(name: take label, data: take data))))
-    }
-    if end < list.len(input) {
-        return Error(TooLarge(ResponseBytes))
-    }
-    Ok((consumed, None))
+    None
 }
 
 pub fn finish(mut d: Decoder) -> Result[(), llm.Error] {
@@ -107,11 +65,12 @@ pub fn finish(mut d: Decoder) -> Result[(), llm.Error] {
     }
 }
 
-/// Process only complete frames. The reducer returns true when its terminal event commits.
+/// Process only complete frames: `reduce` takes the name, the data and the offset the frame
+/// starts at, and returns true when its terminal event commits.
 pub fn drive(
     mut d: Decoder,
     input: Bytes,
-    reduce: scoped fn(Frame, u64) -> Result[bool, llm.Error],
+    reduce: scoped fn(String, String, u64) -> Result[bool, llm.Error],
 ) -> Result[(), llm.Error] {
     if d.failed {
         return Error(Parse(d.seen))
@@ -129,16 +88,61 @@ pub fn drive(
 fn drive_active(
     mut d: Decoder,
     input: Bytes,
-    reduce: scoped fn(Frame, u64) -> Result[bool, llm.Error],
+    reduce: scoped fn(String, String, u64) -> Result[bool, llm.Error],
 ) -> Result[(), llm.Error] {
+    let size = list.len(input)
+    if size > d.bounds.chunk_bytes {
+        return Error(TooLarge(ChunkBytes))
+    }
+    let first = d.seen
+    let end = order.min(d.bounds.response_bytes - first, size)
+    let bad = invalid(mut d, list.slice(input, 0, end))
+    // The frames before a bad byte still count.
+    let good = option.unwrap_or(bad, end)
     let mut at = 0u64
-    while at < list.len(input) && !d.terminal {
+    while at < good {
         let offset = d.seen
-        let (consumed, take captured) = step(mut d, list.slice(input, at, list.len(input)))?
-        at += consumed
-        if let Some(take frame) = take captured {
-            d.terminal = reduce(frame, offset)?
+        let mut terminal = false
+        let outcome = std.sse.feed(
+            mut d.inner,
+            list.slice(input, at, good),
+            scoped fn(name: Bytes, value: Bytes, _id: Bytes) -> std.sse.FeedControl[llm.Error] {
+                let (
+                    Some(label),
+                    Some(data),
+                ) = (string.view_utf8(name), string.view_utf8(value)) else {
+                    return Fail(Parse(offset))
+                }
+                match reduce(label, data, offset) {
+                    Ok(done) => {
+                        terminal = done
+                        Stop
+                    },
+                    Error(take e) => Fail(take e),
+                }
+            },
+        )
+        let consumed = match take outcome {
+            Ok(Consumed(n)) => n,
+            Ok(Stopped(n)) => n,
+            Error(Decode(_, _)) => return Error(TooLarge(EventBytes)),
+            Error(Callback(take e, n)) => {
+                d.seen += n
+                return Error(take e)
+            },
         }
+        d.seen += consumed
+        at += consumed
+        if terminal {
+            d.terminal = true
+            return Ok(())
+        }
+    }
+    if let Some(i) = bad {
+        return Error(Parse(first + i))
+    }
+    if end < size {
+        return Error(TooLarge(ResponseBytes))
     }
     Ok(())
 }

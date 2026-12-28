@@ -441,16 +441,17 @@ fn reduce(
 fn consume(
     t: llm.Target,
     mut state: Progress,
-    frame: framing.Frame,
+    name: String,
+    data: String,
     at: u64,
     mut events: List[llm.Event],
 ) -> Result[(), llm.Error] {
     region arena {
-        let Ok(doc) = std.json.parse(arena, frame.data) else {
+        let Ok(doc) = std.json.parse(arena, data) else {
             return Error(Parse(at))
         }
         response_json.check(doc, at)?
-        reduce(t, mut state, doc, frame.name, at, mut events)
+        reduce(t, mut state, doc, name, at, mut events)
     }
 }
 
@@ -468,8 +469,8 @@ fn accept(
     framing.drive(
         mut parser,
         input,
-        scoped fn(frame: framing.Frame, offset: u64) -> Result[bool, llm.Error] {
-            consume(target, mut state, frame, offset, mut events)?
+        scoped fn(name: String, data: String, offset: u64) -> Result[bool, llm.Error] {
+            consume(target, mut state, name, data, offset, mut events)?
             Ok(state.terminal)
         },
     )

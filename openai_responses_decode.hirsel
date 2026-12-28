@@ -631,16 +631,16 @@ fn accept(
     framing.drive(
         mut parser,
         input,
-        scoped fn(frame: framing.Frame, at: u64) -> Result[bool, llm.Error] {
-            if frame.data == "[DONE]" {
+        scoped fn(name: String, data: String, at: u64) -> Result[bool, llm.Error] {
+            if data == "[DONE]" {
                 return Ok(false)
             }
             region arena {
-                let Ok(doc) = std.json.parse(arena, frame.data) else {
+                let Ok(doc) = std.json.parse(arena, data) else {
                     return Error(Parse(at))
                 }
                 response_json.check(doc, at)?
-                reduce(t, mut progress, doc, frame.name, at, mut out)?
+                reduce(t, mut progress, doc, name, at, mut out)?
             }
             Ok(progress.terminal)
         },
