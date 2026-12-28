@@ -122,11 +122,10 @@ fn admit(a: Ask, l: Limits) -> Result[(), Error] {
 }
 
 fn owned(name: String) -> bool {
-    name == "model"
-        || name == "input"
-        || name == "dimensions"
-        || name == "encoding_format"
-        || name == "input_type"
+    match name {
+        "model" | "input" | "dimensions" | "encoding_format" | "input_type" => true,
+        _ => false,
+    }
 }
 
 /// Encodes one request. The route must name the space's model and, on a gateway, its provider.

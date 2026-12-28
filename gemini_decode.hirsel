@@ -194,19 +194,17 @@ fn stop_reason(value: String, calls: bool) -> llm.StopReason {
             Stop
         }
     }
-    if value == "MAX_TOKENS" {
-        return Length
+    match value {
+        "MAX_TOKENS" => Length,
+        "SAFETY"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "MODEL_ARMOR" => Filtered,
+        _ => Other(string.from(value)),
     }
-    if value == "SAFETY"
-        || value == "RECITATION"
-        || value == "BLOCKLIST"
-        || value == "PROHIBITED_CONTENT"
-        || value == "SPII"
-        || value == "IMAGE_SAFETY"
-        || value == "MODEL_ARMOR" {
-        return Filtered
-    }
-    Other(string.from(value))
 }
 
 fn duration_ms(value: String) -> Option[u64] {

@@ -72,19 +72,13 @@ pub fn decoder(t: llm.Target, b: llm.Bounds) -> Decoder {
 }
 
 fn stop_reason(reason: String) -> llm.StopReason {
-    if reason == "stop" {
-        return Stop
+    match reason {
+        "stop" => Stop,
+        "length" => Length,
+        "tool_calls" | "function_call" => ToolUse,
+        "content_filter" => Filtered,
+        _ => Other(string.from(reason)),
     }
-    if reason == "length" {
-        return Length
-    }
-    if reason == "tool_calls" || reason == "function_call" {
-        return ToolUse
-    }
-    if reason == "content_filter" {
-        return Filtered
-    }
-    Other(string.from(reason))
 }
 
 fn reserve_text(mut progress: State, n: u64) -> Result[(), llm.Error] {

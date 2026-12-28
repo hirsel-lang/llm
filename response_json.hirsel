@@ -192,13 +192,16 @@ pub fn refused(headers: List[(String, String)], wall_ms: Option[u64], google: bo
 
 /// Whether an error code names a used-up budget, which a retry cannot restore.
 pub fn spent(code: String) -> bool {
-    code == "insufficient_quota"
-        || code == "credit_balance_exhausted"
-        || code == "organization_spend_limit_exceeded"
-        || code == "project_spend_limit_exceeded"
-        || code == "api_key_spend_limit_exceeded"
-        || code == "organization_usage_limit_exceeded"
-        || code == "enforced_spend_limit_reached"
+    match code {
+        "insufficient_quota"
+            | "credit_balance_exhausted"
+            | "organization_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "api_key_spend_limit_exceeded"
+            | "organization_usage_limit_exceeded"
+            | "enforced_spend_limit_reached" => true,
+        _ => false,
+    }
 }
 
 /// The official clients' rule: `x-should-retry` decides, then the status. Google's client

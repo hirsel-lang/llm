@@ -521,64 +521,69 @@ fn reduce(
     if name != "message" && name != typ {
         return Error(Parse(at))
     }
-    if typ == "response.created" {
-        if let Some(reply) = response_json.field(doc, "response") {
-            if let Some(id) = response_json.value(reply, "id") {
-                receipt.id(mut progress.notes, id, mut progress.text_bytes, progress.b.text_bytes)?
+    match typ {
+        "response.created" => {
+            if let Some(reply) = response_json.field(doc, "response") {
+                if let Some(id) = response_json.value(reply, "id") {
+                    receipt.id(
+                        mut progress.notes,
+                        id,
+                        mut progress.text_bytes,
+                        progress.b.text_bytes,
+                    )?
+                }
             }
-        }
-        return Ok(())
-    }
-    if typ == "error" {
-        return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED))
-    }
-    if typ == "response.failed" || typ == "response.completed" || typ == "response.incomplete" {
-        let Some(reply) = response_json.field(doc, "response") else {
-            return Error(Parse(at))
-        }
-        account(mut progress, reply)?
-        if typ == "response.failed" {
-            return Error(response_json.openai_error(reply, 200, response_json.ACCEPTED))
-        }
-        let expected = if typ == "response.completed" {
-            "completed"
-        } else {
-            "incomplete"
-        }
-        let status = response_json.text_required(reply, "status", at)?
-        if status != expected {
-            return Error(Parse(at))
-        }
-        return final_response(t, mut progress, reply, at, mut out)
-    }
-    if typ == "response.output_item.added" || typ == "response.output_item.done" {
-        let Some(index) = response_json.number(doc, "output_index") else {
-            return Error(Parse(at))
-        }
-        let Some(item) = response_json.field(doc, "item") else {
-            return Error(Parse(at))
-        }
-        let ended = typ == "response.output_item.done"
-        if !ended {
-            add(mut progress, index, item, at, mut out)?
-        }
-        if index >= list.len(progress.items) {
-            return Error(Parse(at))
-        }
-        return snapshot(t, mut progress, index, item, ended, false, at, mut out)
-    }
-    if typ == "response.function_call_arguments.delta"
-        || typ == "response.function_call_arguments.done" {
-        let index = existing_item(progress, doc, at)?
-        if progress.items[index].kind != FunctionItem || progress.items[index].ended {
-            return Error(Parse(at))
-        }
-        if typ == "response.function_call_arguments.delta" {
-            let content = response_json.text_required(doc, "delta", at)?
-            return extend_args(mut progress, index, content, mut out)
-        }
-        let args = response_json.text_required(doc, "arguments", at)?
-        return args_snapshot(mut progress, index, args, at, mut out)
+            return Ok(())
+        },
+        "error" => return Error(response_json.openai_error(doc, 200, response_json.ACCEPTED)),
+        "response.failed" | "response.completed" | "response.incomplete" => {
+            let Some(reply) = response_json.field(doc, "response") else {
+                return Error(Parse(at))
+            }
+            account(mut progress, reply)?
+            if typ == "response.failed" {
+                return Error(response_json.openai_error(reply, 200, response_json.ACCEPTED))
+            }
+            let expected = if typ == "response.completed" {
+                "completed"
+            } else {
+                "incomplete"
+            }
+            let status = response_json.text_required(reply, "status", at)?
+            if status != expected {
+                return Error(Parse(at))
+            }
+            return final_response(t, mut progress, reply, at, mut out)
+        },
+        "response.output_item.added" | "response.output_item.done" => {
+            let Some(index) = response_json.number(doc, "output_index") else {
+                return Error(Parse(at))
+            }
+            let Some(item) = response_json.field(doc, "item") else {
+                return Error(Parse(at))
+            }
+            let ended = typ == "response.output_item.done"
+            if !ended {
+                add(mut progress, index, item, at, mut out)?
+            }
+            if index >= list.len(progress.items) {
+                return Error(Parse(at))
+            }
+            return snapshot(t, mut progress, index, item, ended, false, at, mut out)
+        },
+        "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+            let index = existing_item(progress, doc, at)?
+            if progress.items[index].kind != FunctionItem || progress.items[index].ended {
+                return Error(Parse(at))
+            }
+            if typ == "response.function_call_arguments.delta" {
+                let content = response_json.text_required(doc, "delta", at)?
+                return extend_args(mut progress, index, content, mut out)
+            }
+            let args = response_json.text_required(doc, "arguments", at)?
+            return args_snapshot(mut progress, index, args, at, mut out)
+        },
+        _ => {},
     }
     let kind: PartKind = if std.string.starts_with(typ, "response.output_text.") {
         Plain
