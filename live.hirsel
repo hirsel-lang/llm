@@ -195,7 +195,7 @@ fn error_response(
     api: Option[llm.Api],
     status: u16,
     wall_ms: Option[u64],
-) -> llm.Error waits {
+) -> llm.Error {
     let headers = retry_headers(std.http_client.fetch_head(response))
     let mut body: Bytes = list.new()
     while list.len(body) < b.error_bytes {
@@ -226,8 +226,8 @@ fn read_response(
     mut response: std.http_client.Response,
     mut scratch: Bytes,
     b: llm.Bounds,
-    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
-) -> Result[End, llm.Error] waits {
+    on: scoped fn(Bytes) -> Result[Control, llm.Error],
+) -> Result[End, llm.Error] {
     let mut seen = 0u64
     loop {
         let remaining = b.response_bytes - seen
@@ -252,7 +252,7 @@ fn send(
     w: llm.Wire,
     b: llm.Bounds,
     deadline_ns: u64,
-) -> Result[std.http_client.Response, llm.Error] waits {
+) -> Result[std.http_client.Response, llm.Error] {
     if b.chunk_bytes == 0 {
         return Error(Invalid("chunk capacity must be positive"))
     }
@@ -267,8 +267,8 @@ fn receive(
     api: Option[llm.Api],
     mode: llm.Mode,
     wall_ms: Option[u64],
-    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
-) -> Result[End, llm.Error] waits {
+    on: scoped fn(Bytes) -> Result[Control, llm.Error],
+) -> Result[End, llm.Error] {
     let status = std.http_client.status(std.http_client.fetch_head(response))
     let mut scratch: Bytes = list.with_capacity(b.chunk_bytes)
     if status < 200 || status >= 300 {
@@ -288,8 +288,8 @@ pub fn exchange(
     b: llm.Bounds,
     deadline_ns: u64,
     mut found: Option[String],
-    on: scoped fn(Bytes) -> Result[Control, llm.Error] waits,
-) -> Result[End, llm.Error] waits {
+    on: scoped fn(Bytes) -> Result[Control, llm.Error],
+) -> Result[End, llm.Error] {
     let mut mode: llm.Mode = Whole
     for (name, value) in w.headers {
         if same_header(name, "accept") && same_header(value, "text/event-stream") {
@@ -307,8 +307,8 @@ fn deliver(
     request: Option[String],
     mut terminal: bool,
     mut stopped: bool,
-    on: scoped fn(llm.Event) -> Control waits,
-) -> Control waits {
+    on: scoped fn(llm.Event) -> Control,
+) -> Control {
     for index in 0u64 .. list.len(batch) {
         if let Receipt(mut told) = batch[index] {
             told.request_id = clone(request)
@@ -340,8 +340,8 @@ pub fn stream_at(
     b: llm.Bounds,
     deadline_ns: u64,
     wall_ms: Option[u64],
-    on: scoped fn(llm.Event) -> Control waits,
-) -> Result[End, llm.Error] waits {
+    on: scoped fn(llm.Event) -> Control,
+) -> Result[End, llm.Error] {
     let w = wire.build(t, r, Stream)?
     let mut response = send(e, key, w, b, deadline_ns)?
     let request = request_id(std.http_client.fetch_head(response))
@@ -355,7 +355,7 @@ pub fn stream_at(
         Some(t.api),
         Stream,
         wall_ms,
-        scoped fn(chunk: Bytes) -> Result[Control, llm.Error] waits {
+        scoped fn(chunk: Bytes) -> Result[Control, llm.Error] {
             let fed = wire.feed(mut decoder, chunk, mut batch)
             let next = deliver(mut batch, request, mut terminal, mut stopped, on)
             fed?
@@ -391,8 +391,8 @@ pub fn stream(
     r: llm.Request,
     b: llm.Bounds,
     deadline_ns: u64,
-    on: scoped fn(llm.Event) -> Control waits,
-) -> Result[End, llm.Error] waits {
+    on: scoped fn(llm.Event) -> Control,
+) -> Result[End, llm.Error] {
     stream_at(e, key, t, r, b, deadline_ns, None, on)
 }
 
@@ -403,7 +403,7 @@ pub fn complete(
     r: llm.Request,
     b: llm.Bounds,
     deadline_ns: u64,
-) -> Result[llm.Reply, llm.Error] waits {
+) -> Result[llm.Reply, llm.Error] {
     let mut assembled = llm.assembler(b)
     let mut failure: Option[llm.Error] = None
     let _ = stream(
@@ -439,7 +439,7 @@ pub fn embed(
     deadline_ns: u64,
     wall_ms: Option[u64],
     mut answer: Option[embeddings.Answer],
-) -> Result[embeddings.Embedded, embeddings.Error] waits {
+) -> Result[embeddings.Embedded, embeddings.Error] {
     answer = None
     let w = embeddings.build(r, a, l)?
     let mut response = send(e, key, w, b, deadline_ns) ?=> Reply
@@ -454,7 +454,7 @@ pub fn embed(
         Some(r.target.api),
         Whole,
         wall_ms,
-        scoped fn(chunk: Bytes) -> Result[Control, llm.Error] waits {
+        scoped fn(chunk: Bytes) -> Result[Control, llm.Error] {
             let _ = list.append(mut body, chunk)
             Ok(Continue)
         },

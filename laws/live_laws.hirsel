@@ -1,4 +1,4 @@
-fn serve_net(take work: (Tasks, Net, Clock, Served[NetOp])) waits {
+fn serve_net(take work: (Tasks, Net, Clock, Served[NetOp])) {
     let (tasks, net, clock, take port) = take work
     let config = std.sim.net.Config(queue_bytes: 4096, fragment_bytes: 79, latency_ns: 0)
     let mut deterministic = std.sim.world.plan(4038)
@@ -14,7 +14,7 @@ fn serve_net(take work: (Tasks, Net, Clock, Served[NetOp])) waits {
     let _ = std.sim.net.serve(tasks, net, network, mut deterministic, clock, take port)
 }
 
-fn read_request(mut reader: ReadHalf) -> bool waits {
+fn read_request(mut reader: ReadHalf) -> bool {
     let mut request: Bytes = list.with_capacity(4096)
     let mut head = std.http1.head()
     loop {
@@ -58,7 +58,7 @@ fn read_request(mut reader: ReadHalf) -> bool waits {
     true
 }
 
-fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool waits {
+fn send_reply(take work: (Listener, Clock, Bytes, Bytes, bool)) -> bool {
     let (take welcome, clock, take head_text, take payload, hold) = take work
     let mut accepting = take welcome
     let (take socket, _) = result.unwrap(host.accept(mut accepting, Never))
@@ -97,7 +97,7 @@ fn fixture(
     head: Bytes,
     body: Bytes,
     hold: bool,
-) -> (std.http_client.Endpoint, Task[bool]) waits {
+) -> (std.http_client.Endpoint, Task[bool]) {
     let (
         take listener,
         address,
@@ -138,7 +138,7 @@ fn prompt() -> llm.Request {
 }
 
 @test
-fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
+fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -193,7 +193,7 @@ fn clean_close_is_truncated(tasks: Tasks) -> Result[(), String] waits {
 }
 
 @test
-fn stop_closes_connection(tasks: Tasks) -> Result[(), String] waits {
+fn stop_closes_connection(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -225,7 +225,7 @@ fn stop_closes_connection(tasks: Tasks) -> Result[(), String] waits {
 }
 
 @test
-fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] waits {
+fn plaintext_protected_header_sends_nothing(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -266,7 +266,7 @@ fn plan(take first: std.http_client.Endpoint, take next: std.http_client.Endpoin
 }
 
 /// The failed attempt that sent a request on to the second route.
-fn answered_by_backup(tasks: Tasks, refusal: Bytes) -> Result[policy.Attempt, String] waits {
+fn answered_by_backup(tasks: Tasks, refusal: Bytes) -> Result[policy.Attempt, String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -318,7 +318,7 @@ fn answered_by_backup(tasks: Tasks, refusal: Bytes) -> Result[policy.Attempt, St
 }
 
 @test
-fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
+fn second_route_answers(tasks: Tasks) -> Result[(), String] {
     let unavailable = answered_by_backup(
         tasks,
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -338,7 +338,7 @@ fn second_route_answers(tasks: Tasks) -> Result[(), String] waits {
 }
 
 /// The text shown by a first route that fails after its 200, once the backup stays unused.
-fn failed_once(tasks: Tasks, head: Bytes, body: Bytes) -> Result[String, String] waits {
+fn failed_once(tasks: Tasks, head: Bytes, body: Bytes) -> Result[String, String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -389,7 +389,7 @@ fn failed_once(tasks: Tasks, head: Bytes, body: Bytes) -> Result[String, String]
 }
 
 @test
-fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
+fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] {
     let shown = failed_once(
         tasks,
         stream_head(),
@@ -427,7 +427,7 @@ fn no_retry_after_delivery(tasks: Tasks) -> Result[(), String] waits {
 }
 
 @test
-fn deadline_during_read_is_typed(tasks: Tasks) -> Result[(), String] waits {
+fn deadline_during_read_is_typed(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let mut manual = take hand
     let (net, take port) = provide.net(bytes 65536)
@@ -464,7 +464,7 @@ type Job: send {
     arrived: Sender[()]
 }
 
-fn run_cancellable(take job: Job) -> Result[live.End, llm.Error] waits {
+fn run_cancellable(take job: Job) -> Result[live.End, llm.Error] {
     live.stream(
         job.endpoint,
         None,
@@ -472,7 +472,7 @@ fn run_cancellable(take job: Job) -> Result[live.End, llm.Error] waits {
         prompt(),
         llm.bounds(),
         5000000000,
-        scoped fn(_event: llm.Event) -> live.Control waits {
+        scoped fn(_event: llm.Event) -> live.Control {
             let _ = channel.send(job.arrived, ())
             Continue
         },
@@ -480,7 +480,7 @@ fn run_cancellable(take job: Job) -> Result[live.End, llm.Error] waits {
 }
 
 @test
-fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] waits {
+fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -512,7 +512,7 @@ fn cancelled_reader_releases_connection(tasks: Tasks) -> Result[(), String] wait
 }
 
 @test
-fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), String] waits {
+fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), String] {
     let (time, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, time, take port), serve_net)
@@ -550,7 +550,7 @@ fn protected_header_cannot_cross_its_destination(tasks: Tasks) -> Result[(), Str
 }
 
 /// Answers one request after another and tells when each had arrived, in milliseconds.
-fn send_replies(take work: (Listener, Clock, Sender[u64], List[(Bytes, Bytes)])) waits {
+fn send_replies(take work: (Listener, Clock, Sender[u64], List[(Bytes, Bytes)])) {
     let (take welcome, clock, take sent, take replies) = take work
     let mut accepting = take welcome
     for (head, body) in replies {
@@ -572,7 +572,7 @@ type Planned: send {
     deadline_ms: u64
 }
 
-fn run_plan(take work: Planned) -> Result[(llm.Reply, List[policy.Attempt]), policy.Failed] waits {
+fn run_plan(take work: Planned) -> Result[(llm.Reply, List[policy.Attempt]), policy.Failed] {
     let mut rng = std.rand.new(4038, 8)
     policy.complete(
         work.clock,
@@ -596,7 +596,7 @@ fn timeline(
     replies: List[(Bytes, Bytes)],
     deadline_ms: u64,
     cancel_ms: Option[u64],
-) -> Result[Timeline, String] waits {
+) -> Result[Timeline, String] {
     let (take world, clock) = std.sim.world.new(4038, 1000000000, 1000)
     let driver = task.spawn(tasks, bytes 65536, take world, std.sim.world.drive_until_cancelled)
     let (net, take port) = provide.net(bytes 65536)
@@ -670,7 +670,7 @@ fn expect(ok: bool, message: String) -> Result[(), String] {
 /// veto, after output or after a cancel, or a failed attempt loses its request ID or cost.
 /// oracle: the send times by hand from each header and deadline, seen by the server.
 @test
-fn provider_retry_boundaries(tasks: Tasks) -> Result[(), String] waits {
+fn provider_retry_boundaries(tasks: Tasks) -> Result[(), String] {
     let answer: (
         Bytes,
         Bytes,
@@ -754,7 +754,7 @@ fn provider_retry_boundaries(tasks: Tasks) -> Result[(), String] waits {
 /// the wrong header, or is left over from the call before.
 /// oracle: the headers each reply was given.
 @test
-fn an_exchange_tells_its_request_id_before_its_body(tasks: Tasks) -> Result[(), String] waits {
+fn an_exchange_tells_its_request_id_before_its_body(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -809,7 +809,7 @@ fn an_exchange_tells_its_request_id_before_its_body(tasks: Tasks) -> Result[(), 
 /// its request ID is lost.
 /// oracle: the headers and the usage object each reply was given.
 @test
-fn an_embeddings_call_leaves_one_receipt(tasks: Tasks) -> Result[(), String] waits {
+fn an_embeddings_call_leaves_one_receipt(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let sim = task.spawn(tasks, bytes 4194304, (tasks, net, clock, take port), serve_net)
@@ -896,7 +896,7 @@ fn an_embeddings_call_leaves_one_receipt(tasks: Tasks) -> Result[(), String] wai
 }
 
 @test
-fn sigv4_requires_signing(tasks: Tasks) -> Result[(), String] waits {
+fn sigv4_requires_signing(tasks: Tasks) -> Result[(), String] {
     let (clock, take manual) = provide.clock(0, 0)
     let (net, take port) = provide.net(bytes 65536)
     let owner = result
@@ -912,7 +912,7 @@ fn sigv4_requires_signing(tasks: Tasks) -> Result[(), String] waits {
         llm.bounds(),
         0,
         mut found,
-        scoped fn(data: Bytes) -> Result[live.Control, llm.Error] waits {
+        scoped fn(data: Bytes) -> Result[live.Control, llm.Error] {
             Ok(Continue)
         },
     )

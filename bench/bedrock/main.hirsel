@@ -114,7 +114,7 @@ fn sign(c: std.cred.Credentials) -> String {
     std.digest.sha256_hex(auth)
 }
 
-pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] {
     let mut results = string.new()
     if let Some(mode) = args.get(argv, 0) {
         if mode != "sign" {

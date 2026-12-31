@@ -438,7 +438,7 @@ pub fn main(
     out: Stdout,
     err: Stderr,
     clock: Clock,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let name = string.from(option.unwrap(args.get(argv, 0)))
     if name == "make" {
         let kind = string.from(option.unwrap(args.get(argv, 1)))

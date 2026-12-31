@@ -143,7 +143,7 @@ fn number(argv: Args, index: u64) -> u64 {
     result.unwrap(int.parse_uint(option.unwrap(args.get(argv, index)), 10))
 }
 
-pub fn main(argv: Args, out: Stdout, err: Stderr, clock: Clock) -> Result[(), String] waits {
+pub fn main(argv: Args, out: Stdout, err: Stderr, clock: Clock) -> Result[(), String] {
     let name = string.from(option.unwrap(args.get(argv, 0)))
     let rounds = number(argv, 1)
     let count = number(argv, 2)

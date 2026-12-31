@@ -158,7 +158,7 @@ fn replay(raw: Bytes, first: bool, cut: bool) -> String {
     "\(redaction.token) \(signed.text) \(signature.token) \(text) \(a.id) \(a.name) \(a.args) \(both.id) \(both.name) \(both.args)"
 }
 
-pub fn main(argv: Args, out: Stdout) -> Result[(), String] waits {
+pub fn main(argv: Args, out: Stdout) -> Result[(), String] {
     let mode = option.unwrap(args.get(argv, 0))
     let raw = match string.from(mode) {
         "tools" | "first" | "cut" => recording.transcript(),
